@@ -1,6 +1,6 @@
 # Sortie: doodlebug on a real project
 
-**Status**: landed
+**Status**: completed
 
 ## Charter
 

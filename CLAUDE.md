@@ -1,0 +1,122 @@
+# CLAUDE.md
+
+Guidance for Claude Code in this repository.
+
+## What this is
+
+doodlebug (command `doodlebug`, short `dbug`) is a local search tool over a project's tests: a
+coding agent sends queries and gets back ranked tests, as JSON within a budget. It never runs
+tests. The current design is in `docs/interface.md`, and the thinking behind it is in
+`docs/working-notes.md`; read both before planning any work. `docs/framing.md` is the original
+framing, kept for history and superseded where `interface.md` differs. It is a standalone project:
+no consumer's code, stores or design is a basis for it.
+
+## Commands
+
+```bash
+uv sync                                   # install (dev group included: the semantic extra, CPU torch)
+uv run pytest                             # tests (the `slow` ones load the real model if cached)
+uv run pytest -m "not slow"               # quick: a tiny random model in a temp Hugging Face cache
+uv run ruff check . && uv run ruff format --check .
+uv run dbug --version
+                                          # (the version lives only in src/doodlebug/__init__.py)
+uv run dbug init --print                  # annotated example config (init writes it, entries commented out); also: index, status, query
+uv run dbug record junit.xml --key pr:1 --run-id 1   # a CI run's failures into a results record (JUnit XML)
+uv run dbug tag .doodlebug/results/F.json TEST --as flaky --reason "..."   # triage one (see docs/ci-recipe.md)
+uv run dbug model fetch                   # the pinned model into the Hugging Face cache (network)
+uv run dbug mcp                           # stdio MCP server: search_tests and index_status (the mcp extra)
+```
+
+`doodlebug.toml` (the project config, read with `--config`, `DOODLEBUG_CONFIG` or the working tree's
+root, never from a `--rev` tree) names the tests. The offline guard lives in the CLI only; the
+library (`doodlebug.search`) never patches `socket`, except that `model fetch` runs without it.
+`torch`, `transformers` and `numpy` are imported only inside `doodlebug/semantic.py`'s functions
+(the `semantic` extra is optional): the core must import and answer keyword-only without them, and
+a query whose vector state is `none` must not load the model. `dbug query --keyword-only` skips
+vectors. `mcp` (and `anyio`, `pydantic`) are imported only in `doodlebug/mcp_server.py` (the `mcp`
+extra), which `cli.py` imports only inside the `mcp` command.
+Automatic background indexing (`[index] auto`, `DOODLEBUG_AUTO_INDEX=1|0`, off by default;
+`src/doodlebug/background.py`) is started only by the CLI's hook, never by the library, and
+`index` never starts one; its lock, state and log live under the cache's `auto/` directory.
+Apart from git (`git.py`), the package starts a process only in `background.py`, and only when the
+CLI passes its hook; `doodlebug.search` never does.
+The query pipeline lives in `src/doodlebug/pipeline/`, one module per stage (prepare, refresh,
+vectors, rank, render), with every note built as data (a code and its parameters) and rendered
+from one template table in `pipeline/notes.py`; `engine.py` keeps only the entry points. Stage
+functions are called through their module (`refresh._refresh_vectors(...)`), never imported by
+name, so tests can patch them where they are defined.
+Results records (`doodlebug.record/1`, `src/doodlebug/results.py`) are written by `record_run`
+into `.doodlebug/results/` or `[results] dir`; the module never opens the cache, imports no
+engine or pipeline code and loads no model. It only reads git (`git.py`).
+`dbug record` and `dbug tag` never open the cache or load the model; `tag` needs no repository
+or config, only the record file. `doodlebug.results` is the record library (types, `read`,
+`write`, `select`, `tag`). `dbug init` creates `.doodlebug/results/` with a README. `.doodlebug/`
+in doodlebug's own repository stays gitignored (a consumer must not ignore its results directory).
+`dbug record` reads JUnit XML (untrusted: `junit.py` streams it through expat and refuses any
+DOCTYPE; keep it that way, no ElementTree) and maps cases to test ids in `mapping.py`, which runs
+`discover` lazily at the `--commit` tree; neither touches the cache or the model. The files in
+`tests/fixtures/junit/` are inputs (hand-written to the runners' shapes), not golden outputs.
+Vectors are keyed by model, revision, chunking, device and dtype and encoded one chunk at a time
+(batch independence); the tests keep the real model out of the way (autouse `HF_HUB_CACHE`
+fixture) and the `slow` ones opt in.
+
+## Rules for doodlebug itself
+
+- **Offline at selection time.** Nothing on the query path (search, the
+  ranking) makes a network call, for models or anything else; selection takes seconds. Building
+  an index or downloading a model ahead of time is allowed; a gate is not.
+- **The core is consumer-free.** Nothing under `src/doodlebug/` outside an adapter's own package
+  names a consumer's paths, commands or conventions.
+- **Snapshot and golden files are never committed** (gitignored from day one). Regression nets are
+  assertions and unit tests, never committed baselines.
+- **Data stays local.** The database, recorded coverage, clones, evaluation cases and runs live in
+  gitignored directories (`.doodlebug/`, `/data/`, `/workspaces/`, `eval/cases/`, `eval/runs/`,
+  `eval/sealed/`). The keyword cache is per user, outside every project: `$DOODLEBUG_CACHE`, else
+  `$XDG_CACHE_HOME/doodlebug`, else `~/.cache/doodlebug`; never written into a repository.
+
+## Evaluation integrity
+
+- **The held-out set is sealed.** Only its hash is committed. No agent working on doodlebug's
+  selector, ranking, prompts or weights reads `eval/sealed/` or a held-out case's targets. Tuning
+  uses the development set only; the held-out set is scored once per frozen version.
+- **Blind selecting agents** work in a clone at the faulty commit with no access to doodlebug's
+  case data, the consumer's failure history or later logs.
+- **Report what was measured.** Curves and counts are reported as they come out, with N; a small
+  set is labelled as such. No result is described as better than it measured.
+
+## Consumers: read-only, and their safety rules apply
+
+doodlebug never writes into a consumer's working tree or its `.git` (no `git worktree add`, no
+store writes). It works on its own clones under `/workspaces/` (a plain `git clone`) and its own
+data directory. Before running anything in a consumer, read that consumer's `CLAUDE.md` and use
+only its own test entry points. The rules below are copied from the consumers for safety; the
+consumer's own `CLAUDE.md` wins where they differ.
+
+Rules for consumers that are not public live in CLAUDE.local.md (gitignored).
+
+### the-one (`~/projects/the-one`)
+
+- **Never target its production instance**: never ports 8484 or 8485, never its default data
+  directory. Test instances use port 8490 or higher and a scratch data directory under `$HOME`.
+- **Browser tests run only through `scripts/run-tests.sh`** (for example `--parallel 3 --select
+  <file>`), never bare pytest, with `PYTHON=.venv/bin/python`, **at most 3 lanes at once**, the
+  unit tier never concurrent with browser lanes, and **`THE_ONE_TEST_NETNS=1`** on this WSL host.
+- Its runner records failures into its own history store: run clones with
+  `THE_ONE_TEST_HISTORY=0` so doodlebug's runs never write there.
+- Never print or log its API credential or any token.
+
+## Flight Operations
+
+This project uses [Flight Control](https://github.com/msieurthenardier/mission-control) via the `mission-control` Claude Code plugin. Skills are invoked as `/mission-control:<skill>` from this project's root.
+
+**Before any mission/sortie/flight/leg/squawk work, read these files in order:**
+1. `.flightops/README.md` — What the flightops directory contains
+2. `.flightops/FLIGHT_OPERATIONS.md` — **The workflow you MUST follow**
+3. `.flightops/ARTIFACTS.md` — Where all artifacts are stored
+4. `.flightops/agent-crews/` — Project crew definitions for each phase (read the relevant crew file)
+
+**Flight Director role.** This session — the one the human talks to — is the Flight Director: it runs the Flight Control skills, plans directly, and orchestrates spawned crew, and never edits source itself. Spawned agents are crew, never the Flight Director. When a human says a leg is ready to implement, invoke `/mission-control:agentic-workflow`. Do not read the leg spec, plan execution steps, or execute commands directly — the skill orchestrates separate Developer and Reviewer agents and emits `[HANDOFF:...]` and `[COMPLETE:...]` signals. Planning skills (`/mission-control:mission`, `/mission-control:sortie`, `/mission-control:flight`, debriefs, `/mission-control:routine-maintenance`) produce artifacts only and never modify source files.
+
+**Spawned agents** (Developer, Reviewer, Architect, Executor, Validator) do not have the Skill tool. Everything they need is in `.flightops/`; they must not try to load plugin skills.
+
+**Methodology drift.** A SessionStart notice from the plugin means this project is behind the installed plugin version. Recommend `/mission-control:preflight-check` or `/mission-control:init-project` to bring it current; never apply migrations by hand.

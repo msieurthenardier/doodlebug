@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hand-written: a runner that reports an absolute path in the classname (addFileAttribute with an
+     absolute fileRoot behaves alike). Not captured output. -->
+<testsuites><testsuite name="/home/runner/work/r/r/web/e2e/a.spec.ts" tests="1" failures="1">
+<testcase name="fails" classname="/home/runner/work/r/r/web/e2e/a.spec.ts" time="0.1"><failure message="x"></failure></testcase>
+</testsuite></testsuites>

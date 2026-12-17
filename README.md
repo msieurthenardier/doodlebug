@@ -1,0 +1,272 @@
+# doodlebug
+
+A local search tool over a project's expensive tests, for AI coding agents.
+
+Agents produce pull requests faster than a full browser or end-to-end suite can run, so the
+gate can only afford a slice of the expensive tests. The question is **which slice**. The agent
+knows what it changed, so it asks doodlebug in its own words (identifiers, paths, behaviour, or
+pasted diff text). doodlebug answers with the project's tests ranked by relevance, as JSON cut to
+a budget, with the evidence for each. It never runs tests.
+
+A *doodlebug* is American slang for a dowsing rod. The agent walks the ground, search is the
+rod, and the result says where to dig first.
+
+## Status
+
+Version 0.1.1. Mission 01 is complete: search, index and results records. Sortie 01 adds the MCP
+server (`dbug mcp`) and the one-command tool install. Measurement runs on a separate asynchronous
+track; this README claims nothing about accuracy beyond what the Mission 01 debrief states. The
+current design is in [docs/interface.md](docs/interface.md), and
+the thinking behind it is in [docs/working-notes.md](docs/working-notes.md).
+[docs/framing.md](docs/framing.md) is the original framing, kept for history.
+
+## Principles
+
+- **A search tool.** A query goes in and ranked tests come out. By default the ranking combines
+  keyword and semantic matching. The agent decides what to ask and what to run.
+- **The project owns its data.** The project's configuration says where its tests live and which
+  are expensive. Test results are files the operator's CI writes (with `dbug record`) and an agent
+  triages (`dbug tag`); the operator commits them or not.
+- **The model lives apart,** in its own repository, pinned to an exact revision in the project's
+  configuration.
+- **Stateless apart from a cache.** doodlebug keeps only a rebuildable, content-addressed cache,
+  shared by all of a user's worktrees.
+- **Local and offline at query time.** No network calls on the query path; a query takes
+  seconds.
+
+## Install and use
+
+The one-command install is a uv tool, with semantic ranking on CPU torch and the MCP server:
+
+```bash
+uv tool install --torch-backend cpu \
+  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.1.1"
+```
+
+Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.1.1` in place of the https URL.
+
+Each extra adds one thing. `semantic` adds semantic ranking (torch, transformers, numpy and
+friends); without it every query answers on keywords. `mcp` adds the MCP server for coding agents
+(`dbug mcp`). Then fetch the model once, with the network on:
+
+```bash
+dbug model fetch
+```
+
+If `--torch-backend cpu` is not available, use `--index https://download.pytorch.org/whl/cpu
+--index-strategy unsafe-best-match` instead. The keyword-only and pip forms:
+
+```bash
+uv sync                      # from a checkout: the dev group includes semantic ranking (CPU torch)
+uv sync --no-dev             # from a checkout, keyword ranking only
+pip install .                # keyword ranking only
+pip install ".[semantic]"    # plus semantic ranking (see the CPU-only note below)
+dbug model fetch             # once, with the network on: the pinned embedding model
+```
+
+Semantic ranking is the **optional `semantic` extra** (torch, transformers, huggingface_hub,
+safetensors, numpy). Without it, or without the model in the local Hugging Face cache, every query
+answers on keywords only and says why in `notes`. On Linux, PyPI's default torch is a CUDA build
+(large; it runs on CPU). For a CPU-only install, put torch first:
+`pip install torch --index-url https://download.pytorch.org/whl/cpu`, then
+`pip install ".[semantic]"`. (`uv sync` takes torch from the PyTorch CPU index on Linux.)
+
+`dbug model fetch` downloads the configured (or built-in default) model at its exact revision into
+the Hugging Face cache (`HF_HUB_CACHE`, else `HF_HOME/hub`, else `~/.cache/huggingface/hub`),
+only safetensors weights, `config.json` and tokenizer files; it refuses a revision with no
+safetensors. It is the only command that uses the network. Every other command loads the model
+from the local cache only.
+
+doodlebug reads `doodlebug.toml` at the repository root (or `--config PATH`, or the
+`DOODLEBUG_CONFIG` environment variable, which `--config` overrides). You write the globs that
+name your tests: doodlebug does not guess them. `dbug init --print` prints an annotated example
+that explains every setting and its default (`dbug init` writes it to `doodlebug.toml` with the
+example `[[tests]]` entries commented out). A config with no `[[tests]]` entry is an error that
+names the config file (`no tests configured: edit [[tests]] in doodlebug.toml`; the path is
+relative to the repository root when the file is inside it). A config using every key (all but `version` and `[[tests]]` are optional):
+
+```toml
+version = 1
+
+[[tests]]                       # one entry per kind of test
+paths = ["tests/browser/**/*.py", "e2e/**/*.spec.ts"]   # git pathspec globs from the repo root
+exclude = ["**/fixtures/**"]
+expensive = true                # the default query ranks only expensive tests
+siblings = [".stderr"]          # optional: foo.py + foo.stderr form one test (id: foo.py)
+
+[[tests]]
+paths = ["tests/unit/**/test_*.py"]
+
+[model]                         # optional; the embedding model, pinned to an exact commit
+repo = "ibm-granite/granite-embedding-small-english-r2"
+revision = "2ab6fa8ea2d674564defd37171ae19079b864b33"
+
+[query]                         # optional
+budget = 20                     # a count, or a string such as "5%" (default 20)
+refresh_budget = 3.0            # seconds a query may spend embedding new tests (default 3)
+mode = "fused"                  # or "keyword": the same as --keyword-only
+
+[index]                         # optional
+auto = false                    # true: a query may start a background `dbug index` (see below)
+
+[results]                       # optional
+dir = "ci/records"              # where `dbug record` writes (default .doodlebug/results)
+```
+
+Globs follow git's `glob` pathspec rules (`*` stays inside a directory, `**` crosses them,
+case-sensitive). The config comes only from the working tree, `--config` or the environment, never
+from a `--rev` tree, and it cannot set the cache location.
+
+```bash
+dbug init [--print]                         # write an annotated example doodlebug.toml and create .doodlebug/results/ with a README (never overwrites); --print shows the example only
+dbug record JUNIT... --key pr:N --run-id ID # record a CI run's failures as a results record (see below)
+dbug tag RECORD TEST --as flaky --reason "retry passed"   # triage an entry in a record (see below)
+dbug model fetch                            # download the pinned model (needs the network)
+dbug index [--all] [--rev TREE-ISH]         # prewarm keyword entries and vectors (no time limit)
+dbug index --keyword-only                   # keywords only
+dbug status [--all] [--rev TREE-ISH]        # keyword and vector coverage; read-only
+dbug mcp [--repo PATH] [--config PATH]     # serve search_tests and index_status over MCP (stdio; the mcp extra)
+dbug query "checkout flow total" [--budget 20|5%] [--all] [--compact] [--rev TREE-ISH]
+git diff | dbug query -                     # pasted diff text works too
+dbug query ... --keyword-only               # no model: keywords only, no note about it
+dbug query ... --shape a|b                  # diff text: one query (a) or one per file (b, default)
+dbug query ... --refresh-budget SECONDS     # time a query may spend embedding new tests (default 3; [query] refresh_budget)
+```
+
+**Results records.** `dbug record` reads the JUnit XML of a CI run (several files at once), maps
+each test case to a test id from your `[[tests]]` globs, and writes one JSON file per run, keyed
+by pull request or branch, that lists the tests that failed with their retries. It never opens
+the cache or the model, and a green first run writes nothing:
+
+```bash
+dbug record junit/*.xml --key pr:42 --run-id 9001 --attempt 1 --commit "$HEAD_SHA" --target main
+dbug tag .doodlebug/results/pr-42-9001.json tests/e2e/test_cart.py --as flaky --reason "passed on retry"
+```
+
+`dbug tag` sets `real`, `flaky`, `broken_base`, `infra` or `unknown` on every entry with that test
+id (narrow with `--case`, `--class`, `--file`; `-` names an unmapped test; `--broken-by COMMIT`
+goes with `real`) and prints the changed entries; a `flaky` tag is marked verified when the
+entry has both a pass and a failure. `dbug init` creates `.doodlebug/results/` with a README
+(always that path; `[results] dir` names another one for `record`, and `init` notes when the two
+differ). The files are meant to be committed in the pull request's branch: do not ignore the
+results directory. The GitHub Actions recipe, the runner settings and the format are in
+[docs/ci-recipe.md](docs/ci-recipe.md) and [docs/interface.md](docs/interface.md).
+
+**Automatic background indexing (off by default).** A first query on a project answers on
+keywords only (`index.vectors` is `none`) until `dbug index` has built the vectors. To have the
+query start that build for you, set `[index] auto = true` in `doodlebug.toml`, or
+`DOODLEBUG_AUTO_INDEX=1` in the environment (the variable wins over the config; `0` turns it
+off; any other value is an error). A query that finds no or only some vectors then starts one
+detached `dbug index` for the same tree and answers at once; `index.background` is `"started"`,
+and later queries say `"running"` until it is done, then rank on meaning too. Details:
+
+- POSIX only (Linux, macOS); on Windows the switch does nothing and a note says so.
+- `--keyword-only` and `[query] mode = "keyword"` never start a build, and neither does
+  `dbug index` or the library; it needs the `semantic` extra and the pinned model already in the
+  local cache (it never downloads), and a writable doodlebug cache.
+- It costs CPU and memory. The child runs at lowered priority with half the cores, but a first
+  build on a large repository is long (a rust-sized tree takes about an hour on all cores) and the
+  model needs some RAM; leave it off on a small machine unless you want that.
+- One build per tree at a time; after a failure, a kill or a clean run that added no vectors, the next attempt waits 10 minutes
+  (`index.background` is `"cooling_down"`). Its log, lock and state file are under the cache's
+  `auto/` directory (`$DOODLEBUG_CACHE/auto/`, else `~/.cache/doodlebug/auto/`); `dbug status`
+  shows `background` and the log path.
+- Some agent sandboxes kill child processes when a call returns. The build then stops, the state
+  records a failed run, and the next query (after the cooldown) tries again. Where that happens,
+  run `dbug index` yourself: it remains the reliable path.
+
+`query` prints one JSON object (`doodlebug.query/1`): the ranked tests with `rank`, `score`,
+`matched_terms`, a `passage` and a one-line `reason`, plus `notes`. Errors are a JSON `error`
+with exit code 2. `query.term_count`, `query.unmatched_count` and `query.unmatched_terms` list the
+query's identifiers (5 or more characters) and literals that no test in scope contains
+(literals shown quoted, e.g. `"Locked"`; case-sensitive; an identifier is rescued only by a path word that scored), and `notes` says so
+for text queries. By default a query ranks by keywords and meaning (`query.mode` is `fused`); each
+test carries `ranks.keyword` and `ranks.semantic`, and its `passage` is the best-matching chunk.
+When a fallback applies (extra or model missing, no vectors yet) it ranks on keywords only
+(`query.mode` is `keyword`) and `notes` says why. **Vector state** (`index.vectors`: `none`,
+`partial` or `complete`, with counts) says how many of the tests in scope have vectors. In `none`
+the model is not loaded and the answer is keyword-only until `dbug index` has run. Otherwise each
+query embeds tests that lack vectors, best keyword matches first, within the refresh budget (it
+never blocks on a cold build), and ranks tests without vectors on keywords as if neutral. Vectors
+are CPU float32 chunks stored as float16 and do not depend on the batch they were computed in.
+`[query] mode = "keyword"` in the config is the same as `--keyword-only`. The same call is
+available as a library: `doodlebug.search(text, repo=..., config=..., rev=..., budget=...)`, whose
+`to_dict()` equals the CLI's JSON.
+
+**Cache.** Keyword entries and vectors live in one SQLite file per user, never in the project:
+`$DOODLEBUG_CACHE`, else `$XDG_CACHE_HOME/doodlebug`, else `~/.cache/doodlebug`. It is content
+addressed (by git blob id) and safe to delete at any time. If it cannot be written, queries still
+answer and say so.
+
+**The `passage` text is the repository's own content and is untrusted.** It is returned to an
+agent as data; doodlebug never executes it, and the agent should not treat it as instructions.
+
+## Use from a coding agent (MCP)
+
+`dbug mcp` is an MCP server on stdio with two tools. Register it once for your user:
+
+```bash
+claude mcp add --scope user doodlebug -- dbug mcp
+```
+
+For a team whose members all have doodlebug installed, commit a project-scope `.mcp.json`
+(`claude mcp add --scope project doodlebug -- dbug mcp` writes it). To pin one project from
+anywhere, pass the paths: `dbug mcp --repo PATH --config PATH`. To pass the config through the
+environment, set `DOODLEBUG_CONFIG` in the server's environment (`claude mcp add -e
+DOODLEBUG_CONFIG=PATH ...`).
+
+The server's working directory decides the default repository. The agent may pass `repo` to a
+call, a local path doodlebug already reads. The tools:
+
+- `search_tests` takes the arguments of `dbug query` and returns the same JSON. Send the change
+  itself as `query` (words, identifiers, paths or pasted `git diff` text; a bare commit id
+  matches nothing); `rev` only picks which version of the test files to search, it is not the
+  change.
+- `index_status` returns the same JSON as `dbug status` and is read-only.
+
+An error comes back as a tool result with `is_error` set and a JSON body. The server is offline,
+like every query. See [docs/interface.md](docs/interface.md) ("Agent access").
+
+Measured on doodlebug's own repository (14 test files, all ranked, vectors complete, 20 CPUs, load
+average about 3, the installed tool over stdio, N=4 server sessions, then the CLI N=3 per mode):
+
+| call | time |
+|---|---|
+| `search_tests` with `keyword_only` | 0.04 s (0.038 to 0.044) |
+| first fused call (loads the model) | 2.1 to 2.2 s |
+| second fused call | 0.20 to 0.28 s |
+| `dbug query --keyword-only` (CLI, one process each) | 0.10 to 0.11 s |
+| `dbug query` fused (CLI, one process each) | 2.9 to 4.6 s |
+
+These are one project's numbers on one host; a larger project will differ.
+
+## Add doodlebug to a project
+
+1. Install the tool (see "Install and use").
+2. Run `dbug init` (or `dbug init --print` to look first). Edit `doodlebug.toml`: write the
+   `[[tests]]` globs that name your tests, and mark slow ones `expensive = true`.
+3. Run `dbug model fetch` (once per machine, network on).
+4. Run `dbug index` to build the cache.
+5. Run `dbug status`: `vectors` should be `complete`, `model.usable` true, and the mode not
+   keyword-only.
+6. Register the MCP server (see "Use from a coding agent (MCP)").
+7. Optionally, add a line to the project's `CLAUDE.md` telling agents when to call
+   `search_tests`, for example before choosing which tests to run for a change.
+
+The config keys are described under "Install and use" above, and the results records in
+[docs/ci-recipe.md](docs/ci-recipe.md).
+
+## Development
+
+```bash
+uv sync
+uv run pytest                # includes the `slow` tests, which load the real model if it is cached
+uv run pytest -m "not slow"  # quick run: a tiny random model stands in for the real one
+uv run ruff check . && uv run ruff format --check .
+uv run doodlebug --version
+uv run dbug --version        # the same command, short name
+```
+
+## License
+
+MIT, see LICENSE.

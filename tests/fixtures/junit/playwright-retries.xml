@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- @playwright/test with includeRetries: true. Hand-written from junit.ts at
+     https://github.com/microsoft/playwright/blob/5330e10dae9f/packages/playwright/src/reporters/junit.ts (not run):
+     a flaky pass has flakyFailure children; a failing test has failure plus rerunFailure per later attempt. -->
+<testsuites id="" name="" tests="2" failures="1" skipped="0" errors="0" time="1.2">
+<testsuite name="e2e/login.spec.ts" hostname="chromium" tests="2" failures="1" skipped="0" time="0.02" errors="0">
+<testcase name="flaky" classname="e2e/login.spec.ts" time="0.3"><flakyFailure message="first" type="t"></flakyFailure></testcase>
+<testcase name="always" classname="e2e/login.spec.ts" time="0.2"><failure message="a" type="t"></failure><rerunFailure message="b" type="t"></rerunFailure></testcase>
+</testsuite>
+</testsuites>

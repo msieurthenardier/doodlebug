@@ -1,0 +1,15 @@
+[project]
+name = "embedrung"
+version = "0.0.0"
+requires-python = ">=3.11,<3.13"
+dependencies = ["torch", "sentence-transformers>=5.0", "transformers>=4.51", "peft", "numpy", "datasets", "accelerate"]
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }

@@ -1,0 +1,20 @@
+{
+ "Qwen/Qwen3-Embedding-0.6B": {
+  "sha": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+  "repo_bytes": 1207489041,
+  "weight_bytes": 1191586416,
+  "downloaded_bytes": 1207487471
+ },
+ "ibm-granite/granite-embedding-small-english-r2": {
+  "sha": "2ab6fa8ea2d674564defd37171ae19079b864b33",
+  "repo_bytes": 194286691,
+  "weight_bytes": 190666250,
+  "downloaded_bytes": 98950970
+ },
+ "nomic-ai/CodeRankEmbed": {
+  "sha": "3c4b60807d71f79b43f3c4363786d9493691f8b1",
+  "repo_bytes": 547945013,
+  "weight_bytes": 546938168,
+  "downloaded_bytes": 547943494
+ }
+}

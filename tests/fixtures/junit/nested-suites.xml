@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hand-written: nested testsuites and a testcase outside any testsuite (not a runner's real output). -->
+<testsuites>
+<testsuite name="outer" file="tests/e2e/test_login.py">
+<testsuite name="inner" filepath="tests/e2e/test_flaky.py"><testcase name="a" classname="x"/></testsuite>
+<testcase name="b" classname="x"/>
+</testsuite>
+<testcase name="orphan" classname="y"><failure/></testcase>
+</testsuites>

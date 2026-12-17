@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- cargo-nextest JUnit: one testsuite per binary (name = binary id), classname = binary id, no file.
+     Shape from https://github.com/nextest-rs/nextest/blob/9849ad24192005e6bea8180681ceb80686fcd5ee/fixtures/fixture-project-junit.xml; written by hand.
+     A failing test has failure plus rerunFailure per later attempt; a flaky pass has flakyFailure children. -->
+<testsuites name="nextest-run" tests="3" failures="1">
+<testsuite name="fixture-project::basic" tests="3" disabled="0" errors="0" failures="1">
+<testcase name="test_ok" classname="fixture-project::basic" time="0.01"></testcase>
+<testcase name="test_fails" classname="fixture-project::basic" time="0.02"><failure message="boom"></failure><rerunFailure message="boom"></rerunFailure><rerunFailure message="boom"></rerunFailure></testcase>
+<testcase name="test_flaky" classname="fixture-project::basic" time="0.03"><flakyFailure message="x"></flakyFailure><flakyFailure message="y"></flakyFailure></testcase>
+</testsuite>
+<testsuite name="fixture-project" tests="1" disabled="0" errors="0" failures="0">
+<testcase name="unit::tests::works" classname="fixture-project" time="0.01"></testcase>
+</testsuite>
+</testsuites>

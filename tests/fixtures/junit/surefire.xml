@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Maven Surefire: a bare testsuite root, fully qualified class names, no file.
+     Shape from https://github.com/apache/maven-surefire (surefire-report-parser test fixtures TEST-surefire.MyTest.xml); written by hand. -->
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="com.acme.LoginIT" time="0.05" tests="3" errors="1" skipped="0" failures="1">
+<properties><property name="java.version" value="21"/></properties>
+<testcase name="testOk" classname="com.acme.LoginIT" time="0.01"/>
+<testcase name="testBad" classname="com.acme.LoginIT" time="0.02"><failure message="expected 1" type="java.lang.AssertionError">trace</failure></testcase>
+<testcase name="testInner" classname="com.acme.LoginIT$Inner" time="0.02"><error message="boom" type="java.lang.IllegalStateException">trace</error></testcase>
+</testsuite>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- pytest 8.x, junit_family=xunit2 (the default): no file attribute, dotted classname.
+     Shape from a local run (https://docs.pytest.org/en/stable/how-to/output.html#creating-junitxml-format-files); written by hand. -->
+<testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="4" time="0.017">
+<testcase classname="tests.e2e.test_login" name="test_pass" time="0.001" />
+<testcase classname="tests.e2e.test_login" name="test_fail" time="0.002"><failure message="assert 1 == 2">assert 1 == 2</failure></testcase>
+<testcase classname="tests.e2e.test_login" name="test_skip" time="0.000"><skipped type="pytest.skip" message="nope">skipped</skipped></testcase>
+<testcase classname="tests.e2e.test_login.TestLogin" name="test_bad" time="0.003"><error message="boom">ValueError: boom</error></testcase>
+</testsuite></testsuites>

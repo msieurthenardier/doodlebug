@@ -1,0 +1,20 @@
+# Reproduces the research's tier scope for this repository (the tests the research ranked).
+# Used from doodlebug's own evaluation; the config lives here, never inside the clone.
+version = 1
+
+[[tests]]
+paths = [
+  "test/e2e/**/*.test.ts",
+  "test/e2e/**/*.test.js",
+  "test/e2e/**/*.test.tsx",
+  "test/e2e/**/*.test.jsx",
+  "test/production/**/*.test.ts",
+  "test/production/**/*.test.js",
+  "test/production/**/*.test.tsx",
+  "test/production/**/*.test.jsx",
+  "test/development/**/*.test.ts",
+  "test/development/**/*.test.js",
+  "test/development/**/*.test.tsx",
+  "test/development/**/*.test.jsx",
+]
+expensive = true

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- @playwright/test with includeProjectInTestName: "[chromium] " leads the testcase name, as the
+     reporter does (junit.ts, hand-written from the source, not captured). -->
+<testsuites id="" name="" tests="1" failures="1" skipped="0" errors="0" time="1.2">
+<testsuite name="e2e/login.spec.ts" hostname="chromium" tests="1" failures="1" skipped="0" time="0.02" errors="0">
+<testcase name="[chromium] › fails" classname="e2e/login.spec.ts" time="0.009"><failure message="x" type="t"></failure></testcase>
+</testsuite>
+</testsuites>

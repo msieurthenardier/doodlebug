@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- jest-junit with its defaults: classname and name are the describe chain plus the title, no file.
+     Shape from the jest-junit README (https://github.com/jest-community/jest-junit); written by hand, not captured. -->
+<testsuites name="jest tests" tests="3" failures="1">
+<testsuite name="utils" tests="3" errors="0" failures="1" skipped="0" time="0.16">
+<testcase classname="utils format pads" name="utils format pads" time="0.004"></testcase>
+<testcase classname="utils format trims" name="utils format trims" time="0.004"><failure>Error: boom</failure></testcase>
+<testcase classname="utils format pads" name="utils format pads" time="0.004"></testcase>
+</testsuite>
+</testsuites>

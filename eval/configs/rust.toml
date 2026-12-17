@@ -1,0 +1,9 @@
+# Reproduces the research's tier scope for this repository (the tests the research ranked).
+# Used from doodlebug's own evaluation; the config lives here, never inside the clone.
+version = 1
+
+[[tests]]
+paths = ["tests/ui/**/*.rs"]
+exclude = ["tests/ui/**/auxiliary/**"]
+siblings = [".stderr", ".stdout"]
+expensive = true

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Maven Surefire with rerunFailingTestsCount: a flaky pass has flakyFailure and flakyError children.
+     Shape from https://github.com/apache/maven-surefire (TEST-org.acme.FlakyTest.xml); written by hand.
+     Its tests counter is smaller than its testcase count here, with no repeated testcase. -->
+<testsuite name="org.acme.FlakyTest" time="0.1" tests="1" errors="0" skipped="0" failures="0">
+<testcase name="testFlaky" classname="org.acme.FlakyTest" time="0.04"><flakyFailure message="a" type="t"><stackTrace>x</stackTrace></flakyFailure><flakyError message="b" type="t"><stackTrace>y</stackTrace></flakyError></testcase>
+<testcase name="testOther" classname="org.acme.FlakyTest" time="0.04"/>
+</testsuite>

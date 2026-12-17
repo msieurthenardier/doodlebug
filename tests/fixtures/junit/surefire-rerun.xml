@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Maven Surefire docs, "rerun failing tests": failure for the first run, rerunFailure or rerunError for later runs.
+     Shape from rerun-failing-tests.md.vm in https://github.com/apache/maven-surefire; written by hand. -->
+<testsuite name="org.acme.RerunTest" tests="1" failures="1" errors="0" skipped="0">
+<testcase name="testAlways" classname="org.acme.RerunTest" time="0.1"><failure message="m" type="t"> first </failure><system-out> first </system-out><rerunFailure message="r" type="t"><stackTrace>s</stackTrace><system-out> again </system-out></rerunFailure><rerunError message="e" type="t"></rerunError></testcase>
+</testsuite>

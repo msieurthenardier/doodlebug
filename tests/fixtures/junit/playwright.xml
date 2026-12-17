@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- @playwright/test 1.66 JUnit reporter, default options, retries: 1 (retries are invisible: one testcase per test).
+     Shape from a local run (source: microsoft/playwright packages/playwright/src/reporters/junit.ts); written by hand.
+     The suite name and the classname are the spec path relative to testDir; the project is in hostname. -->
+<testsuites id="" name="" tests="3" failures="1" skipped="1" errors="0" time="1.2">
+<testsuite name="login.spec.ts" hostname="chromium" tests="3" failures="1" skipped="1" time="0.02" errors="0">
+<testcase name="passes" classname="login.spec.ts" time="0.001"></testcase>
+<testcase name="fails" classname="login.spec.ts" time="0.009"><failure message="expect(received).toBe(expected)" type="expect.toBe"><![CDATA[stack]]></failure></testcase>
+<testcase name="group › inner" classname="login.spec.ts" time="0.001"><skipped message="skipped"></skipped></testcase>
+</testsuite>
+</testsuites>

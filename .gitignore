@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# doodlebug's own data: the database, recorded coverage, run records, model caches.
+# Local to each machine, rebuilt from the consumers; never committed.
+.doodlebug/
+/data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Consumer clones and scratch work (test beds are cloned here, never edited in place)
+/workspaces/
+/scratch/
+
+# Evaluation: case data, true-failure runs and the sealed held-out set are local only.
+# Only a sealed set's hash is ever committed (see docs/framing.md).
+eval/cases/
+eval/runs/
+eval/sealed/
+
+# Snapshot and golden files are never committed (user-global rule, from day one)
+**/__snapshots__/
+**/snapshots/
+**/golden/
+*.golden
+*.snap
+
+# Local-only agent instructions (rules for consumers that are not public)
+CLAUDE.local.md

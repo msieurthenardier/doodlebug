@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?><!-- pytest 8.4.2 with pytest-rerunfailures (reruns=2), captured by running it once: tests/e2e/test_flaky.py; hostname and timestamp scrubbed. Each attempt is its own testcase; earlier failed attempts carry no failure element. --><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="2" time="0.018"><testcase classname="tests.e2e.test_flaky" name="test_flaky" time="0.000" /><testcase classname="tests.e2e.test_flaky" name="test_flaky" time="0.000" /><testcase classname="tests.e2e.test_flaky" name="test_always" time="0.000" /><testcase classname="tests.e2e.test_flaky" name="test_always" time="0.000" /><testcase classname="tests.e2e.test_flaky" name="test_always" time="0.000"><failure message="assert False">def test_always():
+&gt;       assert False
+E       assert False
+
+tests/e2e/test_flaky.py:7: AssertionError</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,63 @@
+[project]
+name = "doodlebug"
+dynamic = ["version"]
+description = "A local search tool over a project's tests: ranked tests for an agent's query, as JSON within a budget."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+# Semantic ranking. On Linux torch comes from the PyTorch CPU index (see [tool.uv.sources]); pip
+# users install a CPU build first (see the README).
+semantic = [
+    "torch>=2.11,<2.12",
+    "transformers>=5.27,<5.28",
+    "huggingface_hub>=2.7,<3",
+    "safetensors>=0.5",
+    "numpy>=2",
+]
+
+# The MCP server (`dbug mcp`).
+mcp = ["mcp>=2.3,<2.4"]
+
+[project.scripts]
+doodlebug = "doodlebug.cli:main"
+dbug = "doodlebug.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "doodlebug[semantic,mcp]"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/doodlebug/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/doodlebug"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+doodlebug = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["slow: loads the real embedding model (skipped when it is not in the local cache)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["docs/research_notes"]  # one-off research scripts, not doodlebug code
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "B", "UP"]
+ignore = ["N818"]  # NotAvailableOffline and NetworkBlocked read better without an Error suffix

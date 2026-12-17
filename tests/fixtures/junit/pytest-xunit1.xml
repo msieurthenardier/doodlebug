@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- pytest 8.x, -o junit_family=xunit1: adds file (rootdir-relative) and line (0-based).
+     Shape from a local run; written by hand. -->
+<testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="3" time="0.017">
+<testcase classname="tests.e2e.test_login" name="test_pass" file="tests/e2e/test_login.py" line="2" time="0.001" />
+<testcase classname="tests.e2e.test_login" name="test_fail" file="tests/e2e/test_login.py" line="5" time="0.002"><failure message="assert 1 == 2">assert 1 == 2</failure></testcase>
+<testcase classname="tests.e2e.test_login.TestLogin" name="test_method" file="tests/e2e/test_login.py" line="12" time="0.003" />
+</testsuite></testsuites>

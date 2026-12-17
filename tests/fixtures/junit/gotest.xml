@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- gotestsum: one testsuite per package, classname = the import path, no file; a package-level
+     failure has an empty classname. Shape from the golden files at
+     https://github.com/gotestyourself/gotestsum/tree/3cf14356a16c/internal/junitxml/testdata; written by hand. -->
+<testsuites name="test" tests="2" failures="1" errors="0">
+	<testsuite tests="2" failures="1" time="0.18" name="example.com/app/pkg">
+		<testcase classname="example.com/app/pkg" name="TestOk" time="0.000000"></testcase>
+		<testcase classname="example.com/app/pkg" name="TestSub/case" time="0.000000"><failure message="Failed">x</failure></testcase>
+		<testcase classname="" name="TestMain" time="0.000000"><failure message="Failed">y</failure></testcase>
+	</testsuite>
+</testsuites>

@@ -13,8 +13,9 @@ rod, and the result says where to dig first.
 
 ## Status
 
-Version 0.1.1. Mission 01 is complete: search, index and results records. Sortie 01 adds the MCP
-server (`dbug mcp`) and the one-command tool install. Measurement runs on a separate asynchronous
+Version 0.2.0. Mission 01 is complete: search, index and results records. Sortie 01 adds the MCP
+server (`dbug mcp`) and the one-command tool install. Mission 02 Flight 1 records every test run
+(`dbug begin`, `doodlebug.record/2`, verified flakes in `dbug status`). Measurement runs on a separate asynchronous
 track; this README claims nothing about accuracy beyond what the Mission 01 debrief states. The
 current design is in [docs/interface.md](docs/interface.md), and
 the thinking behind it is in [docs/working-notes.md](docs/working-notes.md).
@@ -40,10 +41,10 @@ The one-command install is a uv tool, with semantic ranking on CPU torch and the
 
 ```bash
 uv tool install --torch-backend cpu \
-  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.1.1"
+  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.2.0"
 ```
 
-Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.1.1` in place of the https URL.
+Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.2.0` in place of the https URL.
 
 Each extra adds one thing. `semantic` adds semantic ranking (torch, transformers, numpy and
 friends); without it every query answers on keywords. `mcp` adds the MCP server for coding agents

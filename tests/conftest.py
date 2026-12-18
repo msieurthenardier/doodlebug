@@ -170,3 +170,50 @@ def semrepo(tmp_path, tiny):
     git(r, "init", "-q")
     commit(r, {**FILES, "doodlebug.toml": with_tiny_model(CONFIG)})
     return r
+
+
+# --- recording this repository's own runs (see tests/recording.py) -----------------------------
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _RecordRuns:
+    """The pytest side of the recorder: only a session rooted at this repository records."""
+
+    def __init__(self, recorder):
+        self.recorder = recorder
+
+    def pytest_sessionstart(self, session):
+        self.recorder.start()
+
+    def pytest_deselected(self, items):
+        self.recorder.deselect([i.nodeid for i in items])
+
+    def pytest_runtest_logreport(self, report):
+        self.recorder.report(report.nodeid, report.when, report.outcome, report.duration)
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        try:
+            params = session.config.invocation_params
+            self.recorder.invocation(list(params.args), params.dir)
+            self.recorder.selection(
+                list(session.config.args),
+                bool(session.shouldstop or session.shouldfail or exitstatus == 2),
+            )
+            self.recorder.finish()
+        except Exception as exc:  # noqa: BLE001 - recording never changes the run's outcome
+            print(f"doodlebug: recording skipped: {' '.join(str(exc).split())}", file=sys.stderr)
+
+
+def pytest_configure(config):
+    if Path(str(config.rootpath)).resolve() != REPO_ROOT or hasattr(config, "workerinput"):
+        return
+    try:
+        from tests.recording import Recorder
+
+        collect_only = bool(config.getoption("collectonly", False))
+        config.pluginmanager.register(
+            _RecordRuns(Recorder(REPO_ROOT, collect_only=collect_only)), "doodlebug-record-runs"
+        )
+    except Exception as exc:  # noqa: BLE001 - recording must never fail the run
+        print(f"doodlebug: recording skipped: {' '.join(str(exc).split())}", file=sys.stderr)

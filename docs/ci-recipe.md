@@ -7,7 +7,8 @@ not. Expect to adjust them the first time.
 ## 1. What it does
 
 doodlebug only writes files. `dbug record` turns a run's JUnit XML into one JSON file
-(`doodlebug.record/1`) that lists the tests that failed, with their retries; `dbug tag` triages
+(`doodlebug.record/2`) that lists which tests ran and the ones that failed, with their retries;
+`dbug tag` triages
 the entries. Your CI stores the files: they are committed under `.doodlebug/results/` (or
 `[results] dir`) and travel in the pull request's branch, so a squash merge brings them into
 `main`. doodlebug needs no git write access, never runs tests, and never opens the network.
@@ -141,6 +142,7 @@ jobs:
             --commit "$HEAD_SHA" \
             --tested-commit "$MERGE_SHA" \
             --target "$BASE_REF"
+          # CI sets CI=true, so the record's run.label is "ci" without a flag; --label overrides it
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -163,7 +165,19 @@ Notes on the example:
 - `include-hidden-files: true` is needed to upload `.doodlebug/results/`, a hidden path. It
   needs `actions/upload-artifact` v4.4 or later. If you set `[results] dir` to a visible
   directory, drop it.
-- A green first run writes nothing: the output says `"written": false`.
+- A green run is recorded too: the file lists what ran, and no entries. Only input with no test
+  cases writes nothing (`"written": false`).
+- **The state and the change.** There is no working tree to read in this job: `--commit` names
+  the pull request head, which is not the checked-out merge commit, so `record` takes that
+  commit's tree as the fingerprint (`state.captured: "commit"`, not dirty) and stores the diff
+  `base..commit`, where the base is the merge base with `--target` (`fetch-depth: 0` makes it
+  resolvable; without a base the change is empty and a note says so). It also writes the diff to
+  `<results dir>/changes/<sha256>.diff`, at most 64 KB, with the privacy rules in
+  [interface.md](interface.md) (a deny list, a size limit and a secret scan; a withheld file is
+  counted, never named). The `include-hidden-files` upload above carries `changes/` too. If the
+  job had `--commit` omitted (or HEAD), `record` would fingerprint the checkout, including
+  untracked files the job created: keep run output outside the repository, or pass the JUnit
+  files (they are left out of the state by name). `[results] diff = false` turns the diff off.
 - Artifacts expire after `retention-days`.
 
 ## 4. (a) The agent commits (the default)
@@ -177,8 +191,17 @@ agent that opened the pull request:
 2. runs `dbug record junit/*.xml --key pr:N --run-id RUN_ID ...` if only JUnit was uploaded;
 3. triages each entry: `dbug tag .doodlebug/results/FILE.json TEST --as real|flaky|broken_base|infra
    --reason "one line"`;
-4. commits the files with its next push: `git add -- '.doodlebug/results/*.json'` (with `-f` only if
-   you have chosen to ignore the path).
+4. commits the files with its next push: `git add -- '.doodlebug/results/*.json'
+   '.doodlebug/results/changes/*.diff'` (with `-f` only if you have chosen to ignore the path).
+
+A local run can capture the tested state before the tests run, so a red-first test that is not
+committed yet maps and counts as `new`: `dbug begin --out-state "$(mktemp)"` before, then
+`dbug record junit.xml --state THE_FILE` after (one state file per run, outside the repository).
+
+A diff is stored only for a run with a failure: a green run's record has its state and fingerprint
+but no `change` and no file in `changes/`. A rerun of the same state only confirms a flake when
+the record knows every file ran whole: add `--complete` to `dbug record` when the rerun was not
+filtered (no `-k`, `-m` or node ids); without it a rerun's passes are not counted as evidence.
 
 No write token is needed by CI, forks work, and a pushed head keeps its checks. A squash merge
 brings the record into `main`. Record, then tag, in sequence: two writers on one file are
@@ -222,11 +245,12 @@ out the pull request branch and pushes the record file:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           cd pr-branch
-          mkdir -p .doodlebug/results
+          mkdir -p .doodlebug/results/changes
           cp ../new-records/*.json .doodlebug/results/ || { echo "no record to commit"; exit 0; }
+          cp ../new-records/changes/*.diff .doodlebug/results/changes/ 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- '.doodlebug/results/*.json'
+          git add -- '.doodlebug/results/*.json' '.doodlebug/results/changes/*.diff'
           git diff --cached --quiet && { echo "record unchanged"; exit 0; }
           git commit -m "Record test results"
           for attempt in 1 2 3; do
@@ -240,7 +264,7 @@ out the pull request branch and pushes the record file:
 
 - The job's `if:` keeps it to pull requests from the same repository; a fork's pull request is
   skipped.
-- Only `*.json` under the results directory is added. The `record` job's checkout used
+- Only `*.json` and `changes/*.diff` under the results directory are added. The `record` job's checkout used
   `persist-credentials: false`; this job needs the credentials to push, and it runs nothing that
   parses JUnit.
 - The `concurrency` group serialises pushes for one pull request; fetch, rebase and push are
@@ -303,7 +327,7 @@ or the labels leak into the input.
 - No failure messages or output are recorded; a record holds identities, outcomes, durations
   and one-line reasons.
 - At most 500 entries per record; more are counted (`truncated`) and a note says so.
-- A green first run writes nothing.
+- A run with no test cases in its input writes nothing; a green run is recorded.
 - The same test in two Playwright projects is one identity.
 - A flake is verified only by an attempt within one run (its attempts hold both a failure and a pass). Another CI run
   of the same pull request cannot verify it.

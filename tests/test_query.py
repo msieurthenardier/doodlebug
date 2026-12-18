@@ -285,7 +285,7 @@ def test_init_readme_text_names_no_consumer_and_points_at_the_recipe(tmp_path):
     r = _fresh(tmp_path)
     run_json("init", "--repo", str(r))
     text = (r / ".doodlebug" / "results" / "README.md").read_text()
-    assert "dbug tag" in text and "docs/ci-recipe.md" in text and "doodlebug.record/1" in text
+    assert "dbug tag" in text and "docs/ci-recipe.md" in text and "doodlebug.record/2" in text
     for name in ("the-one", "grafana", "discourse", "nextjs"):
         assert name not in text
 

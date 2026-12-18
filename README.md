@@ -111,6 +111,7 @@ auto = false                    # true: a query may start a background `dbug ind
 
 [results]                       # optional
 dir = "ci/records"              # where `dbug record` writes (default .doodlebug/results)
+# diff = false                  # store no diff of the tested change (default true)
 ```
 
 Globs follow git's `glob` pathspec rules (`*` stays inside a directory, `**` crosses them,
@@ -119,7 +120,9 @@ from a `--rev` tree, and it cannot set the cache location.
 
 ```bash
 dbug init [--print]                         # write an annotated example doodlebug.toml and create .doodlebug/results/ with a README (never overwrites); --print shows the example only
+dbug begin --out-state FILE                 # capture the tested state before a test run (see below)
 dbug record JUNIT... --key pr:N --run-id ID # record a CI run's failures as a results record (see below)
+dbug record JUNIT... --state FILE           # ... mapped at the state `dbug begin` captured
 dbug tag RECORD TEST --as flaky --reason "retry passed"   # triage an entry in a record (see below)
 dbug model fetch                            # download the pinned model (needs the network)
 dbug index [--all] [--rev TREE-ISH]         # prewarm keyword entries and vectors (no time limit)
@@ -135,13 +138,28 @@ dbug query ... --refresh-budget SECONDS     # time a query may spend embedding n
 
 **Results records.** `dbug record` reads the JUnit XML of a CI run (several files at once), maps
 each test case to a test id from your `[[tests]]` globs, and writes one JSON file per run, keyed
-by pull request or branch, that lists the tests that failed with their retries. It never opens
-the cache or the model, and a green first run writes nothing:
+by pull request, branch or commit (a local run needs no `--key` or `--run-id`), that lists which
+tests ran and the ones that failed, with their retries. A green run is recorded too. It never
+opens the cache or the model:
 
 ```bash
 dbug record junit/*.xml --key pr:42 --run-id 9001 --attempt 1 --commit "$HEAD_SHA" --target main
 dbug tag .doodlebug/results/pr-42-9001.json tests/e2e/test_cart.py --as flaky --reason "passed on retry"
 ```
+
+A record also keeps the **state** the run tested (a fingerprint of the working tree, uncommitted
+and untracked files included, and whether it was dirty) and the **change** (a diff of that state
+against the merge base with `--target`, or against HEAD, at most 64 KB, stored as
+`<results dir>/changes/<sha256>.diff`, only for a run with a failure). `dbug begin --out-state FILE` captures both before the
+run, and `dbug record --state FILE` uses them, so a red-first test that is not committed yet maps
+and is marked `new`; without `--state` the state is captured when `record` runs, and a note says
+so. Capturing never writes into your `.git`. Nothing private goes into a stored diff: files with
+deny-listed names, over 64 KB, or matching a secret pattern are withheld whole, counted and never
+named; `[results] diff = false` stores none. See docs/interface.md.
+
+A record says which run is which: `run.label` (`dbug record --label TEXT`, else
+`DOODLEBUG_RUN_LABEL`, else `ci` when `CI` is set; for example `agent:developer`, `runner`),
+`run.selection` (`--selection=ARG`, repeatable) and the `counts` of each attempt.
 
 `dbug tag` sets `real`, `flaky`, `broken_base`, `infra` or `unknown` on every entry with that test
 id (narrow with `--case`, `--class`, `--file`; `-` names an unmapped test; `--broken-by COMMIT`
@@ -222,7 +240,7 @@ call, a local path doodlebug already reads. The tools:
   itself as `query` (words, identifiers, paths or pasted `git diff` text; a bare commit id
   matches nothing); `rev` only picks which version of the test files to search, it is not the
   change.
-- `index_status` returns the same JSON as `dbug status` and is read-only.
+- `index_status` returns the same JSON as `dbug status` (its `results` section reports the recorded test runs: runs, failures by tag, usable failures, verified flakes, stored-diff health) and is read-only.
 
 An error comes back as a tool result with `is_error` set and a JSON body. The server is offline,
 like every query. See [docs/interface.md](docs/interface.md) ("Agent access").
@@ -266,6 +284,9 @@ uv run ruff check . && uv run ruff format --check .
 uv run doodlebug --version
 uv run dbug --version        # the same command, short name
 ```
+
+Every pytest session in this repository records itself into the committed `test-records/` (see
+`tests/recording.py`); set `DOODLEBUG_RECORD=0` to run without recording.
 
 ## License
 

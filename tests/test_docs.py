@@ -32,7 +32,7 @@ def test_the_interface_record_example_is_a_valid_record(tmp_path):
     path.write_text(blocks[0])
     rec = results.read(path)
     assert results.dumps(rec) == blocks[0]  # it is also the deterministic serialization
-    assert json.loads(blocks[0])["schema"] == "doodlebug.record/1"
+    assert json.loads(blocks[0])["schema"] == "doodlebug.record/2"
 
 
 def test_the_interface_doc_has_the_results_sections():
@@ -49,7 +49,11 @@ def test_the_interface_doc_has_the_results_sections():
     ):
         assert text.count(f"\n{heading}\n") == 1, heading
     compat = text.split("### Compatibility")[1].split("###")[0]
-    assert "doodlebug.record/1" in compat and "doodlebug.query/1" in compat
+    assert (
+        "doodlebug.record/1" in compat
+        and "doodlebug.record/2" in compat
+        and "doodlebug.query/1" in compat
+    )
     assert "Settled in Flight 3" in text
     assert "The results file schema" not in text
 

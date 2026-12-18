@@ -1,5 +1,5 @@
 """The ``doodlebug`` command line: ``query``, ``index``, ``status``, ``record``, ``tag``, ``init``,
-``mcp`` and ``model fetch``.
+``mcp``, ``begin`` and ``model fetch``.
 
 Every command prints one JSON object on stdout and nothing on stderr when it succeeds (the model
 libraries' warnings, logging and progress bars are silenced for the CLI's own process). An error is
@@ -13,7 +13,9 @@ import argparse
 import contextlib
 import json
 import os
+import signal
 import sys
+import time
 import warnings
 
 from doodlebug import (
@@ -23,14 +25,15 @@ from doodlebug import (
     git,
     junit,
     mapping,
+    report,
     results,
+    runstate,
     scaffold,
     semantic,
 )
 from doodlebug import config as config_mod
 from doodlebug.errors import DoodlebugError, UsageError
 from doodlebug.guard import offline_guard
-from doodlebug.versions import RECORD_SCHEMA
 
 _MCP_MODULES = ("mcp", "mcp_types", "anyio", "pydantic")  # a missing one means no `mcp` extra
 
@@ -95,24 +98,59 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser(
         "record",
-        help="record the failures in JUnit XML as this CI run's results record",
+        help="record a test run's results (JUnit XML) as a results record",
         description=(
             "Read JUnit XML (untrusted: no DOCTYPE, capped sizes), map each test case to a test "
-            "id by unique path suffix at the --commit tree, and merge the run's failures into "
-            "its record file (one JSON file per run). Offline; never opens the cache or the model."
+            "id by unique path suffix at the tested state (the --state file from `begin`, else the "
+            "working tree now, or the --commit tree when that is not HEAD), and merge the run "
+            "(which tests ran, and the failures) into its record file (one JSON file per run; a "
+            "run with no failures is recorded too). Offline; never opens the cache or the model."
         ),
     )
     r.add_argument("junit", nargs="+", metavar="JUNIT", help="JUnit XML files; - reads stdin once")
     r.add_argument(
-        "--key", required=True, metavar="pr:N|branch:NAME", help="what the run belongs to"
+        "--key",
+        metavar="pr:N|branch:NAME|commit:SHA",
+        help="what the run belongs to (default: branch:<current branch>, or commit:<--commit> "
+        "when HEAD is detached or --commit is not HEAD)",
     )
-    r.add_argument("--run-id", required=True, metavar="ID", help="the CI run's id")
+    r.add_argument(
+        "--run-id",
+        metavar="ID",
+        help="the run's id (default: a UTC time and 8 random hex characters, one file per call)",
+    )
     r.add_argument(
         "--attempt", type=int, metavar="N", help="re-run attempt number (default: the next one)"
     )
     r.add_argument("--url", metavar="URL", help="the run's web address")
     r.add_argument(
-        "--commit", default="HEAD", metavar="REV", help="the commit under test (default HEAD)"
+        "--label",
+        metavar="TEXT",
+        help="which run this is, e.g. agent:developer (default: $DOODLEBUG_RUN_LABEL, else `ci` "
+        "when $CI is set; at most 64 of A-Z a-z 0-9 . _ : / -)",
+    )
+    r.add_argument(
+        "--selection",
+        metavar="ARG",
+        action="append",
+        help="a test-selection argument of the run to store (repeat; at most 32, 200 characters "
+        "each, scanned for secrets; default: none)",
+    )
+    r.add_argument(
+        "--commit", metavar="REV", help="the commit under test (default HEAD, or the state's)"
+    )
+    r.add_argument(
+        "--state",
+        metavar="FILE",
+        help="the state file `dbug begin` wrote before the run (else it is captured now)",
+    )
+    r.add_argument(
+        "--complete",
+        action="store_true",
+        help=(
+            "each test file listed in the input ran whole (nothing deselected): only then can "
+            "the run's passes confirm a flake"
+        ),
     )
     r.add_argument(
         "--tested-commit", metavar="REV", help="the commit the tests ran on, if it is another one"
@@ -120,6 +158,29 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--target", metavar="BRANCH", help="the branch the change merges into")
     r.add_argument("--out", metavar="DIR", help="results directory (default: [results] dir)")
     _common(r, rev=False)
+
+    b = sub.add_parser(
+        "begin",
+        help="capture the state a test run is about to test (before the run)",
+        description=(
+            "Fingerprint the working tree (uncommitted and untracked, not-ignored files "
+            "included), store the change against the merge base with --target (or HEAD), and the "
+            "discovered test set, in the state file; `dbug record --state FILE` uses it. Never "
+            "writes into the repository's .git or working tree; use one state file per run, "
+            "outside the repository."
+        ),
+    )
+    b.add_argument("--out-state", required=True, metavar="FILE", help="the state file to write")
+    b.add_argument("--target", metavar="BRANCH", help="the branch the change merges into")
+    b.add_argument("--out", metavar="DIR", help="results directory (default: [results] dir)")
+    b.add_argument(
+        "--junit",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="a JUnit file the run will write, kept out of the state (repeat; as given to record)",
+    )
+    _common(b, rev=False)
 
     t = sub.add_parser(
         "tag",
@@ -180,52 +241,169 @@ def _dump(obj: dict) -> None:
     sys.stdout.write(render_json(obj) + "\n")
 
 
-def _record(args: argparse.Namespace) -> dict:
-    report = junit.read(args.junit)
-    repo = git.open_repo(args.repo)
-    notes = list(report.notes)
+def _config_for(args: argparse.Namespace, repo: git.Repo, notes: list[str]) -> config_mod.Config:
     explicit = config_mod.explicit_path(args.config)
     if explicit is None and (repo.bare or not (repo.root / config_mod.CONFIG_NAME).is_file()):
-        cfg = config_mod.Config()
         notes.append("no doodlebug.toml; every case is unmapped")
-    else:
-        cfg = config_mod.load(config_mod.locate(repo, args.config))
-        if not cfg.tests:
-            notes.append("the config names no tests; every case is unmapped")
-    if cfg.tests:
-        mapper, count_ambiguous = mapping.lazy_mapper(repo, cfg, args.commit)
-    else:  # nothing is named: discovery is not run
-        mapper, count_ambiguous = (lambda x: (None, None)), (lambda: 0)
+        return config_mod.Config()
+    cfg = config_mod.load(config_mod.locate(repo, args.config))
+    if not cfg.tests:
+        notes.append("the config names no tests; every case is unmapped")
+    return cfg
+
+
+def _artifacts(repo: git.Repo, paths: list[str]) -> list[str]:
+    """Run output named on the command line, as repository-relative paths (those inside it)."""
+    root = os.path.realpath(repo.root)
+    out = []
+    for p in paths:
+        if p == "-":
+            continue
+        full = os.path.realpath(p)
+        if full.startswith(root + os.sep):
+            out.append(os.path.relpath(full, root).replace(os.sep, "/"))
+    return out
+
+
+@contextlib.contextmanager
+def _terminate_cleanly():
+    """SIGTERM and SIGINT raise SystemExit, so temporary directories are removed."""
+
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+
+    saved = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            saved[sig] = signal.signal(sig, handler)
+    except ValueError:  # not the main thread
+        saved = {}
+    try:
+        yield
+    finally:
+        for sig, old in saved.items():
+            signal.signal(sig, old)
+
+
+def _begin(args: argparse.Namespace) -> dict:
+    repo = git.open_repo(args.repo)
+    if repo.bare:
+        raise UsageError("a bare repository has no working tree to capture")
+    notes: list[str] = []
+    cfg = _config_for(args, repo, notes)
+    directory = results.results_dir(repo, cfg, args.out)
+    forbid = [repo.root, directory]
+    runstate.check_out_path(args.out_state, forbid)
+    with _terminate_cleanly():
+        state = runstate.capture(
+            repo,
+            cfg,
+            results_rel=results.rel_in_repo(repo, directory),
+            target=args.target,
+            diff=cfg.results_diff,
+            captured="begin",
+            artifacts=_artifacts(repo, args.junit),
+        )
+    path = runstate.write_state(args.out_state, state, forbid=forbid)
+    return {
+        "path": str(path),
+        "fingerprint": state.fingerprint,
+        "dirty": state.dirty,
+        "captured": state.captured,
+        "against": state.against,
+        "tests": len(state.tests),
+        "change": {
+            "bytes": state.bytes,
+            "files": state.files,
+            "withheld": state.withheld,
+            "cut": state.cut,
+        },
+        "seconds": state.seconds,
+        "notes": [*notes, *state.notes],
+    }
+
+
+def _state_for(
+    args: argparse.Namespace,
+    repo: git.Repo,
+    cfg: config_mod.Config,
+    directory,
+    artifacts: list[str],
+    notes: list[str],
+) -> runstate.RunState:
+    """The state the run is recorded against: the state file's when it is good and agrees with
+    the command line, else a fresh capture (with a note giving the reason)."""
+    explicit = results.resolve_rev(repo, args.commit, "commit") if args.commit else None
+    if args.state:
+        state, reason = runstate.read_state(args.state)
+        extra: list[str] = []
+        if state is not None:
+            state, extra = runstate.check_state(repo, state)
+            reason = extra[0] if state is None else None
+        if state is not None and explicit is not None and explicit != state.commit:
+            reason, state = "--commit names another commit than the state", None
+        elif state is not None and args.target is not None and args.target != state.target:
+            reason, state = "--target differs from the state's", None
+        if state is not None:
+            notes.extend(extra)
+            return state
+        notes.append(f"the state file was not used ({reason}); the state is captured now")
+    commit_id = explicit or results.resolve_rev(repo, "HEAD", "commit")
+    return results.capture_state(
+        repo, cfg, commit_id, directory=directory, target=args.target, artifacts=artifacts
+    )
+
+
+def _record(args: argparse.Namespace) -> dict:
+    started = time.monotonic()
+    parsed = junit.read(args.junit)
+    repo = git.open_repo(args.repo)
+    notes = list(parsed.notes)
+    label, label_notes = results.resolve_label(args.label)
+    notes.extend(label_notes)
+    cfg = _config_for(args, repo, notes)
+    directory = results.results_dir(repo, cfg, args.out)
+    artifacts = _artifacts(repo, args.junit)
+    state = _state_for(args, repo, cfg, directory, artifacts, notes)
+    mapper, count_ambiguous = mapping.mapper_for(state.tests)
+    universe = mapping.universe_for(state.tests) if state.tests else None
 
     summary = results.record_run(
-        report.executions,
+        parsed.executions,
         repo=repo,
         config=cfg,
         key=args.key,
         run_id=args.run_id,
         url=args.url,
+        label=label,
+        selection=args.selection,
         attempt=args.attempt,
-        commit=args.commit,
+        commit=args.commit or "HEAD",
         tested_commit=args.tested_commit,
         target=args.target,
         out=args.out,
         source="junit",
-        files=report.files,
-        digest=report.digest,
+        files=parsed.files,
+        digest=parsed.digest,
         mapper=mapper,
+        universe=universe,
         notes=notes,
+        state=state,
+        artifacts=artifacts,
+        complete=True if args.complete else None,
     )
     counts = summary["counts"]
     cases, unmapped = counts.get("cases"), counts.get("unmapped")
     summary["mapped"] = cases - unmapped if cases is not None and unmapped is not None else None
     summary["unmapped"] = unmapped
-    merged = summary["written"]  # a no-op, or green input on a first run, is not written
+    merged = summary["written"]  # a no-op, or input with no test cases, is not written
     summary["ambiguous"] = count_ambiguous() if merged else None
     if merged and cases and summary["mapped"] * 2 < cases:
         summary["notes"].append(
             f"only {summary['mapped']} of {cases} tests mapped to a test id: often a wrong "
             "checkout, or jest-junit without addFileAttribute"
         )
+    summary["seconds"] = round(time.monotonic() - started, 3)
     return summary
 
 
@@ -255,7 +433,7 @@ def _tag(args: argparse.Namespace) -> dict:
             "failure and a pass"
         )
     return {
-        "schema": RECORD_SCHEMA,
+        "schema": results.schema_of(new),
         "path": str(args.record),
         "tagged": [results.entry_to_json(e) for e in tagged],
         "notes": notes,
@@ -297,9 +475,11 @@ def _run(args: argparse.Namespace) -> int:
             return background.run_child(args.background, build, _dump)
         _dump(build())
     elif args.command == "status":
-        _dump(engine.status(repo=args.repo, config=args.config, rev=args.rev, scope=scope))
+        _dump(report.status(repo=args.repo, config=args.config, rev=args.rev, scope=scope))
     elif args.command == "record":
         _dump(_record(args))
+    elif args.command == "begin":
+        _dump(_begin(args))
     elif args.command == "tag":
         _dump(_tag(args))
     elif args.command == "model":

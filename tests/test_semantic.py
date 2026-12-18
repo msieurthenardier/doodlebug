@@ -230,7 +230,7 @@ def test_keyword_only_and_config_mode_do_not_load_the_model(semrepo):
 # --- the refresh -------------------------------------------------------------------------------
 def test_state_none_loads_no_model_and_the_core_imports_no_ml_libraries(semrepo):
     code = (
-        "import sys, json, doodlebug\n"
+        "import sys, json, doodlebug, doodlebug.runstate, doodlebug.results, doodlebug.mapping\n"
         "bad = ('torch', 'transformers', 'numpy', 'mcp', 'anyio', 'pydantic')\n"
         "assert not [m for m in bad if m in sys.modules], 'import'\n"
         "from doodlebug import engine\n"
@@ -238,7 +238,8 @@ def test_state_none_loads_no_model_and_the_core_imports_no_ml_libraries(semrepo)
         "assert not [m for m in bad if m in sys.modules], 'keyword-only query'\n"
         "d = engine.search('checkout_cart', repo=sys.argv[1]).to_dict()\n"
         "assert not [m for m in bad if m in sys.modules], 'state none'\n"
-        "s = engine.status(repo=sys.argv[1])\n"
+        "from doodlebug import report\n"
+        "s = report.status(repo=sys.argv[1])\n"
         "assert not [m for m in bad if m in sys.modules], 'status'\n"
         "print(json.dumps([d['index']['vectors'], d['notes'], s['vectors']]))\n"
     )
@@ -553,7 +554,7 @@ def test_model_fetch_refuses_pickle_only_weights(tmp_path, monkeypatch):
 def test_only_model_fetch_runs_without_the_offline_guard(tmp_path, monkeypatch):
     import socket
 
-    from doodlebug import cli
+    from doodlebug import cli, report
 
     real_connect = socket.socket.connect
     seen = {}
@@ -561,7 +562,7 @@ def test_only_model_fetch_runs_without_the_offline_guard(tmp_path, monkeypatch):
         semantic, "fetch", lambda r, v: seen.update(fetch=socket.socket.connect) or {}
     )
     monkeypatch.setattr(
-        engine, "status", lambda **kw: seen.update(status=socket.socket.connect) or {}
+        report, "status", lambda **kw: seen.update(status=socket.socket.connect) or {}
     )
     pin = tmp_path / "pin.toml"
     pin.write_text(f'version = 1\n[model]\nrepo = "some/model"\nrevision = "{"b" * 40}"\n')

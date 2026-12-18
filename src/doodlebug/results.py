@@ -1,10 +1,11 @@
-"""Results records, ``doodlebug.record/1``: one JSON file per CI run, listing the tests that failed.
+"""Results records, ``doodlebug.record/2``: one JSON file per run, listing which tests ran and the
+ones that failed. Version 1 files are still read and written back as version 1.
 
-A record holds the run's identity (a PR or branch key, a run id, the commit tested), its attempts
-(CI re-runs of the same run) and one entry per test identity that failed or errored in any
-attempt. This module defines the types, a validating reader, a deterministic atomic writer, the
-merge of one attempt's executions into a record, and the one high-level call, :func:`record_run`.
-It reads no JUnit and opens no cache; it never loads a model.
+A record holds the run's identity (a PR, branch or commit key, a run id, the commit tested), its
+attempts (re-runs of the same run, each with the ids that ran) and one entry per test identity
+that failed or errored in any attempt. This module defines the types, a validating reader, a
+deterministic atomic writer, the merge of one attempt's executions into a record, and the one
+high-level call, :func:`record_run`. It reads no JUnit and opens no cache; it never loads a model.
 
 Every type keeps the keys it does not know in ``extra``, so a round trip preserves them at every
 level. Writers are last-writer-wins: the recipe runs one ``record`` per CI run.
@@ -18,6 +19,9 @@ import json
 import math
 import os
 import re
+import secrets
+import stat
+import sys
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -26,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from doodlebug import __version__, git
+from doodlebug import __version__, git, runstate
 from doodlebug import config as config_mod
 from doodlebug.errors import (
     ConfigError,
@@ -34,12 +38,14 @@ from doodlebug.errors import (
     RecordError,
     UsageError,
 )
-from doodlebug.versions import RECORD_SCHEMA
+from doodlebug.versions import RECORD_MAJORS, RECORD_SCHEMA
 
 OUTCOMES = ("failed", "error", "passed", "skipped")
 FAILING = ("failed", "error")
 TAGS = ("unknown", "real", "flaky", "broken_base", "infra")
 SOURCES = ("junit", "library")
+CAPTURED = runstate.CAPTURED  # when a state was captured: "begin", "record" or "commit"
+AGAINST = runstate.AGAINST
 
 MAX_ENTRIES = 500
 MAX_ATTEMPTS = 100
@@ -50,8 +56,19 @@ CAP_RUN_ID = 200  # run.id and a branch key
 CAP_REASON = 200
 CAP_URL = 2000
 NAME_CAP = 80  # one part of a file name
+MAX_RAN = 5000  # ids one attempt's `ran` lists (the rest are counted in `truncated`)
+MAX_RAN_TOTAL = 50000  # ids (ran and skipped) stored across one record's attempts
+TIERS = ("all", "expensive", "cheap")  # the `ran.tier` shorthands, in precedence order
+
+MAX_LABEL = 64
+MAX_SELECTION = 32
+CAP_SELECTION_ARG = 200
+_LABEL = re.compile(r"[A-Za-z0-9._:-][A-Za-z0-9._:/-]{0,63}")  # no leading /
+_ABSOLUTE = re.compile(r"[/~\\]|[A-Za-z]:")
+_TRUE = ("1", "true", "yes", "on")
 
 _HEX_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 _HEX_DIGEST = re.compile(r"[0-9a-f]{1,128}")
 _CREATED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 _SCHEMA = re.compile(r"doodlebug\.record/(\d+)")
@@ -76,7 +93,7 @@ class Execution:
 
 @dataclass(frozen=True)
 class Counts:
-    """An attempt's counts over the distinct identities in it; None for a library attempt."""
+    """An attempt's counts over the distinct identities in it (null only in an older record)."""
 
     cases: int | None = None
     passed: int | None = None
@@ -92,8 +109,32 @@ class Counts:
 
 @dataclass(frozen=True)
 class Run:
+    """``label`` says which run is which (`agent:developer`, `ci`); ``selection`` is the capped,
+    scanned arguments that chose the tests (a hook-recorded run); both are optional."""
+
     id: str
     url: str | None = None
+    label: str | None = None
+    selection: tuple[str, ...] | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Ran:
+    """Which test ids ran in one attempt (version 2). ``tier`` names the whole of a tier (then
+    ``ids`` is empty); ``count`` and ``hash`` always describe the full sorted list. ``complete``
+    is True when every file listed ran whole (nothing deselected or unselected), None when that
+    is not known; ``partial`` lists the test ids with at least one case left out. Only a complete
+    attempt's ran ids count as passes in flake derivation."""
+
+    tier: str | None
+    count: int
+    hash: str
+    ids: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
+    truncated: int = 0
+    complete: bool | None = None
+    partial: tuple[str, ...] = ()
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -106,6 +147,11 @@ class Attempt:
     digest: str | None
     counts: Counts
     extra: Mapping[str, Any] = field(default_factory=dict)
+    ran: Ran | None = None  # version 2 only
+    fingerprint: str | None = None  # version 2: the tested state this attempt ran on
+    changed: bool = (
+        False  # version 2: the tree changed between begin and record (`changed_during_run`)
+    )
 
 
 @dataclass(frozen=True)
@@ -130,6 +176,35 @@ class Entry:
     reason: str | None = None
     broken_by: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)  # `verified` is derived, never stored
+    new: bool | None = None  # version 2: the owner path is absent from the reference tree
+
+
+@dataclass(frozen=True)
+class State:
+    """The working-tree state the record's first attempt ran on (version 2)."""
+
+    fingerprint: str
+    dirty: bool
+    captured: str  # "begin" | "record" | "commit"
+    changed_during_run: bool = False
+    record_fingerprint: str | None = (
+        None  # the fingerprint taken again at record time, if it differs
+    )
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Change:
+    """The stored diff of the change a run tested (version 2); ``hash`` names
+    ``changes/<hash>.diff``, and is None when no diff was stored."""
+
+    hash: str | None
+    bytes: int
+    files: int  # files included in the diff
+    withheld: int  # files kept out (a deny-listed name, over the size limit, or a secret)
+    cut: int  # files dropped by the 64 KB cap
+    against: str  # "base" | "head"
+    extra: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -145,6 +220,9 @@ class Record:
     attempts: tuple[Attempt, ...] = ()
     tests: tuple[Entry, ...] = ()
     extra: Mapping[str, Any] = field(default_factory=dict)
+    version: int = 2  # the schema's major version this record is written as
+    state: State | None = None  # version 2 only
+    change: Change | None = None  # version 2 only
 
 
 @dataclass(frozen=True)
@@ -159,6 +237,7 @@ class AttemptResult:
 
 
 Mapper = Callable[[Execution], "tuple[str | None, bool | None]"]
+Universe = Mapping[str, frozenset[str]]  # tier -> the test ids in it
 
 
 # --- small helpers --------------------------------------------------------------------------
@@ -198,10 +277,18 @@ def _known_duration(d: object) -> float | None:
     return d if math.isfinite(d) and d >= 0 else None
 
 
-def _now_text(now: Callable[[], datetime] | None) -> str:
+def _utc_now(now: Callable[[], datetime] | None) -> datetime:
     t = (now or (lambda: datetime.now(UTC)))()
-    t = t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC)
-    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC)
+
+
+def _now_text(now: Callable[[], datetime] | None) -> str:
+    return _utc_now(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def schema_of(rec: Record) -> str:
+    """The schema name a record is written under (``doodlebug.record/1`` or ``/2``)."""
+    return f"doodlebug.record/{rec.version}"
 
 
 def _url_problem(url: object) -> str | None:
@@ -249,7 +336,7 @@ def _created_problem(created: object) -> str | None:
 
 # --- keys and file names --------------------------------------------------------------------
 def parse_key(text: str) -> dict:
-    """``pr:123`` or ``branch:NAME`` as the record's key object."""
+    """``pr:123``, ``branch:NAME`` or ``commit:SHA`` as the record's key object."""
     kind, sep, value = str(text).partition(":")
     if sep and kind == "pr":
         if not re.fullmatch(r"[0-9]{1,12}", value) or int(value) < 1:
@@ -260,12 +347,17 @@ def parse_key(text: str) -> dict:
         if not name.strip() or "\n" in name or "\0" in name:
             raise UsageError(f"bad key {text!r}: a branch name must not be empty")
         return {"branch": name}
-    raise UsageError(f"bad key {text!r}: use pr:NUMBER or branch:NAME")
+    if sep and kind == "commit":
+        if not _HEX_ID.fullmatch(value):
+            raise UsageError(f"bad key {text!r}: a commit is 40 or 64 lowercase hex characters")
+        return {"commit": value}
+    raise UsageError(f"bad key {text!r}: use pr:NUMBER, branch:NAME or commit:SHA")
 
 
-def _key_problem(key: object) -> str | None:
+def _key_problem(key: object, version: int = 2) -> str | None:
+    kinds = "pr or branch" if version < 2 else "pr, branch or commit"
     if not isinstance(key, Mapping) or len(key) != 1:
-        return "key must be exactly one of pr or branch"
+        return f"key must be exactly one of {kinds}"
     ((k, v),) = key.items()
     if k == "pr":
         return None if _is_int(v) and v >= 1 else "key.pr must be an integer of 1 or more"
@@ -273,7 +365,11 @@ def _key_problem(key: object) -> str | None:
         if _is_str(v) and v and len(v) <= CAP_RUN_ID:
             return None
         return "key.branch must be a non-empty string"
-    return "key must be exactly one of pr or branch"
+    if k == "commit" and version >= 2:
+        if _is_str(v) and _HEX_ID.fullmatch(v):
+            return None
+        return "key.commit must be 40 or 64 lowercase hex characters"
+    return f"key must be exactly one of {kinds}"
 
 
 def _safe_part(raw: str) -> str:
@@ -292,6 +388,8 @@ def file_name(key: Mapping[str, Any], run_id: str | int) -> str:
     the raw value when it had to change."""
     if "pr" in key:
         raw_key = f"pr-{key['pr']}"
+    elif "commit" in key:
+        raw_key = f"commit-{key['commit']}"
     else:
         raw_key = f"branch-{key['branch']}"
     return f"{_safe_part(raw_key)}-{_safe_part(str(run_id))}.json"
@@ -341,27 +439,83 @@ def _counts_from_json(raw: object) -> Counts:
 
 
 def _run_to_json(r: Run) -> dict:
-    return {"id": r.id, "url": r.url, **_sorted_extra(r.extra)}
-
-
-def _attempt_to_json(a: Attempt) -> dict:
     return {
+        "id": r.id,
+        "url": r.url,
+        "label": r.label,
+        "selection": None if r.selection is None else list(r.selection),
+        **_sorted_extra(r.extra),
+    }
+
+
+_RAN_KEYS = ("tier", "count", "hash", "ids", "skipped", "truncated", "complete", "partial")
+
+
+def _ran_to_json(r: Ran) -> dict:
+    return {
+        "tier": r.tier,
+        "count": r.count,
+        "hash": r.hash,
+        "ids": list(r.ids),
+        "skipped": list(r.skipped),
+        "truncated": r.truncated,
+        "complete": r.complete,
+        "partial": list(r.partial),
+        **_sorted_extra(r.extra),
+    }
+
+
+def _ran_from_json(raw: object) -> Ran:
+    raw = _obj(raw, "ran")
+    extra = _take(raw, _RAN_KEYS, "ran", optional=("complete", "partial"))
+    return Ran(
+        raw["tier"],
+        raw["count"],
+        raw["hash"],
+        tuple(_list(raw["ids"], "ran ids")),
+        tuple(_list(raw["skipped"], "ran skipped")),
+        raw["truncated"],
+        raw.get("complete"),
+        tuple(_list(raw.get("partial", []), "ran partial")),
+        extra,
+    )
+
+
+def _attempt_to_json(a: Attempt, version: int = 2) -> dict:
+    out = {
         "n": a.n,
         "source": a.source,
         "tested_commit": a.tested_commit,
         "files": list(a.files),
         "digest": a.digest,
         "counts": _counts_to_json(a.counts),
-        **_sorted_extra(a.extra),
     }
+    if a.ran is not None:
+        out["ran"] = _ran_to_json(a.ran)
+    if version >= 2:
+        out["fingerprint"] = a.fingerprint
+        out["changed"] = a.changed
+    return {**out, **_sorted_extra(a.extra)}
 
 
-_ATTEMPT_KEYS = ("n", "source", "tested_commit", "files", "digest", "counts")
+_ATTEMPT_KEYS = (
+    "n",
+    "source",
+    "tested_commit",
+    "files",
+    "digest",
+    "counts",
+    "ran",
+    "fingerprint",
+    "changed",
+)
 
 
-def _attempt_from_json(raw: object) -> Attempt:
+def _attempt_from_json(raw: object, version: int = 2) -> Attempt:
     raw = _obj(raw, "attempt")
-    extra = _take(raw, _ATTEMPT_KEYS, "attempt")
+    if version < 2 and ("fingerprint" in raw or "changed" in raw):
+        raise RecordError("an attempt has `fingerprint` or `changed`, which version 1 cannot hold")
+    extra = _take(raw, _ATTEMPT_KEYS, "attempt", optional=("ran", "fingerprint", "changed"))
     return Attempt(
         raw["n"],
         raw["source"],
@@ -370,6 +524,9 @@ def _attempt_from_json(raw: object) -> Attempt:
         raw["digest"],
         _counts_from_json(raw["counts"]),
         extra,
+        _ran_from_json(raw["ran"]) if "ran" in raw else None,
+        raw.get("fingerprint"),
+        raw.get("changed", False),
     )
 
 
@@ -392,8 +549,9 @@ def verified(entry: Entry) -> bool | None:
     return "passed" in results and bool(results & set(FAILING))
 
 
-def entry_to_json(e: Entry) -> dict:
+def entry_to_json(e: Entry, version: int = 2) -> dict:
     d = round(e.duration, 3) if e.duration is not None else None
+    new = {"new": e.new} if version >= 2 else {}
     return {
         "id": e.id,
         "class": e.class_,
@@ -406,6 +564,7 @@ def entry_to_json(e: Entry) -> dict:
         "reason": e.reason,
         "verified": verified(e),
         "broken_by": e.broken_by,
+        **new,
         **_sorted_extra(e.extra),
     }
 
@@ -422,12 +581,15 @@ _ENTRY_KEYS = (
     "reason",
     "verified",
     "broken_by",
+    "new",
 )
 
 
-def _entry_from_json(raw: object) -> Entry:
+def _entry_from_json(raw: object, version: int = 2) -> Entry:
     raw = _obj(raw, "test entry")
-    extra = _take(raw, _ENTRY_KEYS, "test entry")
+    if version < 2 and "new" in raw:
+        raise RecordError("a test entry has `new`, which a version 1 record cannot hold")
+    extra = _take(raw, _ENTRY_KEYS, "test entry", optional=("new",))
     duration = raw["duration"]
     if isinstance(duration, int | float) and not isinstance(duration, bool):
         duration = float(duration)
@@ -445,6 +607,7 @@ def _entry_from_json(raw: object) -> Entry:
         raw["reason"],
         raw["broken_by"],
         extra,
+        raw.get("new"),
     )
 
 
@@ -464,12 +627,48 @@ _TOP_KEYS = (
     "created",
     "attempts",
     "tests",
+    "state",
+    "change",
 )
 
 
+_STATE_KEYS = ("fingerprint", "dirty", "captured", "changed_during_run", "record_fingerprint")
+_CHANGE_KEYS = ("hash", "bytes", "files", "withheld", "cut", "against")
+
+
+def state_to_json(s: State) -> dict:
+    out = {k: getattr(s, k) for k in _STATE_KEYS}
+    return {**out, **_sorted_extra(s.extra)}
+
+
+def change_to_json(c: Change) -> dict:
+    out = {k: getattr(c, k) for k in _CHANGE_KEYS}
+    return {**out, **_sorted_extra(c.extra)}
+
+
+def _state_from_json(raw: object) -> State:
+    raw = _obj(raw, "state")
+    extra = _take(raw, _STATE_KEYS, "state")
+    return State(*(raw[k] for k in _STATE_KEYS), extra=extra)
+
+
+def _change_from_json(raw: object) -> Change:
+    raw = _obj(raw, "change")
+    extra = _take(raw, _CHANGE_KEYS, "change")
+    return Change(*(raw[k] for k in _CHANGE_KEYS), extra=extra)
+
+
 def to_json(rec: Record) -> dict:
+    v2 = (
+        {
+            "state": state_to_json(rec.state) if rec.state else None,
+            "change": change_to_json(rec.change) if rec.change else None,
+        }
+        if rec.version >= 2
+        else {}
+    )
     return {
-        "schema": RECORD_SCHEMA,
+        "schema": schema_of(rec),
         "created_by": rec.created_by,
         "key": dict(rec.key),
         "run": _run_to_json(rec.run),
@@ -478,8 +677,9 @@ def to_json(rec: Record) -> dict:
         "target": rec.target,
         "base": rec.base,
         "created": rec.created,
-        "attempts": [_attempt_to_json(a) for a in rec.attempts],
-        "tests": [entry_to_json(e) for e in sorted(rec.tests, key=_sort_key)],
+        "attempts": [_attempt_to_json(a, rec.version) for a in rec.attempts],
+        "tests": [entry_to_json(e, rec.version) for e in sorted(rec.tests, key=_sort_key)],
+        **v2,
         **_sorted_extra(rec.extra),
     }
 
@@ -490,28 +690,41 @@ def from_json(raw: object) -> Record:
     m = _SCHEMA.fullmatch(schema) if isinstance(schema, str) else None
     if not m:
         raise RecordError(f"not a doodlebug record (schema {schema!r})")
-    if int(m.group(1)) > 1:
+    version = int(m.group(1))
+    if version > max(RECORD_MAJORS):
         raise RecordError(
             f"record schema {schema} was written by a newer doodlebug; "
-            f"this one reads {RECORD_SCHEMA}"
+            f"this one reads up to {RECORD_SCHEMA}"
         )
-    if int(m.group(1)) < 1:
+    if version not in RECORD_MAJORS:
         raise RecordError(f"unsupported record schema {schema!r}")
-    extra = _take(raw, _TOP_KEYS, "the record")
+    if version < 2 and ("state" in raw or "change" in raw):
+        raise RecordError(
+            "the record has `state` or `change`, which a version 1 record cannot hold"
+        )
+    extra = _take(raw, _TOP_KEYS, "the record", optional=("state", "change"))
     run = _obj(raw["run"], "run")
-    run_extra = _take(run, ("id", "url"), "run")
+    run_extra = _take(
+        run, ("id", "url", "label", "selection"), "run", optional=("label", "selection")
+    )
+    selection = run.get("selection")
+    if selection is not None:
+        selection = tuple(_list(selection, "run selection"))
     rec = Record(
         raw["created_by"],
         _obj(raw["key"], "key"),
-        Run(run["id"], run["url"], run_extra),
+        Run(run["id"], run["url"], run.get("label"), selection, run_extra),
         raw["commit"],
         raw["tree"],
         raw["target"],
         raw["base"],
         raw["created"],
-        tuple(_attempt_from_json(a) for a in _list(raw["attempts"], "attempts")),
-        tuple(_entry_from_json(e) for e in _list(raw["tests"], "tests")),
+        tuple(_attempt_from_json(a, version) for a in _list(raw["attempts"], "attempts")),
+        tuple(_entry_from_json(e, version) for e in _list(raw["tests"], "tests")),
         extra,
+        version,
+        _state_from_json(raw["state"]) if raw.get("state") is not None else None,
+        _change_from_json(raw["change"]) if raw.get("change") is not None else None,
     )
     validate(rec)
     return rec
@@ -543,7 +756,80 @@ def _validate_counts(c: Counts, where: str) -> None:
         raise RecordError(f"{where} `results_dropped` must be an integer of 0 or more")
 
 
-def _validate_entry(e: Entry, attempts: set[int]) -> None:
+def _sorted_unique_ids(ids: object, where: str) -> None:
+    if not isinstance(ids, tuple):
+        raise RecordError(f"{where} must be a list")
+    if not all(_is_str(i) and i for i in ids):
+        raise RecordError(f"{where} must be non-empty strings")
+    if any(len(i) > CAP_TEXT for i in ids):
+        raise RecordError(f"{where} holds an id longer than {CAP_TEXT} characters")
+    if any(a >= b for a, b in zip(ids, ids[1:], strict=False)):
+        raise RecordError(f"{where} must be sorted, with no duplicates")
+
+
+def _validate_ran(r: object, where: str) -> int:
+    """Raise RecordError for a bad ``ran``; return the ids it stores."""
+    if not isinstance(r, Ran):
+        raise RecordError(f"{where} must be an object")
+    if r.tier is not None and r.tier not in TIERS:
+        raise RecordError(f"{where} has an unknown tier {r.tier!r}")
+    for name, v in (("count", r.count), ("truncated", r.truncated)):
+        if not (_is_int(v) and v >= 0):
+            raise RecordError(f"{where} `{name}` must be an integer of 0 or more")
+    if not (_is_str(r.hash) and _HEX_SHA256.fullmatch(r.hash)):
+        raise RecordError(f"{where} `hash` must be 64 lowercase hex characters")
+    _sorted_unique_ids(r.ids, f"{where} ids")
+    _sorted_unique_ids(r.skipped, f"{where} skipped")
+    _sorted_unique_ids(r.partial, f"{where} partial")
+    if r.complete is not None and not isinstance(r.complete, bool):
+        raise RecordError(f"{where} `complete` must be true, false or null")
+    if len(r.ids) > MAX_RAN or len(r.skipped) > MAX_RAN or len(r.partial) > MAX_RAN:
+        raise RecordError(f"{where} lists more than {MAX_RAN} ids")
+    if r.tier is not None:
+        if r.ids or r.truncated:
+            raise RecordError(f"{where} names a tier, so `ids` must be empty and not truncated")
+    elif r.count < len(r.ids) or r.truncated != r.count - len(r.ids):
+        raise RecordError(f"{where} `count` does not match its ids and `truncated`")
+    elif not r.truncated and not set(r.skipped) <= set(r.ids):
+        raise RecordError(f"{where} `skipped` must be among its ids")
+    return len(r.ids) + len(r.skipped) + len(r.partial)
+
+
+def _validate_state(s: object) -> None:
+    if not isinstance(s, State):
+        raise RecordError("state must be an object")
+    for what, v in (("fingerprint", s.fingerprint), ("record_fingerprint", s.record_fingerprint)):
+        if v is None and what == "record_fingerprint":
+            continue
+        if not (_is_str(v) and _HEX_ID.fullmatch(v)):
+            raise RecordError(f"state {what} must be 40 or 64 lowercase hex characters")
+    if s.captured not in CAPTURED:
+        raise RecordError(f"state has an unknown `captured` {s.captured!r}")
+    for what, b in (("dirty", s.dirty), ("changed_during_run", s.changed_during_run)):
+        if not isinstance(b, bool):
+            raise RecordError(f"state {what} must be true or false")
+    if s.changed_during_run != (s.record_fingerprint is not None):
+        raise RecordError("state `record_fingerprint` is set exactly when `changed_during_run` is")
+
+
+def _validate_change(c: object) -> None:
+    if not isinstance(c, Change):
+        raise RecordError("change must be an object")
+    if c.hash is not None and not (_is_str(c.hash) and _HEX_SHA256.fullmatch(c.hash)):
+        raise RecordError("change hash must be 64 lowercase hex characters or null")
+    for what in ("bytes", "files", "withheld", "cut"):
+        v = getattr(c, what)
+        if not (_is_int(v) and v >= 0):
+            raise RecordError(f"change `{what}` must be an integer of 0 or more")
+    if c.bytes > runstate.MAX_DIFF:
+        raise RecordError(f"change `bytes` is more than {runstate.MAX_DIFF}")
+    if c.hash is None and (c.bytes or c.files):
+        raise RecordError("a change with no hash has no bytes or files")
+    if c.against not in AGAINST:
+        raise RecordError(f"change has an unknown `against` {c.against!r}")
+
+
+def _validate_entry(e: Entry, attempts: set[int], version: int = 2) -> None:
     where = f"test entry {e.id or e.case or e.file!r}"
     _text_or_none(e.id, f"{where} id", CAP_TEXT)
     for name, v in (("class", e.class_), ("case", e.case), ("file", e.file)):
@@ -558,6 +844,8 @@ def _validate_entry(e: Entry, attempts: set[int]) -> None:
         raise RecordError(f"{where} has an unknown tag {e.tag!r}")
     _text_or_none(e.reason, f"{where} reason", CAP_REASON, line=True)
     _hex_or_none(e.broken_by, f"{where} broken_by")
+    if e.new is not None and (version < 2 or not isinstance(e.new, bool)):
+        raise RecordError(f"{where} `new` must be true, false or null (and is version 2 only)")
     if not e.outcomes:
         raise RecordError(f"{where} has no outcomes")
     last = 0
@@ -575,8 +863,25 @@ def _validate_entry(e: Entry, attempts: set[int]) -> None:
             raise RecordError(f"{where}: unknown result in attempt {o.attempt}")
 
 
+def _validate_run_fields(run: Run) -> None:
+    if run.label is not None and not (_is_str(run.label) and _LABEL.fullmatch(run.label)):
+        raise RecordError("run label must be null or 1 to 64 characters of A-Z a-z 0-9 . _ : / -")
+    sel = run.selection
+    if sel is not None and not (
+        isinstance(sel, tuple)
+        and len(sel) <= MAX_SELECTION
+        and all(_is_str(a) and len(a) <= CAP_SELECTION_ARG for a in sel)
+    ):
+        raise RecordError(
+            f"run selection must be at most {MAX_SELECTION} strings of at most "
+            f"{CAP_SELECTION_ARG} characters"
+        )
+
+
 def validate(rec: Record) -> None:
     """Raise RecordError if ``rec`` could not be read back from its serialization."""
+    if rec.version not in RECORD_MAJORS:
+        raise RecordError(f"unsupported record version {rec.version!r}")
     for what, v in (
         ("created_by", rec.created_by),
         ("run id", rec.run.id),
@@ -585,8 +890,9 @@ def validate(rec: Record) -> None:
             raise RecordError(f"{what} must be a non-empty string")
     if len(rec.run.id) > CAP_RUN_ID:
         raise RecordError(f"run id is longer than {CAP_RUN_ID} characters")
-    if (msg := _key_problem(rec.key)) or (msg := _url_problem(rec.run.url)):
+    if (msg := _key_problem(rec.key, rec.version)) or (msg := _url_problem(rec.run.url)):
         raise RecordError(msg)
+    _validate_run_fields(rec.run)
     if not (_is_str(rec.commit) and _HEX_ID.fullmatch(rec.commit)):
         raise RecordError("commit must be 40 or 64 lowercase hex characters")
     _hex_or_none(rec.tree, "tree")
@@ -595,11 +901,19 @@ def validate(rec: Record) -> None:
         raise RecordError(msg)
     if msg := _created_problem(rec.created):
         raise RecordError(msg)
+    for what, v in (("state", rec.state), ("change", rec.change)):
+        if v is not None and rec.version < 2:
+            raise RecordError(f"a version 1 record cannot hold `{what}`")
+    if rec.state is not None:
+        _validate_state(rec.state)
+    if rec.change is not None:
+        _validate_change(rec.change)
     if len(rec.attempts) > MAX_ATTEMPTS:
         raise RecordError(f"a record holds at most {MAX_ATTEMPTS} attempts")
     if len(rec.tests) > MAX_ENTRIES:
         raise RecordError(f"a record holds at most {MAX_ENTRIES} test entries")
     last = 0
+    ran_total = 0
     for a in rec.attempts:
         if not _is_int(a.n) or a.n < 1:
             raise RecordError("attempt `n` must be an integer of 1 or more")
@@ -614,10 +928,21 @@ def validate(rec: Record) -> None:
         if a.digest is not None and not (_is_str(a.digest) and _HEX_DIGEST.fullmatch(a.digest)):
             raise RecordError(f"attempt {a.n} `digest` must be a hex string or null")
         _validate_counts(a.counts, f"attempt {a.n} counts")
+        if a.ran is not None:
+            if rec.version < 2:
+                raise RecordError(f"attempt {a.n} has `ran`, which a version 1 record cannot hold")
+            ran_total += _validate_ran(a.ran, f"attempt {a.n} ran")
+        if rec.version < 2 and (a.fingerprint is not None or a.changed):
+            raise RecordError(f"attempt {a.n} has a state field, which version 1 cannot hold")
+        _hex_or_none(a.fingerprint, f"attempt {a.n} fingerprint")
+        if not isinstance(a.changed, bool):
+            raise RecordError(f"attempt {a.n} `changed` must be true or false")
+    if ran_total > MAX_RAN_TOTAL:
+        raise RecordError(f"a record stores at most {MAX_RAN_TOTAL} ids across its attempts")
     stored = {a.n for a in rec.attempts}
     seen = set()
     for e in rec.tests:
-        _validate_entry(e, stored)
+        _validate_entry(e, stored, rec.version)
         ident = (e.class_, e.case, e.file)
         if ident in seen:
             raise RecordError(f"duplicate test identity {ident!r}")
@@ -702,21 +1027,67 @@ def write(rec: Record, path: Path | str) -> None:
 
 
 # --- building -------------------------------------------------------------------------------
+def resolve_label(
+    explicit: str | None = None, env: Mapping[str, str] | None = None
+) -> tuple[str | None, list[str]]:
+    """The run's label: ``explicit``, else ``DOODLEBUG_RUN_LABEL``, else ``ci`` when ``CI`` is
+    true-ish, else None. An invalid one is dropped (never an error) with a note."""
+    env = os.environ if env is None else env
+    if explicit is not None:
+        label, where = explicit, "the label"
+    elif env.get("DOODLEBUG_RUN_LABEL"):
+        label, where = env["DOODLEBUG_RUN_LABEL"], "DOODLEBUG_RUN_LABEL"
+    elif env.get("CI", "").strip().lower() in _TRUE:
+        return "ci", []
+    else:
+        return None, []
+    if _LABEL.fullmatch(label):
+        return label, []
+    return None, [
+        f"{where} was dropped: a label is 1 to {MAX_LABEL} characters of A-Z a-z 0-9 . _ : / -, "
+        "not starting with /"
+    ]
+
+
+def clean_selection(args: Iterable[str] | None) -> tuple[str, ...] | None:
+    """Selection arguments capped (32 entries, 200 characters each). A path-like value that is
+    absolute (`/`, `~`, `\\`, a drive) or holds `..` becomes ``<outside>``; an entry that looks
+    like a credential becomes ``<withheld>``. `-k` and `-m` text is kept as typed."""
+    if args is None:
+        return None
+    out: list[str] = []
+    for a in list(args)[:MAX_SELECTION]:
+        a = str(a)
+        prev = out[-1] if out else ""
+        flag, eq, value = a.partition("=")
+        if a.startswith("-"):
+            check = value if eq and flag not in ("-k", "-m") else ""
+        else:
+            check = "" if prev in ("-k", "-m") else a
+        if check and (_ABSOLUTE.match(check) or ".." in check):
+            a = f"{flag}=<outside>" if a.startswith("-") else "<outside>"
+        out.append("<withheld>" if runstate.has_secret(a) else _printable(a, CAP_SELECTION_ARG))
+    return tuple(out)
+
+
 def new_record(
     *,
     key: Mapping[str, Any] | str,
     run_id: str | int,
     url: str | None = None,
+    label: str | None = None,
+    selection: Iterable[str] | None = None,
     commit: str,
     tree: str | None = None,
     target: str | None = None,
     base: str | None = None,
     created: str | None = None,
     now: Callable[[], datetime] | None = None,
+    version: int = 2,
 ) -> Record:
     """A record with no attempts. Bad values are a UsageError."""
     key = parse_key(key) if isinstance(key, str) else dict(key)
-    if msg := _key_problem(key):
+    if msg := _key_problem(key, version):
         raise UsageError(msg)
     rid = _printable(str(run_id), CAP_RUN_ID)
     if not rid.strip():
@@ -736,12 +1107,13 @@ def new_record(
     return Record(
         created_by=f"doodlebug {__version__}",
         key=key,
-        run=Run(rid, url),
+        run=Run(rid, url, label, clean_selection(selection)),
         commit=commit,
         tree=tree,
         target=target,
         base=base,
         created=created,
+        version=version,
     )
 
 
@@ -858,6 +1230,10 @@ def add_attempt(
     mapper: Mapper,
     tested_commit: str | None = None,
     counts: Counts | None = None,
+    universe: Universe | Callable[[], Universe | None] | None = None,
+    is_new: Callable[[str], bool | None] | None = None,
+    complete: bool | None = None,
+    partial: Iterable[Execution] = (),
 ) -> AttemptResult:
     """Merge one attempt's executions (in the order given) into ``rec``.
 
@@ -865,6 +1241,14 @@ def add_attempt(
     distinct identity. A new identity becomes an entry only if it failed or errored in this
     attempt (up to 500 entries); an identity already stored gains this attempt's results, passes
     included. Returns the new record, or ``rec`` itself for a no-op.
+
+    On a version 2 record the attempt also gets ``ran``: the test ids any execution mapped to
+    (existing identities keep their stored id; unmapped ones are left out). ``universe`` (tier to
+    ids, or a function giving it) turns a ran set equal to one whole tier into that tier's name.
+    ``complete`` True says each file that ran ran whole; ``partial`` holds one Execution for each
+    case left out of the run (deselected), and the test ids they map to are recorded as partial.
+    Without ``complete=True`` no ran id counts as a pass in flake derivation.
+    ``is_new`` (version 2) decides ``Entry.new`` for each new failing entry that has a test id.
     """
     if source not in SOURCES:
         raise ValueError(f"unknown attempt source {source!r}")
@@ -929,6 +1313,7 @@ def add_attempt(
             durations[ident] = (durations[ident] or 0.0) + d
 
     existing = {(e.class_, e.case, e.file): e for e in rec.tests}
+    ran_results: dict[str, list[str]] = {}  # test id -> every execution's outcome
     updated: dict[tuple, Entry] = {}
     added: list[Entry] = []
     total = len(rec.tests)
@@ -947,6 +1332,8 @@ def add_attempt(
         d = durations[ident]
         old = existing.get(ident)
         if old is not None:
+            if old.id is not None:
+                ran_results.setdefault(old.id, []).extend(results)
             unmapped += old.id is None
             total_d = (
                 None if d is None and old.duration is None else (old.duration or 0.0) + (d or 0.0)
@@ -960,12 +1347,15 @@ def add_attempt(
         mapped_id, expensive = mapper(firsts[ident])
         mapped_id = _ident(mapped_id)
         unmapped += mapped_id is None
+        if mapped_id is not None:
+            ran_results.setdefault(mapped_id, []).extend(results)
         if not any(r in FAILING for r in results):
             continue
         if total >= MAX_ENTRIES:
             truncated += 1
             continue
         total += 1
+        new_flag = is_new(mapped_id) if is_new and rec.version >= 2 and mapped_id else None
         added.append(
             Entry(
                 id=mapped_id,
@@ -975,16 +1365,18 @@ def add_attempt(
                 expensive=expensive,
                 outcomes=(outcome,),
                 duration=round(d, 3) if d is not None else None,
+                new=new_flag,
             )
         )
 
     if counts is None:
-        if source == "library":
-            counts = Counts()
-        else:
-            counts = Counts(
-                len(groups), passed, failed, errors, skipped, flaky, unmapped, truncated, dropped
-            )
+        counts = Counts(
+            len(groups), passed, failed, errors, skipped, flaky, unmapped, truncated, dropped
+        )
+    ran = None
+    if rec.version >= 2:
+        left_out = {_ident(i) for i, _ in map(mapper, partial)} - {None}
+        ran = _build_ran(rec, ran_results, universe, complete, sorted(left_out))
     attempt = Attempt(
         n=n,
         source=source,
@@ -992,6 +1384,7 @@ def add_attempt(
         files=tuple(_printable(f, CAP_TEXT) for f in files),
         digest=digest,
         counts=counts,
+        ran=ran,
     )
     tests = sorted(
         [updated.get((e.class_, e.case, e.file), e) for e in rec.tests] + added, key=_sort_key
@@ -1006,8 +1399,57 @@ def add_attempt(
         notes.append(
             f"{dropped} result(s) were dropped: at most {MAX_RESULTS} per test per attempt"
         )
+    if ran is not None and ran.truncated:
+        notes.append(
+            f"{ran.truncated} test id(s) were not listed in `ran`: a record lists at most "
+            f"{MAX_RAN} per attempt and {MAX_RAN_TOTAL} in all (the count and hash cover all)"
+        )
+    if rec.version < 2:
+        notes.append(f"this record is {schema_of(rec)}: what ran is not recorded")
     new = replace(rec, attempts=(*rec.attempts, attempt), tests=tuple(tests))
     return AttemptResult(new, n, counts, "added", tuple(notes), failing, len(groups))
+
+
+def ran_hash(ids: Iterable[str]) -> str:
+    """The sha256 (hex) of the sorted ids joined by newlines."""
+    return hashlib.sha256("\n".join(sorted(ids)).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _build_ran(
+    rec: Record,
+    ran_results: Mapping[str, Sequence[str]],
+    universe: Universe | Callable[[], Universe | None] | None,
+    complete: bool | None = None,
+    partial: Sequence[str] = (),
+) -> Ran:
+    ids = sorted(ran_results)
+    skipped = [i for i in ids if all(r == "skipped" for r in ran_results[i])]
+    tier = None
+    if ids:
+        tiers = universe() if callable(universe) else universe
+        if tiers:
+            tier = next((t for t in TIERS if t in tiers and frozenset(ids) == tiers[t]), None)
+    used = sum(
+        len(a.ran.ids) + len(a.ran.skipped) + len(a.ran.partial)
+        for a in rec.attempts
+        if a.ran is not None
+    )
+    room = max(0, MAX_RAN_TOTAL - used)
+    kept = [] if tier else ids[: min(MAX_RAN, room)]
+    keep_skipped = skipped[: min(MAX_RAN, max(0, room - len(kept)))]
+    keep_partial = partial[: min(MAX_RAN, max(0, room - len(kept) - len(keep_skipped)))]
+    if len(keep_partial) < len(partial):
+        complete = None  # a cut partial list cannot vouch for the files it left out
+    return Ran(
+        tier=tier,
+        count=len(ids),
+        hash=ran_hash(ids),
+        ids=tuple(kept),
+        skipped=tuple(keep_skipped),
+        truncated=0 if tier else len(ids) - len(kept),
+        complete=complete,
+        partial=tuple(keep_partial),
+    )
 
 
 def _noop(rec: Record, attempt: Attempt) -> AttemptResult:
@@ -1050,6 +1492,10 @@ def results_dir(repo: git.Repo, config: config_mod.Config, out: Path | str | Non
 
 
 # --- the high-level call --------------------------------------------------------------------
+def _token() -> str:
+    return secrets.token_hex(4)
+
+
 def _resolve(repo: git.Repo, rev: str, what: str) -> str:
     try:
         return git.resolve_commit(repo, rev)
@@ -1062,25 +1508,66 @@ def _resolve(repo: git.Repo, rev: str, what: str) -> str:
 
 
 def _base_of(repo: git.Repo, commit: str, target: str | None, notes: list[str]) -> str | None:
-    if target is None:
+    return runstate.base_of(repo, commit, target, notes)
+
+
+def rel_in_repo(repo: git.Repo, directory: Path) -> str | None:
+    """The results directory relative to the working tree's root, or None when it lies outside."""
+    if repo.bare:
         return None
-    if git.is_shallow(repo):
-        notes.append("history is shallow; base not recorded (fetch with fetch-depth: 0)")
+    try:
+        rel = directory.resolve(strict=False).relative_to(repo.root.resolve())
+    except ValueError:
         return None
-    for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
-        try:
-            tip = git.resolve_commit(repo, ref)
-        except (GitError, UsageError):
-            continue
-        try:
-            base = git.merge_base(repo, commit, tip)
-        except GitError:
-            base = None
-        if base is None:
-            notes.append(f"{target} shares no history with the commit; base not recorded")
-        return base
-    notes.append("the target branch is not available locally; base not recorded")
-    return None
+    return rel.as_posix() if rel.parts else None
+
+
+resolve_rev = _resolve  # for the CLI: a commit that cannot be resolved is a RecordError
+
+
+def head_or_none(repo: git.Repo) -> str | None:
+    try:
+        return git.resolve_commit(repo, "HEAD")
+    except GitError:
+        return None  # an unborn HEAD
+
+
+def capture_state(
+    repo: git.Repo,
+    config: config_mod.Config,
+    commit_id: str,
+    *,
+    directory: Path,
+    target: str | None,
+    now: Callable[[], datetime] | None = None,
+    artifacts: Sequence[str] = (),
+) -> runstate.RunState:
+    """The state to record when none was captured before the run: the working tree when
+    ``commit_id`` is HEAD, else the commit's own tree (no working tree, as in CI)."""
+    rel = rel_in_repo(repo, directory)
+    try:
+        if not repo.bare and commit_id == head_or_none(repo):
+            return runstate.capture(
+                repo,
+                config,
+                results_rel=rel,
+                target=target,
+                diff=config.results_diff,
+                now=now,
+                artifacts=artifacts,
+            )
+        return runstate.for_commit(
+            repo,
+            config,
+            commit_id,
+            target=target,
+            diff=config.results_diff,
+            now=now,
+            results_rel=rel,
+            artifacts=artifacts,
+        )
+    except GitError as exc:
+        raise RecordError(f"cannot capture the tested state: {exc}") from None
 
 
 def record_run(
@@ -1089,9 +1576,11 @@ def record_run(
     repo: git.Repo,
     config: config_mod.Config | None = None,
     config_path: Path | str | None = None,
-    key: Mapping[str, Any] | str,
-    run_id: str | int,
+    key: Mapping[str, Any] | str | None = None,
+    run_id: str | int | None = None,
     url: str | None = None,
+    label: str | None = None,
+    selection: Iterable[str] | None = None,
     attempt: int | None = None,
     commit: str = "HEAD",
     tested_commit: str | None = None,
@@ -1104,15 +1593,53 @@ def record_run(
     now: Callable[[], datetime] | None = None,
     created: str | None = None,
     notes: Sequence[str] = (),
+    token: Callable[[], str] | None = None,
+    universe: Universe | Callable[[], Universe | None] | None = None,
+    state: runstate.RunState | None = None,
+    artifacts: Sequence[str] = (),
+    complete: bool | None = None,
+    partial: Iterable[Execution] = (),
 ) -> dict:
     """Open or create the run's record file, merge an attempt, write or skip, and summarize.
 
     ``config`` None means: load the project config through ``config_path`` (unless ``out`` is
     given, when none is needed). Offline: git is read, nothing is fetched.
+
+    ``key`` None means the local default: ``branch:<current branch>`` when the commit is HEAD and
+    HEAD is on a branch, else ``commit:<the commit>``. ``run_id`` None means a UTC time and 8
+    random hex characters (``token`` supplies them in tests; ``now`` is the one clock).
+
+    ``state`` is the tested state captured before the run (``runstate.capture``); its commit, base
+    and target replace ``commit`` and ``target``, and ``mapper`` should map at its test set. With
+    none, the state is captured now (the working tree when ``commit`` is HEAD, else the commit's
+    tree) and a note says it was captured after the run. ``artifacts`` are repository-relative
+    paths of the run's output, left out of the state.
+
+    ``complete`` and ``partial`` go to ``add_attempt`` (what ran whole, for flake derivation).
+    The change (a stored diff) is kept only for a run with a failing result: a record gets its
+    ``change`` from its first failing attempt, and a green record has none.
     """
+    clock = _utc_now(now)
+    now = lambda: clock  # noqa: E731
+    commit_id: str | None = None
+    if state is not None:
+        if state.commit is None:
+            raise RecordError("the repository has no commits: there is nothing to record against")
+        commit_id = state.commit
+        if target is None:
+            target = state.target
+    if key is None:
+        commit_id = commit_id or _resolve(repo, commit, "commit")
+        branch = git.current_branch(repo)
+        if branch is not None and commit_id == _resolve(repo, "HEAD", "commit"):
+            key = {"branch": _printable(branch, CAP_RUN_ID)}
+        else:
+            key = {"commit": commit_id}
     key = parse_key(key) if isinstance(key, str) else dict(key)
     if msg := _key_problem(key):
         raise UsageError(msg)
+    if run_id is None:
+        run_id = f"{clock.strftime('%Y%m%dT%H%M%SZ').lower()}-{(token or _token)()}"
     rid = _printable(str(run_id), CAP_RUN_ID)
     if not rid.strip():
         raise UsageError("the run id must not be empty")
@@ -1134,23 +1661,37 @@ def record_run(
         if not path.is_file():
             raise RecordError(f"{path} exists and is not a file")
         existing = read(path)
-    commit_id = _resolve(repo, commit, "commit")
+    if commit_id is None:
+        commit_id = _resolve(repo, commit, "commit")
     tested_id = _resolve(repo, tested_commit, "tested commit") if tested_commit else None
+
+    if state is None:
+        state = capture_state(
+            repo,
+            config,
+            commit_id,
+            directory=directory,
+            target=target,
+            now=now,
+            artifacts=artifacts,
+        )
 
     if existing is None:
         try:
             tree = git.tree_of(repo, commit_id)
         except GitError as exc:
             raise RecordError(f"cannot read the tree of {commit_id}: {exc}") from None
-        base = _base_of(repo, commit_id, target, out_notes)
+        out_notes.extend(n for n in state.notes if n not in out_notes)
         rec = new_record(
             key=key,
             run_id=rid,
             url=url,
+            label=label,
+            selection=selection,
             commit=commit_id,
             tree=tree,
             target=target,
-            base=base,
+            base=state.base,
             created=created,
             now=now,
         )
@@ -1164,6 +1705,10 @@ def record_run(
             raise RecordError(
                 f"{path} was recorded for commit {rec.commit}, not the requested {commit_id}"
             )
+        if rec.version < 2:
+            out_notes.append(f"this record is {schema_of(rec)}: it takes no state or change")
+        elif rec.state is not None and rec.state.fingerprint != state.fingerprint:
+            out_notes.append("this attempt ran on a different state than the record's first")
 
     execs = list(executions)
     result = add_attempt(
@@ -1175,30 +1720,440 @@ def record_run(
         digest=digest,
         mapper=mapper,
         tested_commit=tested_id,
+        universe=universe,
+        is_new=runstate.new_test_check(repo, state),
+        complete=complete,
+        partial=partial,
     )
+    if state.captured == "record" and result.status == "added":
+        out_notes.append("the tested state was captured after the run, not before")
     out_notes.extend(result.notes)
     write_it = result.status == "added"
-    if write_it and existing is None and not result.failing:
+    failing_run = any(x.outcome in FAILING for x in execs)
+    if write_it and existing is None and not execs:
         write_it = False
-        out_notes.append(
-            "no test cases in the input"
-            if not execs
-            else ("every test passed on its first run; nothing to record")
+        out_notes.append("no test cases in the input")
+    final = result.record
+    if write_it and rec.version >= 2:
+        changed, rec_fp = False, None
+        if state.captured == "begin":
+            try:
+                again = runstate.refingerprint(
+                    repo, rel_in_repo(repo, directory), artifacts=artifacts
+                )
+            except GitError as exc:
+                out_notes.append(f"the state could not be checked at record time: {exc}")
+                again = state.fingerprint
+            if again != state.fingerprint:
+                changed, rec_fp = True, again
+                out_notes.append("the working tree changed between begin and record")
+        final = replace(
+            final,
+            attempts=tuple(
+                replace(a, fingerprint=state.fingerprint, changed=changed) if a.n == result.n else a
+                for a in final.attempts
+            ),
         )
+        if existing is None:
+            final = replace(
+                final,
+                state=State(state.fingerprint, state.dirty, state.captured, changed, rec_fp),
+                change=_change_of(state) if config.results_diff and failing_run else None,
+            )
+        elif failing_run and final.change is None and config.results_diff:
+            final = replace(final, change=_change_of(state))
     if write_it:
         directory.mkdir(parents=True, exist_ok=True)
         if out is None:
             _contained(repo, directory)
-        write(result.record, path)
+        if (
+            (existing is None or existing.change is None)
+            and final.change is not None
+            and final.change.hash is not None
+        ):
+            runstate.store_change(directory, state)
+        write(final, path)
+    shown = final if write_it or existing else None
     return {
-        "schema": RECORD_SCHEMA,
+        "schema": schema_of(final),
         "path": str(path),
         "written": write_it,
         "attempt": result.n,
         "counts": _counts_to_json(result.counts),
         "notes": out_notes,
-        "entries": len(result.record.tests) if write_it or existing else 0,
+        "entries": len(final.tests) if shown else 0,
+        "state": state_to_json(shown.state) if shown and shown.state else None,
+        "change": change_to_json(shown.change) if shown and shown.change else None,
     }
+
+
+def _change_of(state: runstate.RunState) -> Change:
+    return Change(
+        state.diff_hash, state.bytes, state.files, state.withheld, state.cut, state.against
+    )
+
+
+# --- reading a directory, flakes and the summary --------------------------------------------
+MAX_FILES = 5000  # record files one status call reads
+MAX_READ = 256 * 1024 * 1024  # bytes one status call reads in all
+
+
+@dataclass(frozen=True)
+class FlakeEvidence:
+    """Why a test id is a verified flake: the states (an attempt fingerprint, or a per-record
+    stand-in when none was stored) it fails and passes on, and which kind of evidence."""
+
+    id: str
+    states: tuple[str, ...]
+    within: bool  # a failure and a pass inside one attempt's results (a retry)
+    across: bool  # a failure in one attempt and a pass in another on the same state
+
+
+class _Scan:
+    """What a directory scan skipped, and why."""
+
+    def __init__(self) -> None:
+        self.skipped = 0
+        self.kinds: dict[str, int] = {}
+        self.partial = False
+        self.versions = {"1": 0, "2": 0, "other": 0}
+
+    def skip(self, kind: str, n: int = 1) -> None:
+        self.skipped += n
+        self.kinds[kind] = self.kinds.get(kind, 0) + n
+
+    def notes(self) -> list[str]:
+        out = [f"{n} file(s) skipped: {kind}" for kind, n in sorted(self.kinds.items())]
+        if self.partial:
+            out.append("reading stopped at a limit: the flake and usable counts are partial")
+        return sorted(out)
+
+
+def _read_regular(path: str, limit: int) -> bytes | None:
+    """The bytes of a regular file (never a symlink, FIFO or device), at most ``limit + 1``."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            return fh.read(limit + 1)
+    except OSError:
+        return None
+
+
+def _read_records(
+    directory: Path | str, scan: _Scan, max_files: int, max_bytes: int
+) -> Iterable[tuple[str, Record]]:
+    """Valid records directly in ``directory`` (``*.json``), newest name first; anything else is
+    counted in ``scan``. Never raises on a file's content."""
+    try:
+        with os.scandir(directory) as it:
+            names = sorted((e.name for e in it if e.name.endswith(".json")), reverse=True)
+    except OSError as exc:
+        scan.skip(f"the directory could not be listed ({exc.strerror or 'error'})")
+        return
+    read = 0
+    for i, name in enumerate(names):
+        if i >= max_files or read >= max_bytes:
+            scan.skip("over the read limit", len(names) - i)
+            scan.partial = True
+            return
+        path = os.path.join(directory, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            scan.skip("unreadable")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            scan.skip("not a regular file")
+            continue
+        if st.st_size > MAX_BYTES:
+            scan.skip("too large")
+            continue
+        if read + st.st_size > max_bytes:
+            scan.skip("over the read limit", len(names) - i)
+            scan.partial = True
+            return
+        data = _read_regular(path, MAX_BYTES)
+        if data is None:
+            scan.skip("unreadable")
+            continue
+        read += len(data)
+        try:
+            rec = loads(data)
+        except RecordError as exc:
+            if "newer doodlebug" in str(exc):
+                scan.versions["other"] += 1
+                scan.skip("a newer record version")
+            else:
+                scan.skip("not a valid record")
+            continue
+        scan.versions[str(rec.version)] += 1
+        yield name, rec
+
+
+def load_records(
+    directory: Path | str, *, max_files: int = MAX_FILES, max_bytes: int = MAX_READ
+) -> tuple[list[Record], list[str], int]:
+    """``(records, notes, skipped)``: the valid records directly in ``directory``, newest name
+    first. An unreadable or invalid file is counted and noted, never raised."""
+    scan = _Scan()
+    records = [r for _, r in _read_records(directory, scan, max_files, max_bytes)]
+    return records, scan.notes(), scan.skipped
+
+
+class _Facts:
+    """The small facts flake derivation and the summary need, reduced from each record as it is
+    read (a record is not kept)."""
+
+    def __init__(self) -> None:
+        self.records = 0
+        self.attempts = 0
+        self.fails: dict[str, set[str]] = {}  # state -> ids that failed in an eligible attempt
+        self.passes: dict[str, set[str]] = {}  # state -> ids that passed in an eligible attempt
+        self.tiers: dict[str, list[tuple]] = {}  # state -> (tier, skipped, cut, failing ids)
+        self.expensive: dict[tuple[str, str], set[bool | None]] = {}
+        self.within: set[tuple[str, str]] = set()
+        self.flakes: set[tuple[str, str]] = set()  # (id, state)
+        self.across: set[str] = set()
+        self.failing: list[tuple] = []  # (id, tag, new, states) per failing entry
+        self.hashes: set[str] = set()
+
+    def add(self, rec: Record, name: str) -> None:
+        self.records += 1
+        self.attempts += len(rec.attempts)
+        v2 = rec.version >= 2
+        info = {a.n: (a.fingerprint if v2 else None, v2 and a.changed) for a in rec.attempts}
+
+        def state(n: int) -> str:
+            fp = info.get(n, (None, False))[0]
+            return fp if fp is not None else f"~{name}"
+
+        def eligible(n: int) -> bool:
+            fp, changed = info.get(n, (None, True))
+            return fp is not None and not changed
+
+        per: dict[int, tuple[set[str], set[str]]] = {}
+        for e in rec.tests:
+            states: set[str] = set()
+            for o in e.outcomes:
+                failing = any(r in FAILING for r in o.results)
+                passed = "passed" in o.results
+                st = state(o.attempt)
+                if failing:
+                    states.add(st)
+                if e.id is None:
+                    continue
+                fails, passes = per.setdefault(o.attempt, (set(), set()))
+                if failing:
+                    fails.add(e.id)
+                if passed:
+                    passes.add(e.id)
+                if failing and passed:
+                    self.flakes.add((e.id, st))
+                    self.within.add((e.id, st))
+                if eligible(o.attempt):
+                    self.expensive.setdefault((e.id, st), set()).add(e.expensive)
+            if states:
+                self.failing.append((e.id, e.tag, e.new if v2 else None, frozenset(states)))
+        used = 0
+        for a in rec.attempts:
+            ran = a.ran if v2 else None
+            room = max(0, MAX_RAN_TOTAL - used)
+            if ran is not None:
+                used += len(ran.ids) + len(ran.skipped) + len(ran.partial)
+            if not eligible(a.n):
+                continue
+            fails, passes = per.get(a.n, (set(), set()))
+            st = state(a.n)
+            got = set(passes)
+            if (
+                ran is not None
+                and ran.complete is True
+                and not ran.truncated
+                and not (a.counts.truncated or 0)
+            ):
+                got |= set(ran.ids) - set(ran.skipped) - set(ran.partial)
+                if ran.tier:
+                    cut = len(ran.skipped) >= min(MAX_RAN, room)
+                    self.tiers.setdefault(st, []).append(
+                        (
+                            ran.tier,
+                            frozenset(ran.skipped) | frozenset(ran.partial),
+                            cut,
+                            frozenset(fails),
+                        )
+                    )
+            self.fails.setdefault(st, set()).update(fails)
+            self.passes.setdefault(st, set()).update(sys.intern(i) for i in got - fails)
+        h = rec.change.hash if rec.change is not None else None
+        if h:
+            self.hashes.add(h)
+
+    def finish(self) -> dict[str, FlakeEvidence]:
+        for st, ids in self.fails.items():
+            for i in ids:
+                if i in self.passes.get(st, ()) or self._tier_pass(i, st):
+                    self.flakes.add((i, st))
+                    self.across.add(i)
+        by_id: dict[str, set[str]] = {}
+        for i, st in self.flakes:
+            by_id.setdefault(i, set()).add(st)
+        within = {i for i, _ in self.within}
+        return {
+            i: FlakeEvidence(i, tuple(sorted(sts)), i in within, i in self.across)
+            for i, sts in sorted(by_id.items())
+        }
+
+    def _tier_pass(self, i: str, st: str) -> bool:
+        flags = self.expensive.get((i, st), set())
+        if len(flags) != 1 or None in flags:
+            return False
+        (expensive,) = flags
+        for tier, skipped, cut, failing in self.tiers.get(st, ()):
+            if i in skipped or cut or i in failing:
+                continue
+            if tier == "all" or (tier == "expensive") == expensive:
+                return True
+        return False
+
+
+def derive_flakes(records: Iterable[Record]) -> dict[str, FlakeEvidence]:
+    """The verified flakes in ``records``, by test id. A test id is a verified flake when:
+
+    - one attempt's results for it hold a failure and a pass (a retry), or
+    - one attempt failed it and another passed it on the same stored, non-None fingerprint, with
+      neither attempt's tree changed during its run. A pass is a ``passed`` result with no failing
+      result for the id in that attempt, or the id ran in that attempt (listed in ``ran.ids`` and
+      not in ``ran.skipped``, or covered by a ``ran.tier`` when its expensive flag is known) with
+      no failing result for it, but only when the attempt says ``ran.complete`` is true, the id is
+      not in ``ran.partial`` and the attempt lost no ids to truncation.
+
+    Version 1 records give the first kind only; unmapped entries are never flakes. An attempt
+    that noted a different state than the record's first still counts under its own fingerprint.
+    """
+    facts = _Facts()
+    for i, rec in enumerate(records):
+        facts.add(rec, f"{i:08d}")
+    return facts.finish()
+
+
+def _dir_files(directory: str, suffix: str | None = None) -> tuple[dict[str, int], str | None]:
+    """``{name: size}`` of the regular files directly in ``directory`` (symlinks are left out)."""
+    out: dict[str, int] = {}
+    try:
+        with os.scandir(directory) as it:
+            for e in it:
+                if suffix is not None and not e.name.endswith(suffix):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    out[e.name] = st.st_size
+    except FileNotFoundError:
+        return out, None
+    except OSError as exc:
+        return out, f"{directory} could not be listed ({exc.strerror or 'error'})"
+    return out, None
+
+
+def empty_summary(shown: str, notes: Sequence[str] = ()) -> dict:
+    """The ``results`` section for a directory that does not exist or cannot be used."""
+    return {
+        "dir": shown,
+        "exists": False,
+        "records": 0,
+        "attempts": 0,
+        "skipped_files": 0,
+        "versions": {"1": 0, "2": 0, "other": 0},
+        "failures": dict.fromkeys(TAGS, 0),
+        "usable": {"total": 0, "new": 0, "existing": 0, "unknown": 0, "distinct_tests": 0},
+        "verified_flakes": 0,
+        "changes": {"files": 0, "bytes": 0, "missing": 0, "corrupt": 0, "unreferenced": 0},
+        "files": 0,
+        "bytes": 0,
+        "notes": sorted(notes),
+    }
+
+
+def summarize(
+    directory: Path | str,
+    *,
+    root: Path | str | None = None,
+    max_files: int = MAX_FILES,
+    max_bytes: int = MAX_READ,
+) -> dict:
+    """The ``results`` section of ``dbug status``: counts over the records in ``directory``.
+
+    Everything is recomputed on every call from the record files and ``changes/``. Reading is
+    bounded (``max_files`` and ``max_bytes``, newest first); what it skips is counted.
+    """
+    directory = Path(directory)
+    shown = str(directory)
+    if root is not None:
+        with contextlib.suppress(ValueError):
+            shown = directory.relative_to(root).as_posix()
+    out = empty_summary(shown)
+    if not directory.is_dir():
+        return out
+    out["exists"] = True
+    notes: list[str] = []
+    top, problem = _dir_files(str(directory))
+    diffs, problem2 = _dir_files(str(directory / "changes"), ".diff")
+    notes.extend(p for p in (problem, problem2) if p)
+    out["files"] = len(top) + len(diffs)
+    out["bytes"] = sum(top.values()) + sum(diffs.values())
+    scan = _Scan()
+    facts = _Facts()
+    for name, rec in _read_records(directory, scan, max_files, max_bytes):
+        facts.add(rec, name)
+    flakes = facts.finish()
+    flake_keys = facts.flakes
+    out["records"] = facts.records
+    out["attempts"] = facts.attempts
+    out["skipped_files"] = scan.skipped
+    out["versions"] = dict(scan.versions)
+    out["verified_flakes"] = len(flakes)
+    usable_ids: set[str] = set()
+    for i, tag, new, states in facts.failing:
+        out["failures"][tag if tag in TAGS else "unknown"] += 1
+        if tag in ("flaky", "broken_base", "infra"):
+            continue
+        if i is not None and any((i, st) in flake_keys for st in states):
+            continue
+        u = out["usable"]
+        u["total"] += 1
+        u["unknown" if new is None else ("new" if new else "existing")] += 1
+        if i is not None:
+            usable_ids.add(i)
+    out["usable"]["distinct_tests"] = len(usable_ids)
+    ch = out["changes"]
+    ch["files"] = len(diffs)
+    ch["bytes"] = sum(diffs.values())
+    checked = 0
+    for h in sorted(facts.hashes):
+        if checked >= max_files:
+            break
+        checked += 1
+        if f"{h}.diff" not in diffs:
+            ch[
+                "corrupt" if os.path.lexists(directory / "changes" / f"{h}.diff") else "missing"
+            ] += 1
+            continue
+        _, why = runstate.read_change(directory, h)
+        if why is not None:
+            ch["corrupt"] += 1
+    if scan.skipped or checked < len(facts.hashes):
+        ch["unreferenced"] = None
+    else:
+        ch["unreferenced"] = sum(1 for n in diffs if n[:-5] not in facts.hashes)
+    out["notes"] = sorted({*notes, *scan.notes()})
+    return out
 
 
 __all__ = [
@@ -1208,18 +2163,29 @@ __all__ = [
     "Entry",
     "Execution",
     "Outcome",
+    "Ran",
     "Record",
     "Run",
+    "State",
+    "Change",
     "ANY",
     "add_attempt",
+    "capture_state",
     "entry_to_json",
     "dumps",
+    "empty_summary",
+    "FlakeEvidence",
+    "derive_flakes",
+    "load_records",
+    "summarize",
     "file_name",
     "new_record",
     "parse_key",
+    "ran_hash",
     "read",
     "record_run",
     "results_dir",
+    "schema_of",
     "select",
     "tag",
     "verified",

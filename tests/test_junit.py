@@ -20,6 +20,7 @@ from tests.conftest import dbug
 from tests.conftest import git as git_
 
 FIX = Path(__file__).parent / "fixtures" / "junit"
+AFTER_THE_RUN = "the tested state was captured after the run, not before"
 
 
 def fx(name):
@@ -456,7 +457,7 @@ def test_record_maps_writes_and_summarizes(rrepo, capsys):
     )  # fmt: skip
     assert code == 0 and s["written"] is True and s["attempt"] == 1
     assert (s["mapped"], s["unmapped"], s["ambiguous"]) == (6, 0, 0)
-    assert s["counts"]["cases"] == 6 and s["entries"] == 4 and s["notes"] == []
+    assert s["counts"]["cases"] == 6 and s["entries"] == 4 and s["notes"] == [AFTER_THE_RUN]
     rec = results.read(s["path"])
     assert sorted((e.id, e.case) for e in rec.tests)[0][0] == "tests/e2e/test_flaky.py"
     assert all(e.expensive is True for e in rec.tests)
@@ -551,7 +552,7 @@ def test_record_end_to_end_through_a_process(rrepo):
              input=Path(fx("pytest-xunit1.xml")).read_text())  # fmt: skip
     assert p.returncode == 0 and p.stderr == ""
     d = json.loads(p.stdout)
-    assert d["written"] and d["mapped"] == 3 and d["notes"] == []
+    assert d["written"] and d["mapped"] == 3 and d["notes"] == [AFTER_THE_RUN]
     assert results.read(d["path"]).attempts[0].files == ("stdin",)
 
 
@@ -576,3 +577,31 @@ def test_record_never_opens_the_cache_or_loads_the_model(rrepo, tmp_path):
     assert rc == 0 and bad == []
     assert (rrepo / ".doodlebug" / "results" / "pr-5-1.json").is_file()
     assert not (tmp_path / "cache").exists()
+
+
+def test_record_without_key_or_run_id_on_a_branch_and_detached(rrepo, capsys):
+    code, s = record(rrepo, fx("pytest-xunit2.xml"), capsys=capsys)
+    assert code == 0 and s["written"] is True and s["schema"] == "doodlebug.record/2"
+    rec = results.read(s["path"])
+    assert rec.key == {"branch": "main"}
+    assert "branch-main-" in s["path"]
+    assert rec.attempts[0].ran is not None and rec.attempts[0].ran.count >= 1
+    other = record(rrepo, fx("pytest-xunit2.xml"), capsys=capsys)[1]
+    assert other["path"] != s["path"]  # two calls, two files
+    git_(rrepo, "checkout", "-q", "--detach", "HEAD")
+    code, d = record(rrepo, fx("pytest-xunit2.xml"), capsys=capsys)
+    head = git_(rrepo, "rev-parse", "HEAD").strip()
+    assert code == 0 and results.read(d["path"]).key == {"commit": head}
+    assert f"commit-{head}-" in d["path"]
+
+
+def test_record_a_green_run_writes_a_record(rrepo, tmp_path, capsys):
+    green = tmp_path / "green.xml"
+    green.write_text(
+        '<testsuite name="s"><testcase classname="tests.e2e.test_login" name="test_a" '
+        'file="tests/e2e/test_login.py"/></testsuite>'
+    )
+    code, s = record(rrepo, str(green), "--key", "pr:3", "--run-id", "1", capsys=capsys)
+    assert code == 0 and s["written"] is True and s["entries"] == 0
+    rec = results.read(s["path"])
+    assert rec.tests == () and rec.attempts[0].ran.count == 1

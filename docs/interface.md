@@ -273,13 +273,152 @@ at 15 to 91 minutes (grafana, 17M tokens, the worst). Throughput on a CPU was ab
 
 ### `dbug record`
 
-`dbug record JUNIT... --key pr:N|branch:NAME --run-id ID [--attempt N] [--url URL] [--commit REV]
-[--tested-commit REV] [--target BRANCH] [--out DIR]` reads JUnit XML (untrusted: no DOCTYPE,
-capped sizes), maps each test case to a test id by unique path suffix at the `--commit` tree, and
-merges the run's failures into its record file, one JSON file per run. It prints a summary
-(`written`, `attempt`, `counts`, `mapped`, `unmapped`, `ambiguous`, `notes`). A green first run
-writes nothing. A re-run is another `--attempt` of the same run id; the same input again is a
-no-op. It reads git offline, never opens the cache and never loads the model.
+`dbug record JUNIT... [--key pr:N|branch:NAME|commit:SHA] [--run-id ID] [--attempt N] [--url URL]
+[--label TEXT] [--selection=ARG]... [--commit REV] [--tested-commit REV] [--target BRANCH]
+[--state FILE] [--complete] [--out DIR]` reads JUnit XML
+(untrusted: no DOCTYPE, capped sizes), maps each test case to a test id by unique path suffix at
+the **tested state** (see below: the `--state` file's test set, else the working tree now, or
+the `--commit` tree when that is not HEAD), and merges the run into its record file, one JSON file
+per run: which tests ran, and the failures, with the state and the change the run tested. It
+prints a summary (`written`, `attempt`, `counts`, `mapped`, `unmapped`, `ambiguous`, `notes`,
+`state`, `change`, `seconds`). A run with no failures is recorded too; only input with no test
+cases at all writes nothing. A re-run is another `--attempt` of the same run id; the same input
+again is a no-op. It reads git offline, never opens the cache and never loads the model.
+
+A local run needs no `--key` or `--run-id`. The default key is `branch:<current branch>` when
+`--commit` is HEAD and HEAD is on a branch, and `commit:<the commit>` otherwise (a detached
+HEAD, or another `--commit`). The default run id is a UTC time and 8 random hex characters, so
+each call writes its own file. CI passes both, as before.
+
+`--label TEXT` says which run is which (`agent:developer`, `runner`, `ci`): it is `run.label`.
+Without it the label is `$DOODLEBUG_RUN_LABEL`, else `ci` when `$CI` is `1`, `true`, `yes` or
+`on`, else null. A label is 1 to 64 characters of `A-Z a-z 0-9 . _ : / -`, not starting with `/`; an invalid one is
+dropped with a note, never an error. `--selection=ARG` (repeatable; write `=` so a value like `-k`
+is not read as an option) stores the arguments that chose the tests as `run.selection`, at most 32
+entries of 200 characters, each replaced by `<withheld>` when it looks like a credential; without
+it `run.selection` is null. Both are set when the record is created (the first attempt).
+
+With no `--state`, the tested state is captured when `record` runs, and a note says so ("the tested
+state was captured after the run, not before"). With `--commit` naming a commit other than HEAD
+(CI, where there is no working tree to read), the state is that commit's tree. A state file that
+is missing, unreadable, over 8 MB, tampered (its diff does not hash to its hash, or does not parse,
+or a file in it is withheld by the rules below), from another repository or worktree, more than 24
+hours old, or for another commit than an explicit `--commit` or another target than an explicit
+`--target`, is refused with a note and the state is captured now. A state whose commit is not
+HEAD any more (a commit was made during the run) stands; the fingerprint decides
+`changed_during_run`. A state whose `base` is not in the repository is refused like one whose commit
+is not. `--complete` says each test file in the input ran whole (nothing deselected or left
+uncollected); without it, `ran.complete` is null and the run's passes cannot confirm a flake (see
+"verified flake" below). The summary's `state` and `change` are the blocks the record holds.
+JUnit files named on the command line are run output: they are left out of the fingerprint and the
+diff (pass the same paths to `begin --junit`).
+
+### `dbug begin`
+
+`dbug begin --out-state FILE [--target BRANCH] [--out DIR] [--junit PATH]...` captures the tested
+state **before** the run, which can take half an hour while the tree changes, and writes **only**
+the state file (`doodlebug.runstate/1`): the fingerprint, the commit and base, the discovered test
+set (each test's `expensive` flag and member paths), and the change as a diff text with the
+privacy rules below already applied. `dbug record --state FILE` then maps at the begin-time test
+set (a test file deleted during the run still maps), compares the fingerprint again, and stores
+the diff. It prints `{path, fingerprint, dirty, captured, against, tests, change: {bytes, files,
+withheld, cut}, seconds, notes}`.
+
+- The file is written atomically with mode 0600, outside the repository: a path inside the working
+  tree or the results directory, a symlink, or a state over 8 MB is a usage error (exit 2). Use
+  one state file per run. A bare repository has no working tree: usage error. Pass the same
+  `--out` and `--junit` paths to `begin` and `record`: what one leaves out of the fingerprint,
+  the other must too, or the tree looks changed during the run.
+- Nothing is written into the project: not its `.git` (no index, ref or object), not its working
+  tree. The temporary files live in the system temporary directory and are removed on error and
+  on SIGTERM or SIGINT. The one deadline for the whole capture is 60 seconds (a huge untracked
+  directory is the risk); past it `begin` fails.
+- The state file is untrusted input when `record` reads it: size-capped, schema-checked with
+  strict keys and bounded types, with no duplicate keys, NaN or Infinity, and its diff checked
+  against its hash and checked **again** against the withholding rules. The repository identity
+  (the sha256 of the real paths of the git directory and the working tree), the age (24 hours)
+  and the date (not in the future) are guards against mix-ups, **not security**: a state file is
+  as trusted as the person who ran `record`.
+
+### The tested state and the stored change
+
+The record's `state` is the working tree as the tests ran on it, and `change` is what that run
+tested, stored next to the records. The `state` belongs to a record's **first** attempt: a later
+attempt keeps it and adds a note when its own fingerprint differs ("this attempt ran on a different
+state than the record's first"). A version 1 file takes neither.
+
+**A diff is stored only for a run with a failure.** If the attempt being recorded has no failed or
+errored result, the record gets no `change` block and nothing is written to `changes/` (its state
+and fingerprint are still recorded; flake checks use fingerprints, not diffs). If an existing record
+with no `change` later receives a failing attempt, that attempt's change is stored then; a record
+that has a `change` keeps it. This keeps the directory to the diffs that explain a failure.
+
+**The fingerprint** is a git tree id of the working tree: tracked files as they are on disk,
+staged-only changes, deleted files, and untracked files that are not ignored. Left out: ignored
+files, the results directory (`[results] dir`, or `--out` when it is inside the repository; a
+nested `.doodlebug/results` elsewhere is not left out) and run output (untracked `junit*.xml`,
+`*.junit.xml`, `.coverage*`, `coverage.xml`, `*.log`, anything under `.pytest_cache/` or
+`test-results/`, and the JUnit files given on the command line), so a test run writing them does
+not count as a change. It is computed without writing into the project's `.git`: a temporary
+copy of the index and a temporary object store with the real one as an alternate, every git
+command carrying all of `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, no attributes read and no configured command run (no clean
+filter, textconv, external diff or fsmonitor). git may update the modification time of an existing
+object while checking it; no file in `.git` is created, removed or changed.
+
+- Equal fingerprints mean equal content; nothing else is promised. Files are hashed raw, without
+  clean filters or line-ending conversion, so it is **not** comparable with discovery's blob ids
+  and can differ between machines with different line-ending settings or between a clone that
+  has run `git status` and one that has not. Two different states never look the same; two
+  equal ones may look different (the flake check under-detects rather than falsely detects).
+- A symlink is its link text (its target is never read, so a link to a file outside the
+  repository leaks nothing). A FIFO, a socket, a device and a path with a newline are skipped,
+  with a note. Edits to files marked assume-unchanged or skip-worktree are not seen. A file over
+  8 MB is fingerprinted but never copied anywhere.
+- `dirty` is whether the fingerprint differs from HEAD's tree. `changed_during_run` is whether
+  the fingerprint, taken again when `record` runs, differs from the begin-time one; the record
+  then keeps both (`record_fingerprint`), and the begin-time state and mapping stand.
+- `captured` says when: `begin`, `record` (after the run), or `commit` (no working tree: the
+  commit's tree, not dirty).
+
+**The change** is the diff of the state against the merge base with `--target` (`against:
+"base"`), or against the state's commit's own tree when there is no target or no merge base
+(`"head"`: the uncommitted work). It is stored as `<results dir>/changes/<sha256>.diff`, named by
+the hash of its content, so the same change across runs is one file, and `change.hash` names it.
+Text only (a binary file is git's one-line "Binary files differ"); at most 64 KB, **code files
+before test files** (a test is any member path in the discovered set), each group by path, cut at
+a file boundary, `cut` counting the files dropped. `files` counts the files included, `bytes`
+the size, and `[results] diff = false` turns it off (`change` is null, nothing is written). A
+diff that no record names is never deleted; one that is missing is "absent", one whose bytes
+do not hash to its name is "corrupt".
+
+**Nothing private goes into a stored diff.** These rules apply to every changed file (tracked,
+modified, renamed, deleted, untracked); a file that trips one is **withheld whole**, counted in
+`change.withheld`, and its path appears nowhere in the diff, the `change` block or the state's
+change (test ids in `ran`, the entries and the state's test map still name test files, as every
+record does):
+
+- by name, case-insensitively, on the basename or as a directory: `.env*`, `*.pem`, `*.key`,
+  `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`,
+  `id_ed25519*`, `*credential*`, `*secret*`, `.npmrc`, `.netrc`, `.pgpass`, `.htpasswd`,
+  `.git-credentials`, `*.tfvars`, `terraform.tfstate*`, `*.tfstate`, `.pypirc`, `.dockercfg`,
+  `.vault-token`, `*.p8`, `*.gpg`, `*.asc`, `*.ovpn`, `kubeconfig`, anything under `.ssh/`, `.aws/` or
+  `.gnupg/`;
+- by size: the larger of the old and the new blob over 64 KB, or one file's section over 64 KB;
+- by content: **any line** of the file's section (added, removed or context) that matches a
+  secret pattern (`runstate.SECRET_PATTERNS`): private-key headers, `AKIA`/`ASIA` keys, GitHub
+  tokens (`ghp_` and the like, `github_pat_`), `glpat-`, Google `AIza` keys, `sk_live_`/`rk_live_`,
+  `sk-` keys, Slack `xox[abpr]-` tokens, JWTs, credentials in a URL, `Authorization: Bearer`,
+  Azure `AccountKey` connection strings, and an assignment to a name ending in `password`, `passwd`, `secret`, `token`,
+  `api_key` or `private_key` of a value of 16 or more characters that mixes letters and digits.
+  It is a heuristic (the assignment rule in particular: a passphrase with no digit passes, and so
+  does a short one): a secret in another shape is not caught, and a file that only talks about
+  these patterns (this documentation, the scanner's own source) can trip them and is withheld
+  too. The scan's false positives were measured on doodlebug's own history (see the flight log).
+
+The patch is parsed per file and fails closed: when the patch does not match the list of changed
+files (a count per path, two sections for a type change), or has more than 20,000 files, no diff
+is stored and a note says so.
 
 ### `dbug tag`
 
@@ -306,23 +445,56 @@ The file is written atomically and deterministically; keys `tag` does not know a
 
 ### The record format
 
-`doodlebug.record/1` is one JSON file per CI run, kept in `.doodlebug/results/` or `[results]
-dir` and named from its key and run id. An attempt is one CI run of the same run id (a re-run).
-Each entry is one test identity (`class`, `case`, `file`) that failed or errored in any attempt,
-with its `outcomes` per attempt. `id` is the mapped test (or null), `tag` is one of `unknown`,
+`doodlebug.record/2` is one JSON file per run, kept in `.doodlebug/results/` or `[results]
+dir` and named from its key and run id. The key is a pull request, a branch or a commit. An
+attempt is one run of the same run id (a re-run). Each attempt has a `ran` block: which test ids
+ran. `ids` lists them sorted (at most 5000 per attempt and 50000 per record; the rest are
+counted in `truncated`), `count` and `hash` (the sha256 of the sorted ids joined by newlines)
+always describe the whole list, and `skipped` holds the ids whose every execution was skipped.
+`complete` is true when each file that ran ran whole, null when that is not known; `partial` lists
+the ids with a deselected case (they share the 50000 budget, and a cut `partial` makes `complete`
+null). Both are optional on read and written always.
+When the ids are exactly one whole tier (`all`, `expensive` or `cheap`, in that order of
+precedence), `tier` names it and `ids` is empty. Each version 2 attempt also holds the
+`fingerprint` of the state it ran on and `changed` (the tree changed between begin and record);
+flake derivation (`dbug status`, below) groups evidence by these. A version 1 file has none of them
+and no `ran`. `state` and
+`change` (above) are null when a version 2 file was written without them, and a version 1 file
+has neither. Each entry is one test identity (`class`, `case`, `file`) that failed or errored in
+any attempt, with its `outcomes` per attempt. `new` is true when the entry's test id (its owner
+path) is absent from the reference tree of `change.against` (the base's tree, else the state's
+commit's), so a red-first test and a renamed one are new, a new sibling file next to an existing
+owner is not; it is null when the entry has no id, and is decided when the entry is created and
+never changes. `id` is the mapped test (or null), `tag` is one of `unknown`,
 `real`, `flaky`, `broken_base`, `infra`, and `verified` is derived: true or false for `flaky`,
-null otherwise. Failure messages and output are never recorded.
+null otherwise. `counts` are filled for every attempt (a hook-recorded `library` one counts its
+executions as a JUnit one does; only a record written by an earlier build has nulls). `run.label`
+and `run.selection` (above) are optional on read and always written (null when unknown); the
+pytest hook of a development run stores as `selection` only an allowlist: the positional test
+paths and `--deselect` nodes (repository-relative, taken from the directory pytest ran in;
+`<outside>` unless the path exists inside the repository), the text of `-k` and `-m` as typed
+(secret-scanned, capped), `--maxfail N` (digits only) and `--lf`, `--ff`, `--sw`, `-x`. Every other
+option is dropped, with the value it may take; no environment value is read. A value that is
+absolute (`/`, `~`, `\`, a drive letter) or holds `..` is stored as `<outside>`, whoever supplied
+it (`--selection` applies the same rule). A label may not start with `/`.
+Failure messages and output are never recorded.
 
 ```json
 {
-  "schema": "doodlebug.record/1",
+  "schema": "doodlebug.record/2",
   "created_by": "doodlebug 0.0.1",
   "key": {
     "pr": 42
   },
   "run": {
     "id": "9001",
-    "url": "https://ci.example.org/runs/9001"
+    "url": "https://ci.example.org/runs/9001",
+    "label": "agent:developer",
+    "selection": [
+      "-m",
+      "not slow",
+      "tests/test_tag.py"
+    ]
   },
   "commit": "1f3a5c7e9b0d2f4a6c8e0b1d3f5a7c9e1b3d5f70",
   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -332,12 +504,10 @@ null otherwise. Failure messages and output are never recorded.
   "attempts": [
     {
       "n": 1,
-      "source": "junit",
-      "tested_commit": "cccccccccccccccccccccccccccccccccccccccc",
-      "files": [
-        "junit-1.xml"
-      ],
-      "digest": "ab12",
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
       "counts": {
         "cases": 2,
         "passed": 1,
@@ -347,7 +517,22 @@ null otherwise. Failure messages and output are never recorded.
         "flaky": 1,
         "unmapped": 0,
         "truncated": 0
-      }
+      },
+      "ran": {
+        "tier": null,
+        "count": 2,
+        "hash": "656b4d596018b35b5d8ee7d2ce922844a8000f2aba62bf17a2aed55fb7efe639",
+        "ids": [
+          "tests/e2e/test_cart.py",
+          "tests/e2e/test_login.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "dddddddddddddddddddddddddddddddddddddddd",
+      "changed": true
     }
   ],
   "tests": [
@@ -370,7 +555,8 @@ null otherwise. Failure messages and output are never recorded.
       "tag": "flaky",
       "reason": "passed on retry",
       "verified": true,
-      "broken_by": null
+      "broken_by": null,
+      "new": false
     },
     {
       "id": "tests/e2e/test_login.py",
@@ -390,23 +576,42 @@ null otherwise. Failure messages and output are never recorded.
       "tag": "unknown",
       "reason": null,
       "verified": null,
-      "broken_by": null
+      "broken_by": null,
+      "new": true
     }
-  ]
+  ],
+  "state": {
+    "fingerprint": "dddddddddddddddddddddddddddddddddddddddd",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": true,
+    "record_fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "change": {
+    "hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "bytes": 2048,
+    "files": 3,
+    "withheld": 1,
+    "cut": 0,
+    "against": "base"
+  }
 }
 ```
 
 ### Compatibility
 
-The rule is the same for `doodlebug.record/1` and `doodlebug.query/1`. Within a schema's major
-version:
+The rule is the same for `doodlebug.record/1`, `doodlebug.record/2` and `doodlebug.query/1`.
+Within a schema's major version:
 
 - keys may be added, optional, at any level; readers ignore keys they do not know;
 - an existing key never changes its meaning, type or rendering, and is never removed;
 - an enumerated field never gains a value (`tag`, `outcomes`, `index.vectors`, the `background`
   states).
 
-Anything else bumps the number. doodlebug reads every record version it has written; `record`
+Anything else bumps the number. Record version 2 added `ran` and a third key kind (`commit`),
+and an enumerated field gained a value, so the major moved; `state`, `change`, `new` and each attempt's `fingerprint` and `changed` are
+optional keys added within version 2 (a version 1 file with any of them is invalid). doodlebug reads every record version
+it has written (1 and 2) and writes a version 1 file back as version 1, without `ran`; `record`
 and `tag` refuse a record of a higher major version, and keep the keys they do not know, at
 every level, after the known ones in sorted order. `doodlebug.query/1`'s H2 rendering change
 (Flight 2) was the last change made before this rule. An older doodlebug rejects a
@@ -416,7 +621,8 @@ every level, after the known ones in sorted order. `doodlebug.query/1`'s H2 rend
 
 `dbug init` creates `.doodlebug/results/` with a README (the directory is always that path; it
 does not read `[results] dir`). `[results] dir` in `doodlebug.toml` names another directory,
-relative to the repository root and inside it. The records are committed in the pull request's
+relative to the repository root and inside it; `[results] diff = false` stores no diffs. Stored
+diffs go in `changes/` below it, named by their hash. The records are committed in the pull request's
 branch and land with its merge. In doodlebug's own repository `.doodlebug/` is gitignored; a
 project that commits records must not ignore its results directory. The CI recipe, with the
 runner settings, the GitHub Actions workflow, re-runs, failures on `main` and its limits, is
@@ -441,6 +647,42 @@ refs, and a merge-time `collect` step.
 The benchmark (the asynchronous measurement track) should express the real-CI cases as `record`
 files.
 
+### `dbug status` reports the records
+
+`dbug status` and the MCP `index_status` tool print the same JSON (schema `doodlebug.status/1`),
+now with a `results` section, computed by one function. It is recomputed on every call from the
+record files and `changes/` (nothing is cached, so nothing is stale), and it is read-only. The
+directory is `[results] dir` of the working tree's config, even with `--rev`; a directory that
+cannot be used (outside the repository, inside `.git`, a bare repository) is a note with
+`exists: false`, never an error.
+
+- `dir`, `exists`, `records`, `attempts`, `versions` (by major: `1`, `2`, `other`).
+- `skipped_files`: `*.json` files that were unreadable, invalid, too large, not regular files
+  (symlinks are never followed), newer than this doodlebug, or past a limit. `notes` says why, one
+  line per kind.
+- `failures`: failing entries (a `failed` or `error` result in some attempt), by tag.
+- `usable`: failing entries not tagged `flaky`, `broken_base` or `infra` and whose test id is not a
+  verified flake on that attempt's state, split into `new` and `existing` by `Entry.new` (`unknown`
+  for null and for version 1 records); `total` is their sum, `distinct_tests` the ids among them.
+- `verified_flakes`: distinct test ids that are **verified flakes**: a failure and a pass in one
+  attempt's results (a retry), or a failure in one attempt and a pass in another with the **same
+  stored fingerprint**, neither attempt `changed`. A pass is a `passed` result, or the id having run
+  (listed in `ran.ids` and not skipped, or covered by `ran.tier` when its `expensive` flag is
+  known) with no failing result for that id in that attempt. A **ran** pass counts only when the
+  attempt's `ran.complete` is true (every file listed ran whole: the pytest hook sets it, `dbug
+  record --complete` states it, otherwise it is null), the id is not in `ran.partial` (a file with
+  a deselected or unselected case) and the attempt lost no ids to truncation; so a rerun with `-k`
+  or a node id never turns a fixed failure into a flake. A fixed test (the second attempt on a
+  different state) is not a flake; version 1 records and unmapped entries give no cross-attempt
+  evidence. This needs no `flaky` tag.
+- `changes`: `files` and `bytes` of the `*.diff` files, `missing` and `corrupt` (edited, or not a
+  regular file) among the diffs the records name (each checked once), and `unreferenced` diff
+  files (null when records were skipped). `files` and `bytes` of the whole directory follow.
+
+Reading is bounded: at most 5000 record files and 256 MB, newest names first (run ids begin with a
+timestamp); the rest is counted in `skipped_files` and the flake and usable counts are noted as
+partial. There are no time-dependent fields, so two calls on one directory are identical.
+
 ## Agent access: `dbug mcp`
 
 `dbug mcp [--repo PATH] [--config PATH]` serves two tools over MCP on stdio (the `mcp` extra):
@@ -448,7 +690,7 @@ files.
 - `search_tests` takes the arguments of `dbug query` (`query`, `budget`, `all`, `rev`, `shape`,
   `compact`, `keyword_only`, `refresh_budget`) and an optional `repo`. It returns the same JSON
   as `dbug query`.
-- `index_status` is read-only and returns the same JSON as `dbug status`.
+- `index_status` is read-only and returns the same JSON as `dbug status`, `results` included.
 
 The server's working directory decides the default repository; `--repo` fixes it. The server is
 offline like every query. An error (a bad argument, a missing config, a missing repository) comes

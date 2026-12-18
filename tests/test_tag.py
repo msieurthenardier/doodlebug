@@ -54,7 +54,7 @@ def test_tag_flaky_is_verified_and_always_is_not(rec_path, capsys):
         capsys, str(rec_path), "tests/e2e/test_flaky.py", "--as", "flaky", "--reason", "retry ok"
     )
     assert code == 0 and err == ""
-    assert d["schema"] == "doodlebug.record/1" and d["path"] == str(rec_path)
+    assert d["schema"] == "doodlebug.record/2" and d["path"] == str(rec_path)
     (e,) = d["tagged"]
     assert e["tag"] == "flaky" and e["reason"] == "retry ok" and e["verified"] is True
     assert d["notes"] == []
@@ -188,7 +188,7 @@ def test_errors_are_json_with_exit_2(tmp_path, rec_path, capsys):
     code, d, err = run(capsys, str(rec_path), "tests/e2e/test_flaky.py", "--as", "bogus")
     assert code == 2 and "bad tag" in d["error"] and len(err.strip().splitlines()) == 1
     raw = json.loads(rec_path.read_text())
-    raw["schema"] = "doodlebug.record/2"
+    raw["schema"] = "doodlebug.record/3"
     newer = tmp_path / "newer.json"
     newer.write_text(json.dumps(raw))
     code, d, _ = run(capsys, str(newer), "x", "--as", "real")
@@ -212,3 +212,33 @@ def test_bad_as_is_one_stderr_line_and_a_json_error(rec_path, capsys):
     assert len(err.strip().splitlines()) == 1
     code, _, err = run(capsys, str(rec_path), "tests/e2e/test_flaky.py", "--as", "flaky")
     assert code == 0 and err == ""
+
+
+def test_tag_keeps_ran_and_every_other_version_2_field(rec_path, capsys):
+    before = json.loads(rec_path.read_text())
+    assert before["attempts"][0]["ran"]["ids"]  # the fixture's attempt has a `ran`
+    code, d, _ = run(capsys, str(rec_path), "tests/e2e/test_flaky.py", "--as", "real")
+    assert code == 0 and d["schema"] == "doodlebug.record/2"
+    after = json.loads(rec_path.read_text())
+    assert after["attempts"] == before["attempts"] and after["schema"] == before["schema"]
+    changed = [(b, a) for b, a in zip(before["tests"], after["tests"], strict=True) if b != a]
+    assert len(changed) == 1
+    for b, a in changed:
+        assert {k for k in a if a[k] != b[k]} <= {"tag", "reason", "broken_by", "verified"}
+
+
+def test_tag_on_a_version_1_file_stays_version_1(tmp_path, rec_path, capsys):
+    raw = json.loads(rec_path.read_text())
+    raw["schema"] = "doodlebug.record/1"
+    for a in raw["attempts"]:
+        del a["ran"], a["fingerprint"], a["changed"]
+    del raw["state"], raw["change"]
+    for e in raw["tests"]:
+        del e["new"]
+    v1 = tmp_path / "v1.json"
+    v1.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
+    code, d, _ = run(capsys, str(v1), "tests/e2e/test_flaky.py", "--as", "real")
+    assert code == 0 and d["schema"] == "doodlebug.record/1"
+    after = json.loads(v1.read_text())
+    assert after["schema"] == "doodlebug.record/1"
+    assert all("ran" not in a for a in after["attempts"])

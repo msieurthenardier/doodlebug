@@ -548,3 +548,129 @@ Owner request on the open PR: a record should say which run is which. Additive t
   every other option is dropped with the value it may take. `clean_selection` (so also
   `dbug record --selection`) turns any absolute-looking (`/`, `~`, `\`, drive) or `..` value into
   `<outside>`; a label may not start with `/`. Tests cover each case reviewed.
+
+### Flight Director: the v0.2.0 release, and Leg 5 design
+- **PR #2 merged** (`2d64bd8`).
+- **v0.2.0 released** (`e81d907`, tag `v0.2.0`). Before the release, the suite passed 569 of
+  570; the one failure was the installed-metadata version, fixed by reinstalling the local
+  package. The owner's `dbug` was reinstalled at 0.2.0 on CPU torch.
+- **The clone for Leg 5:** `workspaces/rec/the-one`, a plain clone of the-one at `main`
+  `8150cea1`.
+- **The-one facts that shaped the design:**
+  - all Makefile test targets go through `run-tests.sh`;
+  - the doodlebug config already names unit and browser tests;
+  - `.doodlebug/results` is not ignored;
+  - a fake-pytest runner harness exists (`tests/_runner_helpers.py`).
+- **Leg 5 tiered HIGH:** it changes a consumer's shared test runner and its exit-code and
+  signal handling. A design review follows.
+- **No browser lanes run in this leg.** Real `dbug` timing is measured on the-one's tree with
+  synthetic JUnit instead.
+- **Leg 5 design review, cycle 1 (Developer): approve with changes.** Four high findings:
+  - the EXIT traps do not remove temporary directories (and history's `hist_tmp` already
+    leaks);
+  - `begin` placement against early exits and traps;
+  - existing runner tests would call a real `dbug` and write records;
+  - `begin --junit` was missing.
+
+  Medium findings: exact `--complete` rules, including engines; the plain-run block placement
+  and one `--junitxml`; JUnit family mapping; the timeout cost. Low: the CI rule is a no-op on
+  Concourse.
+- **Decisions, folded in as amendments 1–9:**
+  - `--complete` only when both engines ran, since ids are file-level, and the engines are
+    always stored in `--selection`;
+  - JUnit mapping measured on a real unit run first, with `junit_family=xunit1` added only if
+    needed;
+  - `DOODLEBUG_TIMEOUT` defaults to 30 s and is documented;
+  - the CI rule is dropped;
+  - the `hist_tmp` leak is fixed in the same edit and named in the PR.
+- **No second design cycle:** the amendments fix placement and rules without a redesign, and
+  the PR gets the flight Reviewer and the-one owner's review. Leg 5 marked `ready`.
+  `[HANDOFF:review-needed]`
+
+### Leg 5: the-one-recording
+
+- **Changed (in the-one's clone, branch `doodlebug-records`, uncommitted, for the Flight Director
+  to commit and push):**
+  - `scripts/run-tests.sh`: helpers beside the history helpers (`dbug_on`, lazy memoized `dbug_ok`
+    with `timeout 10` and a `sort -V` 0.2.0 floor, `dbug_run`, `dbug_prepare`, `dbug_begin`,
+    `dbug_record`, `dbug_args_whole`, `dbug_log_whole`, `ensure_junit`); plain and lane runs begin
+    after the traps and netns check and record before the history block; a parallel parent begins
+    before the first child (with `--junit` for every scheduled lane) and records once after
+    `summary_done=1`. `--help` documents the knobs. The `hist_tmp` leak is fixed (removed in
+    `cleanup()`), and `dbug_tmp` is removed in `cleanup()`, `parallel_cleanup` and the normal paths.
+  - `tests/_runner_helpers.py` and `tests/test_standard_gate.py`: `DOODLEBUG_RECORD=0` in
+    `_clean_env`. `tests/test_run_tests_lanes.py`: one string pin moved from `hist_junit` to
+    `run_junit`.
+  - New `tests/test_run_tests_doodlebug.py` (fake `dbug` and pytest, `TMPDIR` leak counts, TERM
+    mid-pytest, aborted parallel, netns `exit 2`, caller and relative `--junitxml`, xdist, history
+    plus doodlebug sharing one junit path, the `--complete` matrix, hang and failure leave rc and
+    stdout unchanged). `CLAUDE.md`: one Testing line.
+- **Tests:** the six targeted files (doodlebug, lanes, capped, standard_gate, python_module_size,
+  shell_write_hook): 291 passed in 91 s, run with no browser lanes running; `.doodlebug/` does not
+  exist in the clone afterwards. `ruff check` and `ruff format --check` clean on touched files.
+  shellcheck is not installed. `bash -n` clean.
+- **JUnit mapping check:** a real pytest on 3 unit files (48 tests) gave `mapped 48, unmapped 0`,
+  so no `junit_family=xunit1` is needed.
+- **Measurements (real `dbug` 0.2.0, scratch `--out`, host load average 20 to 30 during the runs,
+  so upper bounds):** `begin` clean 0.70/0.74/0.79 s; `begin` dirty (6 files) 1.29/0.99/3.15 s;
+  `record --state` of 258 files x 2 engines all passing 0.63/0.62/0.70 s, with 3 failures
+  0.85/0.79/0.74 s (516 mapped, 0 unmapped). Begin plus record at most about 4 s, under the 10 s
+  divert limit. Record 16.5 KB (full) and 18.1 KB (3 failures) against the 64 KB budget; stored
+  diff 39 KB; state file 93 KB clean, 134 KB dirty (outside the repo). A second `begin` after a
+  record sat in `.doodlebug/results/` reported `dirty: false` (scratch clone).
+- **Deviations:**
+  - `--complete` also requires every lane (or the single pytest) to exit 0 or 1; an extra guard
+    beyond the amendments.
+  - A lane run's doodlebug record goes before the history block, because history's cleanup removes
+    the shared junit path.
+  - Amendment 6 was not triggered, and the CI rule stays dropped (amendment 8).
+  - `-*x*` is the short-cluster test, so a rare flag like `-rx` also withholds `--complete`
+    (conservative).
+- **Not done here (Flight Director):** commit, push, open the PR; the draft body is at
+  a scratch file outside the repository.
+- **Owner checkout untouched:** `git -C ~/projects/the-one status --short | wc -l` was 85 before
+  and after; `log -1` stayed `8150cea124c7c5c85c7d1957d5f289b1b22c1ab0`.
+- **Review fixes applied (Leg 5):** `dbug_args_whole` now withholds `--complete` when
+  `PYTEST_ADDOPTS` is non-empty (tests for five values, lane and parallel). The ini `addopts` in
+  pyproject holds only the default `-m 'not live and not browser and not pixel and not
+  requires_bwrap'` (overridden by the runner's `-m browser`) and `--import-mode=importlib`; no
+  other deselecting option, so nothing more to handle. The CLAUDE.md line is trimmed to one short
+  line; the duplicate old-version test is folded into `test_no_call` (which now checks the exit
+  code and stdout); the PR draft says lane and parallel runs store the engines. Result: 240 passed
+  (doodlebug, lanes, shell_write_hook), ruff clean, no `.doodlebug/` in the clone.
+- **Leg 5 review (Reviewer): `[HANDOFF:confirmed]`.** No blocking or high issues.
+  - **Fixed after review:** `PYTEST_ADDOPTS` withholds `--complete`; the `CLAUDE.md` line is
+    trimmed; a duplicate test is folded; the PR wording is corrected.
+  - **Tests:** 240 passed on the touched runner tests. The leg's first targeted run was 291
+    passed over six files.
+- **the-one PR #442 opened** from the clone branch `doodlebug-records`, commit "test runner:
+  record each run with doodlebug". The leg completes when the owner merges it.
+
+### Leg 6 (HAT): hat-records-reach-main
+- **Leg 5 completed:** the-one PR #442 merged as `e060aa96`.
+- **Step 1: passed.** The owner asked the Flight Director to run it. It ran in the doodlebug
+  clone `workspaces/rec/the-one` at `e060aa96`, not in the owner's checkout, which holds
+  another session's uncommitted work:
+  - `THE_ONE_TEST_HISTORY=0 DOODLEBUG_RUN_LABEL=owner PYTHON=.venv/bin/python
+    scripts/run-tests.sh tests/test_naming.py -q`;
+  - 58 passed, exit 0;
+  - one record, `branch-main-…json`, 1,452 bytes;
+  - label `owner`, counts 58 of 58, 58 mapped and 0 unmapped, `ran.ids` the one file, a clean
+    state captured at begin, no change (green), and `dbug record` took 0.10 s.
+- **Step 2: passed.** `dbug status` in the clone gives `results.exists` true, 1 record, 1
+  version-2 file and 1,452 bytes, with no notes.
+- **A first attempt hit the pre-#442 runner,** because the clone's `main` had not been pulled.
+  No record was written then, which is correct for the old runner.
+- **Step 5 (doodlebug red-first): done on the branch,** through squawk 0006, test-first, at the
+  owner's choice. The red run (`…042245z-9e96c4ce`) marks the `tests/test_render.py` entries
+  `new: true` and stores a 30,140-byte diff (4 files, none withheld, none cut). The green runs
+  stored no diff.
+  - `dbug status`: 5 records; usable 3 (new 3, 1 distinct test); one change file.
+  - The Reviewer confirmed the squawk.
+  - **Finding:** a failing run's diff publishes whatever is uncommitted, planning documents
+    included. One local scratch path (not a home path) is in that stored diff and was left
+    there, since editing it would fail its hash check. It was removed from the flight log.
+- **Still open:**
+  - step 5's "on main" check, after this PR merges;
+  - steps 3–4, a red-first run in the-one's real work, committed and merged;
+  - step 6, the owner's verdict.

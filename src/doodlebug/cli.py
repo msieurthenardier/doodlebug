@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import json
 import os
 import signal
 import sys
@@ -34,6 +33,7 @@ from doodlebug import (
 from doodlebug import config as config_mod
 from doodlebug.errors import DoodlebugError, UsageError
 from doodlebug.guard import offline_guard
+from doodlebug.render import render_json
 
 _MCP_MODULES = ("mcp", "mcp_types", "anyio", "pydantic")  # a missing one means no `mcp` extra
 
@@ -229,12 +229,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _common(n, rev=False)
     return parser
-
-
-def render_json(obj: dict) -> str:
-    """The JSON text a command prints, without the final newline. The MCP tools return the same
-    text as their content, so a tool and its command agree byte for byte."""
-    return json.dumps(obj, indent=2)
 
 
 def _dump(obj: dict) -> None:

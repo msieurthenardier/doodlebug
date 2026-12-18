@@ -18,8 +18,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from doodlebug import background, engine, report
-from doodlebug.cli import render_json
 from doodlebug.errors import DoodlebugError
+from doodlebug.render import render_json
 
 INSTRUCTIONS = (
     "doodlebug ranks a project's tests for a change. Call search_tests before choosing which "

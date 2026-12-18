@@ -219,7 +219,7 @@ labelled as such.
 
 - [ ] Sortie 01 squawks 0004–0006 (a background build started from the MCP server, README
   operational notes, `render_json`'s home) are open. 0004 touches the background-process code
-  that background training extends, so complete it before Flight 3.
+  that background training extends, so complete it before Flight 4 (Train and switch).
 - [ ] doodlebug's own repository ignores `.doodlebug/`, the default results directory. Its
   records need a committed `[results] dir`.
 
@@ -227,6 +227,10 @@ labelled as such.
 
 > **Note:** These are tentative suggestions, not commitments. Flights are planned and created one
 > at a time as work progresses. This list will evolve based on discoveries during implementation.
+>
+> **Renumbered 2026-12-18** (Flight 1 debrief): "Usable stored changes" was inserted as Flight 2.
+> In artifacts written before then, "Flight 2" means Measure (now Flight 3) and "Flight 3" means
+> Train and switch (now Flight 4).
 
 - [x] Flight 1: **Record every run.**
   - Settle the data contract while commits still exist: passes, every run including red-first
@@ -234,13 +238,23 @@ labelled as such.
   - Recording is wired into doodlebug's own test runs, with a committed results directory.
   - the-one's runner records through a PR in the-one.
   - A HAT checks that records reach main in both projects.
-  - Recording starts as early as possible, so data builds up while Flights 2 and 3 are built.
-- [ ] Flight 2: **Measure.**
+  - Recording starts as early as possible, so data builds up while the later flights are built.
+- [ ] Flight 2: **Usable stored changes.** From the Flight 1 debrief: none of the 4 diffs the-one
+  stored holds a source or test file.
+  - The stored diff fills with what a training query needs: source near the failing tests first,
+    then tests, then other files, smallest first; a file that does not fit is skipped, not the end.
+  - A per-file limit well under the 64 KB total.
+  - A manifest of files cut for size (path and line counts, no content). Withheld files are
+    counted per rule and per kind, never named.
+  - Local runs diff against the merge base with a target branch, so committed branch work is
+    included.
+  - Checked on real output: a red-first run in the-one stores source files.
+- [ ] Flight 3: **Measure.**
   - A harness turns records into training and evaluation examples.
   - It runs the time split and scores the stock model, with N, before any training exists.
   - It answers whether the data can support a comparison, before the training machinery is
     built.
-- [ ] Flight 3: **Train and switch.**
+- [ ] Flight 4: **Train and switch.**
   - `dbug train`: a full rebuild from the base model, on any device, above the minimum of 20,
     leaving flaky, broken and infra failures out.
   - Background training starts when the machine is idle, and is throttled.
@@ -248,4 +262,4 @@ labelled as such.
   - Each training reports the comparison.
   - Cost is measured on the GPU and on the CPU.
   - A HAT on the-one with real recorded data.
-- [ ] Flight 4 *(optional)*: Alignment, a hands-on session to try it together and adjust.
+- [ ] Flight 5 *(optional)*: Alignment, a hands-on session to try it together and adjust.

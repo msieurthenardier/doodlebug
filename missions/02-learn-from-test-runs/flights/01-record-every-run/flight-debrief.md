@@ -67,7 +67,8 @@ records reach `main` with the branch that made them.
 | Recording works on two real projects, committed, reaches main | **met** | doodlebug `main` (5 records at close) and the-one `main` (18 records, PR #443) |
 
 The flight's first "Contributing to Criteria" item is therefore only partly met. The flight lands
-with that gap on record, and it must be closed before Flight 2 reads the stored changes.
+with that gap on record. Closing it is the new Flight 2, before Measure (now Flight 3) reads the
+stored changes.
 
 ## What Went Well
 
@@ -241,12 +242,12 @@ Recorded, not judged. One flight cannot tell a defect from a bad afternoon. Plug
      `/mission-control:agentic-workflow` (Phase 2a leg design; acceptance criteria).
    - **What happened:** the checkpoint "a red-first run is recorded and mapped, with its diff
      stored" passed. Nobody was prompted to ask whether the stored diff would serve its
-     downstream consumer, the Flight 2 training query. The warning signs were in the flight log
+     downstream consumer, the training query that Measure (now Flight 3) builds. The warning signs were in the flight log
      at Leg 4, where doodlebug's own diffs kept planning files.
    - **Expected:** when a flight produces data that a later flight consumes, the flight skill
      asks for one fitness criterion per artifact, checked on real output, much as the
      observability audit asks "can the apparatus observe?".
-   - **Cost:** the gap was found only at the HAT. Flight 2 now needs a corrective sortie first,
+   - **Cost:** the gap was found only at the HAT. Measure now needs a corrective flight first (the new Flight 2),
      and the first real flight's diffs (4 failures) cannot be used for training.
 2. **A HAT step can depend on work outside the flight.**
    - **Where:** `/mission-control:agentic-workflow`, interactive and HAT legs.
@@ -258,7 +259,7 @@ Recorded, not judged. One flight cannot tell a defect from a bad afternoon. Plug
 
 ## Recommendations
 
-1. **Critical: a sortie before Flight 2 to make the stored change usable.** The fixes, all in
+1. **Critical: a new Flight 2, before Measure, to make the stored change usable.** The fixes, all in
    `runstate._finish` and the record:
    - classify paths as source, test, or other;
    - fill source first, preferring files near the failing tests, then tests, then other; smallest
@@ -271,21 +272,21 @@ Recorded, not judged. One flight cannot tell a defect from a bad afternoon. Plug
      never per path;
    - a default target, so local runs diff against the merge base. Either `dbug` infers the
      repository's default branch, or a `[results] target` setting, or the-one's hook passes
-     `--target main`; the sortie decides which;
+     `--target main`; Flight 2 decides which;
    - document `cut` and the order in `docs/interface.md`.
 
    These fit `record/2` as optional fields, so no version bump. Raise the 64 KB cap only if a
    measurement after the fix calls for it. Compression stays a later option.
-2. **Important: Flight 2 adds a coverage measure, and a precondition before it.**
+2. **Important: Measure (now Flight 3) adds a coverage measure.**
    - For each usable failure, measure the share of the change's files whose content survived,
      and whether at least one source file survived.
    - The "about 20 usable failures" threshold counts only failures whose stored change has
      usable content. Today that is 0 of the-one's 8.
-   - Flight 2 also settles which query it builds: the stored diff, falling back to the manifest's
+   - Measure also settles which query it builds: the stored diff, falling back to the manifest's
      paths.
 3. **Important: decide which state a record's training query uses** (`change` or `state`) when a
-   later attempt fails. Either pin the behaviour with a test in the sortie, or decide it in
-   Flight 2's design.
+   later attempt fails. Either pin the behaviour with a test in Flight 2, or decide it in
+   Measure's design.
 4. **Minor: a content check on real output in every data-producing leg.** For example: "open the
    first real stored diff and list its files".
 5. **Minor: suite time.** The suite went from about 33 s to 61 s.
@@ -295,11 +296,11 @@ Recorded, not judged. One flight cannot tell a defect from a bad afternoon. Plug
 
 ## Action Items
 
-- [ ] Sortie: usable stored changes (Recommendation 1), before Flight 2.
-- [ ] Flight 2 design: coverage measure, usable-failure definition, query choice
+- [ ] Flight 2, "Usable stored changes" (Recommendation 1), added to the mission.
+- [ ] Flight 3 (Measure) design: coverage measure, usable-failure definition, query choice
   (Recommendations 2–3).
 - [ ] Squawk 0007: a hook test that runs an inner pytest with `-k` (logged 2026-12-18).
 - [ ] Squawk 0008: drop the redundant assert and identity test in `tests/test_render.py`
   (logged 2026-12-18).
-- [ ] Carried: squawks 0004 (before Flight 3) and 0005; `dbug index` for the 2 the-one browser
+- [ ] Carried: squawks 0004 (before Flight 4, Train and switch) and 0005; `dbug index` for the 2 the-one browser
   files without vectors.

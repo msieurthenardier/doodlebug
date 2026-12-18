@@ -228,7 +228,7 @@ labelled as such.
 > **Note:** These are tentative suggestions, not commitments. Flights are planned and created one
 > at a time as work progresses. This list will evolve based on discoveries during implementation.
 
-- [ ] Flight 1: **Record every run.**
+- [x] Flight 1: **Record every run.**
   - Settle the data contract while commits still exist: passes, every run including red-first
     runs, the stored change, and the size budget.
   - Recording is wired into doodlebug's own test runs, with a committed results directory.

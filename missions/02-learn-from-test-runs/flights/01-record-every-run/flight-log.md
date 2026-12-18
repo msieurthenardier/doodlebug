@@ -3,7 +3,10 @@
 **Flight**: [Record every run](flight.md)
 
 ## Summary
-Ready. Not started.
+Landed 2026-12-18. Six legs completed. doodlebug's code shipped in PRs #2 and #3 and the v0.2.0
+release; the-one's runner change in its PR #442. Records from real work have reached `main` in
+both projects. The owner accepted the records and flagged the 64 KB diff cap as a concern for the
+debrief.
 
 ---
 
@@ -670,7 +673,40 @@ Owner request on the open PR: a record should say which run is which. Additive t
   - **Finding:** a failing run's diff publishes whatever is uncommitted, planning documents
     included. One local scratch path (not a home path) is in that stored diff and was left
     there, since editing it would fail its hash check. It was removed from the flight log.
-- **Still open:**
-  - step 5's "on main" check, after this PR merges;
-  - steps 3–4, a red-first run in the-one's real work, committed and merged;
-  - step 6, the owner's verdict.
+- **Step 5: passed on `main`.** PR #3 merged as `97815c7`. On doodlebug's `main`, `dbug status`
+  shows 5 records, usable 3 (new 3, 1 distinct test), 1 change file of 30,140 bytes, none missing
+  or corrupt, 39,716 bytes in all, 0 verified flakes.
+- **Steps 3–4: passed.** The-one's flight branch `flight/01-the-engine` committed its records,
+  and the-one PR #443 merged as `8cec1e34`. Checked from the clone (`git fetch`, `git ls-tree
+  origin/main -- .doodlebug`): 18 records and 4 diffs on the-one's `main`, 22 files, 317,663
+  bytes.
+  - **Runs:** 2 by the Flight Director (a full unit run, 557 files and 14,894 cases; a full
+    browser run on both engines, 260 files and 5,582 cases, `complete: true`), and 16 by the
+    Developer (1 to 557 files each).
+  - **Red-first:** run `…130436z` failed one case marked `new: true`
+    (`test_flow_studio_tools_subagents.py`) and stored a diff; the next run of the file was green.
+    Three later runs failed 1, 2 and 4 existing cases, each stored a diff, and each was followed
+    by a green run.
+  - **Mapping:** 0 unmapped cases in every record. Every state was dirty (uncommitted work).
+  - **`dbug status`** in the clone at `8cec1e34`: 19 records (the 18 plus the step-1 record),
+    8 failures, usable 8 (new 1, existing 7, 4 distinct tests), 4 changes (155,723 bytes, none
+    missing, corrupt or unreferenced), 0 verified flakes.
+  - **Budget (DD2), within limits:** full unit run 26.9 KB and full browser run 17.4 KB (limit
+    64 KB); selected runs 1.5–5.4 KB (limit 8 KB); diffs 25.3, 32.4, 33.1 and 64.9 KB (limit
+    64 KB).
+  - **The cap bites.** The first red-first diff filled the 64 KB cap: it kept 2 files, cut 131
+    and withheld 14. The other three kept 2–3 files, cut 5–11 and withheld 4–5. Cut files are
+    the ones that did not fit, code before tests, each group by path, so what survives is chosen
+    by name, not by relevance to the failure.
+  - **No leak found:** no home path or private key in any record or diff.
+- **Step 6: passed.** The owner: "recodes look good, cap is concerning."
+
+### Flight Director: the flight lands
+- All six legs are completed; the flight is `landed` and checked off in the mission.
+- **Carried to the debrief:**
+  - the diff cap: on a dirty tree most of the change is cut, and the cut is by path order;
+  - the scratch path left inside doodlebug's stored diff from squawk 0006;
+  - reviewer low notes: no inner-pytest `-k` hook test; a record's `change` and `state` can
+    describe different states after a later failing attempt;
+  - squawk 0006's two optional redundant-assert notes; open squawks 0004 and 0005;
+  - two of the-one's browser files lack vectors (`dbug index`).

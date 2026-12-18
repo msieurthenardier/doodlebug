@@ -1,15 +1,17 @@
 # Flight: Record every run
 
-**Status**: in-flight
+**Status**: completed
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
 - [ ] **Every test run is recorded**: what ran, outcomes per attempt, every run including
   red-first runs, flakes verified without tagging, enough kept to rebuild the change after a
   squash merge, no added step, within a file budget.
-- [ ] **Recording works on two real projects**: the-one and doodlebug record their runs, and the
+  *Partly met: all but "enough kept to rebuild the change". The-one's stored diffs hold no
+  source or test file; see the debrief's Recommendation 1.*
+- [x] **Recording works on two real projects**: the-one and doodlebug record their runs, and the
   records are committed with the branch and reach main.
-- [ ] **The docs describe it** (the recording part).
+- [x] **The docs describe it** (the recording part).
 
 ---
 
@@ -334,14 +336,14 @@ writes into the owner's checkout.
 All of it is offline. `results.py` keeps its rules: no cache, no model, no engine import.
 
 ### Checkpoints
-- [ ] Version-2 records written and read, with version 1 still readable, and tags round-trip.
-- [ ] The fingerprint is computed with the project's `.git` unchanged (asserted by a test).
-- [ ] A red-first run (new uncommitted test fails) is recorded and mapped, with its diff stored.
-- [ ] Sizes measured against the DD2 budget.
-- [ ] doodlebug's own `uv run pytest` writes a record into the committed directory.
-- [ ] The flight is reviewed and merged, and v0.2.0 is tagged and installed.
-- [ ] the-one PR merged by its owner.
-- [ ] Records on main in both projects, shown by `dbug status`.
+- [x] Version-2 records written and read, with version 1 still readable, and tags round-trip.
+- [x] The fingerprint is computed with the project's `.git` unchanged (asserted by a test).
+- [x] A red-first run (new uncommitted test fails) is recorded and mapped, with its diff stored.
+- [x] Sizes measured against the DD2 budget.
+- [x] doodlebug's own `uv run pytest` writes a record into the committed directory.
+- [x] The flight is reviewed and merged, and v0.2.0 is tagged and installed.
+- [x] the-one PR merged by its owner.
+- [x] Records on main in both projects, shown by `dbug status`.
 
 ### Adaptation Criteria
 
@@ -365,10 +367,10 @@ All of it is offline. `results.py` keeps its rules: no cache, no model, no engin
 Each leg updates the docs for what it changes (`docs/interface.md`, README, `docs/ci-recipe.md`,
 the scaffold README, `CLAUDE.md`).
 
-- [ ] `record-format-v2` (high risk): version 2, the reader for both versions, green runs
+- [x] `record-format-v2` (high risk): version 2, the reader for both versions, green runs
   written, local-run defaults, the tier shorthand with its check, tag round-trip, and the pinned
   tests inverted.
-- [ ] `run-state-and-change` (high risk). Depends on Leg 1.
+- [x] `run-state-and-change` (high risk). Depends on Leg 1.
   - The `git.run` env parameter.
   - The `runstate` module: the fingerprint with `.git` byte-equality; discovery at the tested
     state; the change with the deny list, the content scan, the cap and the order.
@@ -376,23 +378,23 @@ the scaffold README, `CLAUDE.md`).
   - Mapping with the begin-time test set, which delivers DD5.
   - `changed_during_run`, the red-first flag stored per failure, writing and verifying
     `changes/`.
-- [ ] `flakes-and-status` (medium risk). Depends on Legs 1 and 2.
+- [x] `flakes-and-status` (medium risk). Depends on Legs 1 and 2.
   - Cross-record flakes.
   - The shared status function with the `results` section, used by `dbug status` and MCP
     `index_status` with parity.
   - The counts of missing and unreferenced diffs.
   - The read caps.
-- [ ] `record-doodlebug-runs` (low risk). Depends on Legs 2 and 3.
+- [x] `record-doodlebug-runs` (low risk). Depends on Legs 2 and 3.
   - doodlebug's `doodlebug.toml` and the committed results directory.
   - The conftest hook: capture at session start, record at the end.
   - The `CLAUDE.md` exceptions.
   - It reports how many records and diffs one leg of development produced.
 - *Release:* flight review, PR merged, v0.2.0 tagged and installed. This is a Flight Director
   step with the owner, not a leg.
-- [ ] `the-one-recording`: the runner PR in a plain clone of the-one (its safety rules apply),
+- [x] `the-one-recording`: the runner PR in a plain clone of the-one (its safety rules apply),
   tried with history off, then reviewed and merged by the owner. It measures the DD2 budget and
   the begin and record times on a real parallel run.
-- [ ] `hat-records-reach-main`: guided session. Records from real branches, a red-first run
+- [x] `hat-records-reach-main`: guided session. Records from real branches, a red-first run
   included, reach main in both projects, and `dbug status` shows them.
 
 ---
@@ -400,10 +402,10 @@ the scaffold README, `CLAUDE.md`).
 ## Post-Flight
 
 ### Completion Checklist
-- [ ] All legs completed
-- [ ] Code merged
-- [ ] Tests passing
-- [ ] Documentation updated
+- [x] All legs completed
+- [x] Code merged
+- [x] Tests passing
+- [x] Documentation updated
 
 ### Verification
 - The fast suite and `ruff` pass.

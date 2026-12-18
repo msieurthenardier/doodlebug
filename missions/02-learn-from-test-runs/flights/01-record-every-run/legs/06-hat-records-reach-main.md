@@ -1,6 +1,6 @@
 # Leg: hat-records-reach-main
 
-**Status**: in-flight
+**Status**: completed
 **Flight**: [Record every run](../flight.md)
 **Type**: HAT (human acceptance test, guided one step at a time)
 
@@ -34,5 +34,5 @@ status` on `main` shows them (flight DD10).
 6. **The owner's verdict.** Is anything in the records surprising, missing or too big?
 
 ## Acceptance Criteria
-- [ ] Steps 1–6 pass, or a failure is fixed and the step passes again.
-- [ ] The flight log records each step's outcome.
+- [x] Steps 1–6 pass, or a failure is fixed and the step passes again.
+- [x] The flight log records each step's outcome.

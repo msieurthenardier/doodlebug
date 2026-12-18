@@ -1,0 +1,133 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.2.0",
+  "key": {
+    "branch": "flight/01-legs-5-6"
+  },
+  "run": {
+    "id": "20261218t042245z-9e96c4ce",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "tests/test_render.py"
+    ]
+  },
+  "commit": "e81d9076f284c83126d875478d37b1a9b3cf5f63",
+  "tree": "52c5e4eedd88f694c9f2dbf0de4db9a62de6fe8b",
+  "target": null,
+  "base": null,
+  "created": "2026-12-18T04:22:45Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 3,
+        "passed": 0,
+        "failed": 3,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "211be4282ff17c23a99e21ddae4613bdbe52f6147c5f91dc4087063dc2674e4b",
+        "ids": [
+          "tests/test_render.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "28cc95b5af7889209585784d4aeb81cddfc63bf2",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_render.py",
+      "class": null,
+      "case": "test_cli_uses_the_same_function",
+      "file": "tests/test_render.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.001,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": true
+    },
+    {
+      "id": "tests/test_render.py",
+      "class": null,
+      "case": "test_mcp_server_does_not_import_cli",
+      "file": "tests/test_render.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.001,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": true
+    },
+    {
+      "id": "tests/test_render.py",
+      "class": null,
+      "case": "test_render_json_text",
+      "file": "tests/test_render.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.0,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": true
+    }
+  ],
+  "state": {
+    "fingerprint": "28cc95b5af7889209585784d4aeb81cddfc63bf2",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": "9f8c814400d809c4db68950251fa4b310b3e9853d627b092aeb5101e404d0c72",
+    "bytes": 30140,
+    "files": 4,
+    "withheld": 0,
+    "cut": 0,
+    "against": "head"
+  }
+}

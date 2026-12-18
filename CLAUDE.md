@@ -21,7 +21,8 @@ uv run ruff check . && uv run ruff format --check .
 uv run dbug --version
                                           # (the version lives only in src/doodlebug/__init__.py)
 uv run dbug init --print                  # annotated example config (init writes it, entries commented out); also: index, status, query
-uv run dbug record junit.xml --key pr:1 --run-id 1   # a CI run's failures into a results record (JUnit XML)
+uv run dbug begin --out-state "$(mktemp)"     # capture the tested state before a run (a state file outside the repo)
+uv run dbug record junit.xml --key pr:1 --run-id 1   # a CI run's failures into a results record (JUnit XML); --state FILE uses begin's
 uv run dbug tag .doodlebug/results/F.json TEST --as flaky --reason "..."   # triage one (see docs/ci-recipe.md)
 uv run dbug model fetch                   # the pinned model into the Hugging Face cache (network)
 uv run dbug mcp                           # stdio MCP server: search_tests and index_status (the mcp extra)
@@ -45,16 +46,41 @@ vectors, rank, render), with every note built as data (a code and its parameters
 from one template table in `pipeline/notes.py`; `engine.py` keeps only the entry points. Stage
 functions are called through their module (`refresh._refresh_vectors(...)`), never imported by
 name, so tests can patch them where they are defined.
-Results records (`doodlebug.record/1`, `src/doodlebug/results.py`) are written by `record_run`
+Results records (`doodlebug.record/2`, `src/doodlebug/results.py`) are written by `record_run`
 into `.doodlebug/results/` or `[results] dir`; the module never opens the cache, imports no
 engine or pipeline code and loads no model. It only reads git (`git.py`).
+`src/doodlebug/report.py` is the one place that joins the cache and the records: its `status` is
+`engine.status` plus the `results` section (`results.summarize`, read-only, bounded, recomputed on
+every call), and `cli.py` and `mcp_server.py` both call it so `dbug status` and `index_status` are
+identical. It may import `engine` and `results`; neither imports it, and it loads no model.
+Each version 2 attempt stores the `fingerprint` of its tested state and `changed`; verified flakes
+(`results.derive_flakes`) group evidence by (id, attempt fingerprint), never across versions.
 `dbug record` and `dbug tag` never open the cache or load the model; `tag` needs no repository
 or config, only the record file. `doodlebug.results` is the record library (types, `read`,
 `write`, `select`, `tag`). `dbug init` creates `.doodlebug/results/` with a README. `.doodlebug/`
-in doodlebug's own repository stays gitignored (a consumer must not ignore its results directory).
+in doodlebug's own repository stays gitignored (a consumer must not ignore its results directory);
+its own records go to the committed `test-records/` (`[results] dir` in the root `doodlebug.toml`).
+Development runs record automatically: every pytest session here (full or partial) writes one
+record through `tests/conftest.py` and `tests/recording.py` (the library calls `begin` and `record`
+use; errors are one stderr line, never a changed exit status), and the records are committed with
+the work. `DOODLEBUG_RECORD=0` turns recording off; collect-only runs never record.
 `dbug record` reads JUnit XML (untrusted: `junit.py` streams it through expat and refuses any
-DOCTYPE; keep it that way, no ElementTree) and maps cases to test ids in `mapping.py`, which runs
-`discover` lazily at the `--commit` tree; neither touches the cache or the model. The files in
+DOCTYPE; keep it that way, no ElementTree) and maps cases to test ids in `mapping.py`, over the
+tested state's test set (the `--state` file's, else discovery at the working tree now, or at the
+`--commit` tree when that is not HEAD); neither touches the cache or the model.
+`src/doodlebug/runstate.py` (the tested state and the stored change) imports only `git`, `config`,
+`discover` and `errors`, never `results`, `mapping`, the engine, the pipeline, the cache or the
+model. It **never writes to the project's index, refs, object store or working tree**: it works on
+a copy of the index and a private object store in a temporary directory, with every git call
+carrying all three of `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, no attributes read and raw hashing, so no clean filter,
+textconv or external diff runs. `git.run` strips every `GIT_*` variable and takes an `env` only for
+those three (a `ValueError` for any other key), plus a `timeout` that kills git's whole process
+group. Keep it that way: a test compares the content and file list of `.git` before and after a
+whole `begin` and `record --state`. A diff is stored only for a run with a failure (a green run has no `change` and writes nothing to `changes/`). A stored diff withholds, whole, any file with a deny-listed
+name, over 64 KB, or tripping a secret pattern (`runstate.SECRET_PATTERNS`), and a withheld path
+is never recorded; tests build secret-shaped strings by concatenation. A state file is untrusted
+input (`read_state`, `check_state`). The files in
 `tests/fixtures/junit/` are inputs (hand-written to the runners' shapes), not golden outputs.
 Vectors are keyed by model, revision, chunking, device and dtype and encoded one chunk at a time
 (batch independence); the tests keep the real model out of the way (autouse `HF_HUB_CACHE`
@@ -72,7 +98,8 @@ fixture) and the `slow` ones opt in.
 - **Data stays local.** The database, recorded coverage, clones, evaluation cases and runs live in
   gitignored directories (`.doodlebug/`, `/data/`, `/workspaces/`, `eval/cases/`, `eval/runs/`,
   `eval/sealed/`). The keyword cache is per user, outside every project: `$DOODLEBUG_CACHE`, else
-  `$XDG_CACHE_HOME/doodlebug`, else `~/.cache/doodlebug`; never written into a repository.
+  `$XDG_CACHE_HOME/doodlebug`, else `~/.cache/doodlebug`; never written into a repository. The one exception is `test-records/`: doodlebug's own run
+  records are committed on purpose.
 
 ## Evaluation integrity
 

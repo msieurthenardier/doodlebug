@@ -62,6 +62,7 @@ class Config:
     mode: str = "fused"  # "fused" (keyword plus semantic) | "keyword"
     auto_index: bool = False  # [index] auto: `dbug query` may start a background build
     results_dir: str | None = None  # [results] dir: where records go, relative to the root
+    results_diff: bool = True  # [results] diff: store the change a run tested
 
 
 def parse_budget(value: object) -> Budget:
@@ -200,13 +201,17 @@ def parse(text: str, path: Path | None = None) -> Config:
             raise ConfigError("[index] `auto` must be true or false")
 
     results_dir = None
+    results_diff = True
     if "results" in data:
         results = data["results"]
         if not isinstance(results, dict):
             raise ConfigError("`results` must be a table")
-        _check_keys(results, {"dir"}, "[results]")
+        _check_keys(results, {"dir", "diff"}, "[results]")
         if "dir" in results:
             results_dir = _results_dir_syntax(results["dir"])
+        results_diff = results.get("diff", True)
+        if not isinstance(results_diff, bool):
+            raise ConfigError("[results] `diff` must be true or false")
 
     return Config(
         tuple(entries),
@@ -219,6 +224,7 @@ def parse(text: str, path: Path | None = None) -> Config:
         mode,
         auto,
         results_dir=results_dir,
+        results_diff=results_diff,
     )
 
 

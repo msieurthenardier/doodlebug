@@ -189,17 +189,30 @@ def test_key_order_and_roundtrip_is_byte_identical(tmp_path):
     top = list(json.loads(text))
     assert top == [
         "schema", "created_by", "key", "run", "commit", "tree", "target", "base",
-        "created", "attempts", "tests",
+        "created", "attempts", "tests", "state", "change",
     ]  # fmt: skip
     attempt = json.loads(text)["attempts"][0]
-    assert list(attempt) == ["n", "source", "tested_commit", "files", "digest", "counts"]
+    assert list(attempt) == [
+        "n", "source", "tested_commit", "files", "digest", "counts", "ran", "fingerprint",
+        "changed",
+    ]  # fmt: skip
+    assert list(attempt["ran"]) == [
+        "tier",
+        "count",
+        "hash",
+        "ids",
+        "skipped",
+        "truncated",
+        "complete",
+        "partial",
+    ]
     assert list(attempt["counts"]) == [
         "cases", "passed", "failed", "errors", "skipped", "flaky", "unmapped", "truncated",
     ]  # fmt: skip
     entry = json.loads(text)["tests"][0]
     assert list(entry) == [
         "id", "class", "case", "file", "expensive", "outcomes", "duration", "tag", "reason",
-        "verified", "broken_by",
+        "verified", "broken_by", "new",
     ]  # fmt: skip
     assert text.endswith("}\n") and "\r" not in text
     p = tmp_path / "r.json"
@@ -299,8 +312,9 @@ BASE_REC = add(make(url="https://x.example/1"), [ex("t1"), ex("t2")], files=("a.
 @pytest.mark.parametrize(
     "edit, fragment",
     [
-        (lambda r: r.update(schema="doodlebug.record/2"), "newer doodlebug"),
+        (lambda r: r.update(schema="doodlebug.record/3"), "newer doodlebug"),
         (lambda r: r.update(schema="doodlebug.record/10"), "newer doodlebug"),
+        (lambda r: r.update(schema="doodlebug.record/0"), "unsupported"),
         (lambda r: r.update(schema="other/1"), "not a doodlebug record"),
         (lambda r: r.update(commit="ABC"), "commit"),
         (lambda r: r.update(tree="abc"), "tree"),
@@ -643,7 +657,7 @@ def run(gitrepo, execs, out, **kw):
 def test_record_run_writes_merges_and_summarizes(gitrepo, tmp_path):
     out = tmp_path / "out"
     s = run(gitrepo, [ex("a"), ex("b", "passed")], out, commit="feat", digest="d1", notes=("n0",))
-    assert s["schema"] == "doodlebug.record/1" and s["written"] and s["attempt"] == 1
+    assert s["schema"] == "doodlebug.record/2" and s["written"] and s["attempt"] == 1
     assert s["entries"] == 1 and s["notes"][0] == "n0"
     path = Path(s["path"])
     assert path == out / "pr-7-55.json"
@@ -679,18 +693,26 @@ def test_record_run_writes_merges_and_summarizes(gitrepo, tmp_path):
         run(gitrepo, [ex("a")], out, commit="feat")
 
 
-def test_green_first_run_writes_nothing(gitrepo, tmp_path):
+def test_green_first_run_writes_a_record(gitrepo, tmp_path):
     out = tmp_path / "out"
     s = run(gitrepo, [ex("a", "passed"), ex("b", "skipped")], out)
-    assert s["written"] is False and s["entries"] == 0 and s["attempt"] == 1
-    assert "every test passed on its first run; nothing to record" in s["notes"]
-    assert s["path"] == str(out / "pr-7-55.json") and not out.exists()
-    s = run(gitrepo, [], out)
-    assert "no test cases in the input" in s["notes"] and not out.exists()
+    assert s["written"] is True and s["entries"] == 0 and s["attempt"] == 1
+    assert s["path"] == str(out / "pr-7-55.json")
+    rec = results.read(s["path"])
+    assert rec.tests == () and rec.attempts[0].counts.cases == 2
+    assert rec.attempts[0].ran.ids == ("a", "b") and rec.attempts[0].ran.skipped == ("b",)
     s = run(gitrepo, [ex("a")], out)
-    assert s["written"] and s["attempt"] == 1  # a later failing call is attempt 1
+    assert s["written"] and s["attempt"] == 2  # a later failing call is attempt 2
+    assert s["entries"] == 1
     empty = run(gitrepo, [], out)  # file exists: an empty attempt is appended
-    assert empty["written"] and empty["attempt"] == 2 and empty["counts"]["cases"] == 0
+    assert empty["written"] and empty["attempt"] == 3 and empty["counts"]["cases"] == 0
+
+
+def test_empty_input_writes_nothing(gitrepo, tmp_path):
+    out = tmp_path / "out"
+    s = run(gitrepo, [], out)
+    assert s["written"] is False and "no test cases in the input" in s["notes"]
+    assert not out.exists()
 
 
 def test_record_run_full_attempt_cap_with_green_input(gitrepo, tmp_path):
@@ -797,7 +819,7 @@ def test_results_imports_no_engine_cache_or_semantic():
 
 def test_importing_results_loads_nothing_heavy():
     code = (
-        "import sys, doodlebug.results\n"
+        "import sys, doodlebug.results, doodlebug.runstate\n"
         "bad = [m for m in ('torch', 'numpy', 'transformers', 'mcp', 'anyio', 'pydantic')\n"
         "       if m in sys.modules]\n"
         "assert not bad, bad\n"
@@ -1071,3 +1093,330 @@ def test_git_is_ignored_asks_about_a_path_that_does_not_exist(tmp_path):
     repo = git.open_repo(r)
     assert git.is_ignored(repo, ".doodlebug/results/README.md") is True
     assert git.is_ignored(repo, "other/README.md") is False
+
+
+# --- record version 2: `ran`, keys, local defaults ---------------------------------------------
+V1_TEXT = json.dumps(
+    {
+        "schema": "doodlebug.record/1",
+        "created_by": "doodlebug 0.1.1",
+        "key": {"pr": 7},
+        "run": {"id": "99", "url": None},
+        "commit": A,
+        "tree": None,
+        "target": None,
+        "base": None,
+        "created": CREATED,
+        "attempts": [
+            {
+                "n": 1,
+                "source": "junit",
+                "tested_commit": None,
+                "files": ["a.xml"],
+                "digest": "ab",
+                "counts": {
+                    "cases": 1,
+                    "passed": 0,
+                    "failed": 1,
+                    "errors": 0,
+                    "skipped": 0,
+                    "flaky": 0,
+                    "unmapped": 0,
+                    "truncated": 0,
+                },  # fmt: skip
+            }
+        ],
+        "tests": [],
+    },
+    indent=2,
+)
+
+
+def _v1(tmp_path):
+    p = tmp_path / "v1.json"
+    p.write_text(V1_TEXT + "\n")
+    return p
+
+
+def test_schema_is_version_2_and_new_records_say_so():
+    from doodlebug.versions import RECORD_MAJORS, RECORD_SCHEMA
+
+    assert RECORD_SCHEMA == "doodlebug.record/2" and RECORD_MAJORS == (1, 2)
+    text = results.dumps(add(make(), [ex("t1")]).record)
+    assert json.loads(text)["schema"] == "doodlebug.record/2"
+
+
+def test_version_1_reads_round_trips_and_has_no_ran(tmp_path):
+    rec = results.read(_v1(tmp_path))
+    assert rec.version == 1 and rec.attempts[0].ran is None
+    text = results.dumps(rec)
+    assert json.loads(text)["schema"] == "doodlebug.record/1" and '"ran"' not in text
+    assert results.loads(text.encode()) == rec
+
+
+def test_version_1_with_a_new_attempt_stays_version_1(tmp_path):
+    rec = results.read(_v1(tmp_path))
+    res = add(rec, [ex("t1", "passed")])
+    assert res.record.version == 1 and res.record.attempts[1].ran is None
+    assert any("doodlebug.record/1: what ran is not recorded" in n for n in res.notes)
+    assert '"ran"' not in results.dumps(res.record)
+
+
+def test_capped_on_a_version_1_file(tmp_path):
+    rec = results.read(_v1(tmp_path))
+    full = replace(rec, attempts=tuple(replace(rec.attempts[0], n=i) for i in range(1, 101)))
+    res = add(full, [ex("t1", "passed")])
+    assert res.status == "capped" and res.record is full
+
+
+def test_ran_per_outcome_mix_and_skipped_rules():
+    execs = [
+        ex("p", "passed", file="p.py"),
+        ex("f", "failed", file="f.py"),
+        ex("e", "error", file="e.py"),
+        ex("s", "skipped", file="s.py"),
+        ex("m1", "skipped", file="m.py"),  # one skipped and one passed case in a file: ran
+        ex("m2", "passed", file="m.py"),
+        ex("k1", "skipped", file="k.py"),  # both skipped: skipped
+        ex("k2", "skipped", file="k.py"),
+    ]
+    res = add(make(), execs)
+    ran = res.record.attempts[0].ran
+    assert ran.ids == ("e.py", "f.py", "k.py", "m.py", "p.py", "s.py")
+    assert ran.skipped == ("k.py", "s.py")
+    assert ran.count == 6 and ran.truncated == 0 and ran.tier is None
+    assert len(res.record.tests) == 2  # only the failures make entries
+    results.dumps(res.record)  # validates
+
+
+def test_ran_excludes_unmapped_and_counts_them():
+    def m(x):
+        return (None, None) if x.name == "orphan" else (x.file, False)
+
+    res = add(make(), [ex("orphan", "passed"), ex("a", "passed", file="a.py")], mapper=m)
+    assert res.record.attempts[0].ran.ids == ("a.py",)
+    assert res.counts.unmapped == 1
+    every = add(make(), [ex("orphan", "passed")], mapper=m)
+    assert every.record.attempts[0].ran.count == 0 and every.record.attempts[0].ran.ids == ()
+
+
+def test_ran_covers_stored_identities_through_their_stored_id():
+    rec = add(make(), [ex("a", "failed", file="a.py")]).record
+    res = add(rec, [ex("a", "passed", file="a.py")], mapper=lambda x: ("never-called", None))
+    assert res.record.attempts[1].ran.ids == ("a.py",)
+
+
+def test_ran_hash_is_the_sha256_of_the_sorted_ids():
+    import hashlib
+
+    res = add(make(), [ex("b", "passed", file="b.py"), ex("a", "failed", file="a.py")])
+    ran = res.record.attempts[0].ran
+    assert ran.hash == hashlib.sha256(b"a.py\nb.py").hexdigest() == results.ran_hash(ran.ids)
+
+
+UNIVERSE = {
+    "all": frozenset({"a.py", "b.py", "c.py"}),
+    "expensive": frozenset({"c.py"}),
+    "cheap": frozenset({"a.py", "b.py"}),
+}
+
+
+def test_tier_shorthand_on_and_off_with_the_same_hash():
+    def ran_of(files, universe=UNIVERSE):
+        execs = [ex(f, "passed", file=f) for f in files]
+        return add(make(), execs, universe=universe).record.attempts[0].ran
+
+    full = ran_of(["a.py", "b.py", "c.py"])
+    assert full.tier == "all" and full.ids == () and full.count == 3
+    assert ran_of(["c.py"]).tier == "expensive"
+    assert ran_of(["a.py", "b.py"]).tier == "cheap"
+    off = ran_of(["a.py", "b.py", "c.py"], universe=None)
+    assert off.tier is None and off.ids == ("a.py", "b.py", "c.py")
+    assert (off.count, off.hash) == (full.count, full.hash)
+    subset = ran_of(["a.py"])
+    assert subset.tier is None and subset.ids == ("a.py",)
+    assert ran_of(["a.py", "zzz.py"]).tier is None  # a test outside the universe
+    assert ran_of([]).tier is None  # an empty set never uses the shorthand
+    same = {"all": UNIVERSE["cheap"], "expensive": frozenset(), "cheap": UNIVERSE["cheap"]}
+    assert ran_of(["a.py", "b.py"], universe=same).tier == "all"  # all beats cheap
+    assert ran_of(["a.py", "b.py"], universe=lambda: UNIVERSE).tier == "cheap"  # a function
+
+
+def test_tier_shorthand_keeps_skipped():
+    execs = [ex("a", "skipped", file="a.py"), ex("b", "passed", file="b.py")]
+    ran = add(make(), execs, universe={"all": frozenset({"a.py", "b.py"})}).record.attempts[0].ran
+    assert ran.tier == "all" and ran.ids == () and ran.skipped == ("a.py",)
+    results.dumps(add(make(), execs, universe={"all": frozenset({"a.py", "b.py"})}).record)
+
+
+def test_ran_is_cut_at_the_cap_and_still_validates(monkeypatch):
+    monkeypatch.setattr(results, "MAX_RAN", 3)
+    execs = [ex(f"t{i}", "passed", file=f"f{i}.py") for i in range(5)]
+    res = add(make(), execs)
+    ran = res.record.attempts[0].ran
+    assert ran.ids == ("f0.py", "f1.py", "f2.py") and ran.count == 5 and ran.truncated == 2
+    assert any("not listed in `ran`" in n for n in res.notes)
+    text = results.dumps(res.record)
+    assert results.loads(text.encode()) == res.record
+
+
+def test_ran_total_cap_across_attempts(monkeypatch):
+    monkeypatch.setattr(results, "MAX_RAN_TOTAL", 4)
+    rec = make()
+    for _ in (1, 2, 3):
+        rec = add(rec, [ex(f"t{i}", "passed", file=f"f{i}.py") for i in range(3)]).record
+    stored = [len(a.ran.ids) for a in rec.attempts]
+    assert stored == [3, 1, 0] and [a.ran.count for a in rec.attempts] == [3, 3, 3]
+    assert [a.ran.truncated for a in rec.attempts] == [0, 2, 3]
+    results.dumps(rec)
+
+
+def test_commit_key_parse_file_name_and_validation():
+    assert results.parse_key(f"commit:{A}") == {"commit": A}
+    assert results.file_name({"commit": A}, "r1") == f"commit-{A}-r1.json"
+    for bad in ("commit:abc", f"commit:{A.upper()}", "commit:"):
+        with pytest.raises(UsageError):
+            results.parse_key(bad)
+    rec = make(key=f"commit:{B}")
+    assert json.loads(results.dumps(rec))["key"] == {"commit": B}
+    with pytest.raises(UsageError, match="key"):
+        make(key={"commit": B}, version=1)
+    with pytest.raises(RecordError, match="key"):
+        results.dumps(replace(make(), key={"commit": "nope"}))
+    with pytest.raises(RecordError, match="key"):
+        results.dumps(replace(make(), version=1, key={"commit": B}))
+
+
+def _ran_rec(**kw):
+    rec = add(make(), [ex("a", "passed", file="a.py"), ex("b", "passed", file="b.py")]).record
+    a = rec.attempts[0]
+    return replace(rec, attempts=(replace(a, ran=replace(a.ran, **kw)),))
+
+
+@pytest.mark.parametrize(
+    "kw, fragment",
+    [
+        ({"ids": ("b.py", "a.py")}, "sorted"),
+        ({"ids": ("a.py", "a.py"), "count": 2}, "sorted"),
+        ({"skipped": ("b.py", "a.py")}, "sorted"),
+        ({"skipped": ("zz.py",)}, "skipped"),
+        ({"count": 3}, "count"),
+        ({"hash": "abc"}, "hash"),
+        ({"hash": "A" * 64}, "hash"),
+        ({"tier": "bogus"}, "tier"),
+        ({"tier": "all"}, "tier"),  # a tier with a non-empty ids
+        ({"truncated": -1}, "truncated"),
+        ({"ids": ("a.py", "b.py"), "truncated": 1}, "count"),
+        ({"ids": ("x" * 301,), "count": 1}, "longer"),
+    ],
+)
+def test_ran_validation_rejects(kw, fragment):
+    with pytest.raises(RecordError, match=fragment):
+        results.dumps(_ran_rec(**kw))
+
+
+def test_ran_on_a_version_1_record_is_rejected():
+    rec = replace(_ran_rec(), version=1)
+    with pytest.raises(RecordError, match="version 1"):
+        results.dumps(rec)
+    raw = json.loads(results.dumps(_ran_rec()))
+    raw["schema"] = "doodlebug.record/1"
+    with pytest.raises(RecordError, match="version 1"):
+        results.loads(json.dumps(raw).encode())
+
+
+def test_ran_keeps_unknown_keys_and_is_not_in_extra():
+    raw = json.loads(results.dumps(_ran_rec()))
+    raw["attempts"][0]["ran"]["zz"] = {"k": 1}
+    rec = results.loads(json.dumps(raw).encode())
+    assert rec.attempts[0].ran.extra == {"zz": {"k": 1}} and "ran" not in rec.attempts[0].extra
+    assert json.loads(results.dumps(rec))["attempts"][0]["ran"]["zz"] == {"k": 1}
+
+
+def run_default(gitrepo, execs, out, **kw):
+    kw.setdefault("key", None)
+    kw.setdefault("run_id", None)
+    return run(gitrepo, execs, out, **kw)
+
+
+@pytest.fixture
+def freshrepo(tmp_path):
+    r = tmp_path / "fresh"
+    r.mkdir()
+    git_(r, "init", "-q", "-b", "trunk")
+    commit_(r, {"a.txt": "1"})
+    return r
+
+
+def test_local_defaults_branch_key_and_lowercase_run_id(freshrepo, tmp_path, monkeypatch):
+    tokens = iter(["deadbeef", "cafef00d"])
+    s = run_default(freshrepo, [ex("a")], tmp_path / "o", token=lambda: next(tokens), target=None)
+    assert Path(s["path"]).name == "branch-trunk-20260102t030405z-deadbeef.json"
+    assert results.read(s["path"]).key == {"branch": "trunk"}
+    s2 = run_default(freshrepo, [ex("a")], tmp_path / "o", token=lambda: next(tokens), target=None)
+    assert s2["path"] != s["path"] and s2["attempt"] == 1  # two calls, two files
+    monkeypatch.setattr("secrets.token_hex", lambda n: "0123abcd")
+    s3 = run_default(freshrepo, [ex("a")], tmp_path / "o", target=None)
+    assert s3["path"].endswith("20260102t030405z-0123abcd.json")
+
+
+def test_local_defaults_detached_head_and_other_commit(freshrepo, tmp_path):
+    head = git_(freshrepo, "rev-parse", "HEAD").strip()
+    commit_(freshrepo, {"b.txt": "2"})
+    tip = git_(freshrepo, "rev-parse", "HEAD").strip()
+    git_(freshrepo, "checkout", "-q", "--detach", "HEAD")
+    s = run_default(freshrepo, [ex("a")], tmp_path / "o", token=lambda: "11111111", target=None)
+    assert results.read(s["path"]).key == {"commit": tip}
+    assert Path(s["path"]).name == f"commit-{tip}-20260102t030405z-11111111.json"
+    git_(freshrepo, "checkout", "-q", "trunk")
+    s = run_default(freshrepo, [ex("a")], tmp_path / "o", commit=head, target=None)
+    assert results.read(s["path"]).key == {"commit": head}  # --commit is not HEAD
+
+
+def test_explicit_key_wins_and_either_default_may_be_alone(freshrepo, tmp_path):
+    git_(freshrepo, "checkout", "-q", "--detach", "HEAD")
+    s = run_default(freshrepo, [ex("a")], tmp_path / "o", key="pr:5", target=None)
+    assert results.read(s["path"]).key == {"pr": 5}
+    s = run_default(freshrepo, [ex("a")], tmp_path / "o", run_id="r9", target=None)
+    assert Path(s["path"]).name.endswith("-r9.json")
+
+
+def test_unborn_branch_is_a_record_error(tmp_path):
+    r = tmp_path / "unborn"
+    r.mkdir()
+    git_(r, "init", "-q", "-b", "main")
+    with pytest.raises(RecordError, match="cannot resolve"):
+        run_default(r, [ex("a")], tmp_path / "o", target=None)
+
+
+def test_current_branch(freshrepo):
+    repo = git.open_repo(freshrepo)
+    assert git.current_branch(repo) == "trunk"
+    git_(freshrepo, "checkout", "-q", "--detach", "HEAD")
+    assert git.current_branch(repo) is None
+
+
+def test_same_run_id_again_adds_an_attempt_and_same_input_is_a_noop(gitrepo, tmp_path):
+    out = tmp_path / "o"
+    one = run(gitrepo, [ex("a", "passed")], out, digest="d1")
+    two = run(gitrepo, [ex("a", "passed")], out, digest="d2")  # a green re-run is added
+    assert (one["attempt"], two["attempt"]) == (1, 2) and two["written"]
+    again = run(gitrepo, [ex("a", "passed")], out, digest="d2")
+    assert again["written"] is False and again["attempt"] == 2
+
+
+def test_lazy_mapper_universe_comes_from_discovery(monkeypatch):
+    found = Discovery(
+        tests={
+            "a.py": FoundTest("a.py", False, [Member("a.py", "x", "git")]),
+            "b.py": FoundTest("b.py", True, [Member("b.py", "x", "git")]),
+        }
+    )
+    monkeypatch.setattr(mapping.discover_mod, "discover", lambda repo, cfg, rev: found)
+    monkeypatch.setattr(mapping.git, "resolve_commit", lambda repo, rev: A)
+    _, _, universe = mapping.lazy_mapper(None, config_mod.Config(), "HEAD")  # type: ignore[arg-type]
+    assert universe() == {
+        "all": frozenset({"a.py", "b.py"}),
+        "expensive": frozenset({"b.py"}),
+        "cheap": frozenset({"a.py"}),
+    }

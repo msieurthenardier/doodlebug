@@ -1,0 +1,168 @@
+"""The recording hook of this repository's own test runs (tests/recording.py), tested in a
+temporary project, never against the real test-records directory."""
+
+import subprocess
+
+from doodlebug import config as config_mod
+from doodlebug import results
+from tests import conftest, recording
+from tests.conftest import commit, git
+
+
+def project(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    toml = 'version = 1\n[[tests]]\npaths = ["tests/test_*.py"]\n[results]\ndir = "test-records"\n'
+    commit(
+        root, {"doodlebug.toml": toml, "tests/test_a.py": "x = 1\n", "tests/test_b.py": "y = 1\n"}
+    )
+    return root
+
+
+def feed(rec, *items):
+    for nodeid, when, outcome in items:
+        rec.report(nodeid, when, outcome, 0.5)
+
+
+RUN = (
+    ("tests/test_a.py::test_one", "setup", "passed"),
+    ("tests/test_a.py::test_one", "call", "passed"),
+    ("tests/test_a.py::test_one", "teardown", "passed"),
+    ("tests/test_a.py::TestK::test_two[p::q]", "call", "failed"),
+)
+
+
+def test_the_repository_config_and_ignore_rules():
+    cfg = config_mod.load(conftest.REPO_ROOT / "doodlebug.toml")
+    assert cfg.results_dir == "test-records" and cfg.tests
+    assert not any(e.expensive for e in cfg.tests)
+    check = subprocess.run(
+        ["git", "check-ignore", "test-records/x.json", "test-records/changes/x.diff"],
+        cwd=conftest.REPO_ROOT,
+    )
+    assert check.returncode == 1  # not ignored
+
+
+def test_reports_become_executions():
+    x = recording.execution("tests/test_a.py::TestK::test_two[p::q]", "call", "failed", 1.5)
+    assert (x.classname, x.name, x.file, x.outcome, x.duration) == (
+        "TestK", "test_two[p::q]", "tests/test_a.py", "failed", 1.5,
+    )  # fmt: skip
+    pairs = [("setup", "failed", "error"), ("teardown", "failed", "error"),
+             ("setup", "skipped", "skipped"), ("call", "skipped", "skipped"),
+             ("call", "passed", "passed")]  # fmt: skip
+    for when, outcome, want in pairs:
+        assert recording.execution("t.py::test_x", when, outcome, 0).outcome == want
+    assert recording.execution("t.py::test_x", "setup", "passed", 0) is None
+    assert recording.execution("t.py::test_x", "teardown", "skipped", 0) is None
+    assert recording.execution("t.py", "call", "passed", 0) is None
+
+
+def test_a_session_records_one_version_2_record(tmp_path):
+    root = project(tmp_path)
+    (root / "tests" / "test_a.py").write_text("x = 2\n")  # a dirty tree
+    rec = recording.Recorder(root, env={})
+    rec.start()
+    feed(rec, *RUN)
+    rec.finish()
+    (path,) = (root / "test-records").glob("*.json")
+    r = results.read(path)
+    assert r.version == 2 and dict(r.key) == {"branch": "main"}
+    assert r.state.captured == "begin" and r.state.dirty
+    (a,) = r.attempts
+    assert a.source == "library" and a.ran.ids == ("tests/test_a.py",)
+    assert a.fingerprint == r.state.fingerprint
+    assert [(e.id, e.outcomes[0].results) for e in r.tests] == [("tests/test_a.py", ("failed",))]
+    assert r.change.hash and (root / "test-records" / "changes" / f"{r.change.hash}.diff").is_file()
+
+
+def test_nothing_is_recorded_when_off_or_empty_or_collect_only(tmp_path):
+    root = project(tmp_path)
+    for rec in (
+        recording.Recorder(root, env={"DOODLEBUG_RECORD": "0"}),
+        recording.Recorder(root, collect_only=True, env={}),
+    ):
+        rec.start()
+        feed(rec, *RUN)
+        rec.finish()
+    empty = recording.Recorder(root, env={})
+    empty.start()
+    empty.finish()
+    assert not (root / "test-records").exists()
+
+
+def test_a_failure_is_one_stderr_line_and_never_raises(tmp_path, monkeypatch, capsys):
+    root = project(tmp_path)
+    rec = recording.Recorder(root, env={})
+    rec.start()
+    feed(rec, *RUN)
+
+    def boom(*a, **kw):
+        raise RuntimeError("disk\nfull")
+
+    monkeypatch.setattr(results, "record_run", boom)
+    rec.finish()  # must not raise
+    err = capsys.readouterr().err
+    assert err == "doodlebug: recording skipped: disk full\n"
+    broken = recording.Recorder(tmp_path / "missing", env={})
+    broken.start()
+    broken.finish()
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_the_glue_records_only_for_this_repository(monkeypatch):
+    class Cfg:
+        rootpath = conftest.REPO_ROOT / "elsewhere"
+
+        def __init__(self):
+            self.registered = []
+            self.pluginmanager = self
+
+        def register(self, plugin, name):
+            self.registered.append(name)
+
+        def getoption(self, name, default=None):
+            return False
+
+    other = Cfg()
+    conftest.pytest_configure(other)
+    assert other.registered == []
+    here = Cfg()
+    here.rootpath = conftest.REPO_ROOT
+    conftest.pytest_configure(here)
+    assert here.registered == ["doodlebug-record-runs"]
+
+
+def test_deselected_files_are_partial_and_unknown_selections_are_not_complete(tmp_path):
+    root = project(tmp_path)
+    cases = (
+        ([], False, True, ()),
+        ([], True, None, ()),  # stopped (-x, an interrupt)
+        (["tests/test_a.py::test_one"], False, None, ()),  # a node id: the rest is never collected
+        ([], False, True, ("tests/test_b.py::test_other",)),
+    )
+    for args, stopped, complete, deselected in cases:
+        rec = recording.Recorder(root, env={})
+        rec.start()
+        feed(rec, *RUN)
+        rec.deselect(list(deselected))
+        rec.selection(args, stopped)
+        rec.finish()
+        r = results.read(next((root / "test-records").glob("*.json")))
+        (a,) = r.attempts[-1:]
+        assert a.ran.complete is complete
+        assert a.ran.partial == (("tests/test_b.py",) if deselected else ())
+        for p in (root / "test-records").glob("*.json"):
+            p.unlink()
+
+
+def test_a_broken_hook_setup_prints_one_line_and_never_fails(monkeypatch, capsys):
+    class Cfg:
+        rootpath = conftest.REPO_ROOT
+
+        def getoption(self, name, default=None):
+            raise RuntimeError("no\noption")
+
+    conftest.pytest_configure(Cfg())
+    assert capsys.readouterr().err == "doodlebug: recording skipped: no option\n"

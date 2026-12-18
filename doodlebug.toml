@@ -1,0 +1,11 @@
+version = 1
+
+# doodlebug's own suite is one tier: nothing is marked expensive (every test is cheap and the whole
+# suite runs in about a minute), so the entry has no `expensive = true`.
+[[tests]]
+paths = ["tests/test_*.py"]
+
+# Development runs record themselves (tests/conftest.py, tests/recording.py) into a committed
+# directory instead of the default .doodlebug/results, which is gitignored.
+[results]
+dir = "test-records"

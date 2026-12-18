@@ -113,15 +113,21 @@ README_REL = f"{RESULTS_REL}/README.md"
 RESULTS_README = """\
 # Test results records
 
-Each `*.json` file here is one CI run's record of the tests that failed (`doodlebug.record/1`),
-written by `dbug record` from the run's JUnit XML. One file per run; the file name holds the
-key (a pull request or a branch) and the run id.
+Each `*.json` file here is one run's record of which tests ran and the ones that failed
+(`doodlebug.record/2`), written by `dbug record` from the run's JUnit XML. One file per run; the
+file name holds the key (a pull request, a branch or a commit) and the run id.
 
 - The files are safe to commit: they hold test identities, outcomes, durations and a one-line
   reason, never failure messages or output. They travel in the pull request's branch and land
   with its merge.
 - Change a tag with `dbug tag RECORD TEST --as real|flaky|broken_base|infra|unknown`, not by
   hand. A hand edit that breaks the format makes `dbug record` and `dbug tag` refuse the file.
+- `changes/<sha256>.diff` files hold the change a run tested, stored only for a run with a failure
+  (at most 64 KB, with deny-listed, oversized and secret-looking files withheld); commit them
+  with the records.
+- Records and stored diffs hold file names and the text of uncommitted changes. In a public
+  repository they are public: check what you commit, and set `[results] diff = false` to store
+  no diffs.
 - If a `.gitignore` rule covers this directory, the records cannot be committed until the rule
   changes.
 - The reference, with a CI recipe, is `docs/ci-recipe.md` in doodlebug's repository.

@@ -12,8 +12,9 @@ from __future__ import annotations
 import functools
 import os
 import re
+import signal
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,7 +34,11 @@ _BASE = [
     "protocol.allow=never",
     "-c",
     "core.quotepath=false",
+    "-c",
+    "core.splitIndex=false",  # a temporary index never writes a shared index into the git dir
 ]
+# The only variables a caller may set (the temporary index and object store of ``runstate``).
+ALLOWED_ENV = ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 _MISSING_HINTS = (
     "lazy fetching disabled",
     "unable to read",
@@ -72,23 +77,70 @@ def check_version() -> None:
         raise GitError(f"git {need} or newer is required (found: {_text(out).strip()})")
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _name(args: tuple[str, ...]) -> str:
+    return next((a for a in args if not a.startswith("-")), "")
+
+
 def run(
     root: Path | str,
     *args: str,
     input: bytes | None = None,
     ok: tuple[int, ...] = (0,),
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
 ) -> bytes:
-    """Run git in ``root`` and return stdout. Missing objects raise NotAvailableOffline."""
+    """Run git in ``root`` and return stdout. Missing objects raise NotAvailableOffline.
+
+    ``env`` may set only ``GIT_INDEX_FILE``, ``GIT_OBJECT_DIRECTORY`` and
+    ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` (a ValueError otherwise); it is applied after the
+    stripped environment. ``timeout`` (seconds) kills git and every process it started, and
+    raises GitError. An OSError starting git (an argument list too long, say) is a GitError.
+    """
+    extra = dict(env or {})
+    if bad := sorted(k for k in extra if k not in ALLOWED_ENV):
+        raise ValueError(f"git.run may not set {', '.join(bad)}")
     check_version()
     cmd = [*_BASE, "-C", str(root), *args]
-    proc = subprocess.run(cmd, input=input, capture_output=True, env=_env())
+    full_env = {**_env(), **extra}
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=full_env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise GitError(f"git {_name(args)} could not run: {exc}") from None
+    try:
+        stdout, stderr = proc.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        proc.communicate()
+        raise GitError(f"git {_name(args)} timed out") from None
+    except BaseException:
+        _kill_group(proc)
+        proc.communicate()
+        raise
     if proc.returncode in ok:
-        return proc.stdout
-    err = _text(proc.stderr).strip()
+        return stdout
+    err = _text(stderr).strip()
     last = err.splitlines()[-1] if err else "no message"
     if any(h in err.lower() for h in _MISSING_HINTS):
         raise NotAvailableOffline(f"object not available offline ({last}); doodlebug never fetches")
-    raise GitError(f"git {args[0]} failed: {last}")
+    raise GitError(f"git {_name(args)} failed: {last}")
 
 
 @dataclass(frozen=True)
@@ -135,6 +187,12 @@ tree_of = resolve_tree  # the tree id of a commit; named for the results code
 
 
 _FULL_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def current_branch(repo: Repo) -> str | None:
+    """The branch HEAD is on (an unborn one too), or None when HEAD is detached."""
+    out = _text(run(repo.root, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1))).strip()
+    return out or None
 
 
 def resolve_commit(repo: Repo, rev: str) -> str:
@@ -185,8 +243,21 @@ def git_dir(repo: Repo) -> Path:
     return Path(_text(run(repo.root, "rev-parse", "--absolute-git-dir")).strip())
 
 
+def git_path(repo: Repo, name: str) -> Path:
+    """An absolute path inside the git directory (the shared one for ``objects``, the working
+    tree's own for ``index``), as ``git rev-parse --git-path`` says, so linked worktrees work."""
+    rel = _text(run(repo.root, "rev-parse", "--git-path", name)).strip()
+    return Path(os.path.abspath(os.path.join(repo.root, rel)))
+
+
 def empty_tree(repo: Repo) -> str:
-    return _text(run(repo.root, "hash-object", "-t", "tree", "/dev/null")).strip()
+    """The empty tree's id in ``repo``'s object format, asked once for each opened ``Repo`` (kept
+    on that instance, so a repository opened again is asked again, never answered stale)."""
+    known = repo.__dict__.get("_empty_tree")
+    if known is None:
+        known = _text(run(repo.root, "hash-object", "-t", "tree", "/dev/null")).strip()
+        object.__setattr__(repo, "_empty_tree", known)
+    return known
 
 
 @dataclass(frozen=True)
@@ -200,13 +271,15 @@ def _glob_specs(glob: str, excludes: Iterable[str]) -> list[str]:
     return [f":(top,glob){glob}", *(f":(top,glob,exclude){e}" for e in excludes)]
 
 
-def ls_files_stage(repo: Repo, glob: str | None, excludes: Iterable[str] = ()) -> list[tuple]:
+def ls_files_stage(
+    repo: Repo, glob: str | None, excludes: Iterable[str] = (), timeout: float | None = None
+) -> list[tuple]:
     """Index entries as (mode, sha, stage, path); every stage of an unmerged path is listed."""
     args = ["ls-files", "-s", "-z"]
     if glob is not None:
         args += ["--", *_glob_specs(glob, excludes)]
     out = []
-    for rec in run(repo.root, *args).split(b"\0"):
+    for rec in run(repo.root, *args, timeout=timeout).split(b"\0"):
         if rec:
             meta, path = _text(rec).split("\t", 1)
             mode, sha, stage = meta.split(" ")
@@ -214,17 +287,29 @@ def ls_files_stage(repo: Repo, glob: str | None, excludes: Iterable[str] = ()) -
     return out
 
 
-def ls_files_others(repo: Repo, glob: str | None, excludes: Iterable[str] = ()) -> list[str]:
+def ls_files_others(
+    repo: Repo, glob: str | None, excludes: Iterable[str] = (), timeout: float | None = None
+) -> list[str]:
     """Untracked, not ignored files. Nested repositories (reported as ``dir/``) are skipped."""
     args = ["ls-files", "-o", "--exclude-standard", "-z"]
     if glob is not None:
         args += ["--", *_glob_specs(glob, excludes)]
-    return [_text(r) for r in run(repo.root, *args).split(b"\0") if r and not r.endswith(b"/")]
+    out = run(repo.root, *args, timeout=timeout)
+    return [_text(r) for r in out.split(b"\0") if r and not r.endswith(b"/")]
 
 
-def diff_files(repo: Repo) -> tuple[set[str], set[str]]:
+def diff_files(repo: Repo, timeout: float | None = None) -> tuple[set[str], set[str]]:
     """(changed, deleted) tracked paths in the working tree, by git's own stat check."""
-    toks = run(repo.root, "diff-files", "--name-status", "-z").split(b"\0")
+    # `--attr-source` an empty tree: git compares a stat-dirty file through its clean filter,
+    # which would run a command named by the repository's attributes.
+    toks = run(
+        repo.root,
+        f"--attr-source={empty_tree(repo)}",
+        "diff-files",
+        "--name-status",
+        "-z",
+        timeout=timeout,
+    ).split(b"\0")
     changed: set[str] = set()
     deleted: set[str] = set()
     for status, path in zip(toks[0::2], toks[1::2], strict=False):

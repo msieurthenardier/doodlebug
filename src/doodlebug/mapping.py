@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from doodlebug import discover as discover_mod
 from doodlebug import git
 from doodlebug.config import Config
-from doodlebug.discover import Discovery
+from doodlebug.discover import Discovery, Member
 from doodlebug.results import Execution
 
 _AMBIGUOUS = object()
@@ -164,20 +164,74 @@ def map_execution(index: Index, x: Execution) -> tuple[str | None, bool | None]:
     return m.id, m.expensive
 
 
-def lazy_mapper(
-    repo: git.Repo, config: Config, commit: str
+def _discovery_of(tests: Mapping[str, Mapping[str, Any]]) -> Discovery:
+    """A Discovery rebuilt from a ``RunState.tests`` map (blob ids are not needed to map)."""
+    found = Discovery()
+    for test_id, t in tests.items():
+        members = [Member(path, "", "disk") for path in t["members"]]
+        found.tests[test_id] = discover_mod.FoundTest(test_id, bool(t["expensive"]), members)
+    return found
+
+
+def mapper_for(
+    tests: Mapping[str, Mapping[str, Any]],
 ) -> tuple[Callable[[Execution], tuple[str | None, bool | None]], Callable[[], int]]:
-    """A mapper for ``record_run`` that discovers the tests at ``commit`` on its first call, and a
-    function giving how many identities it found ambiguous."""
-    state: dict = {}
+    """A mapper for ``record_run`` over a stored test set, and a function giving how many
+    identities it found ambiguous."""
+    index = build_index(_discovery_of(tests))
     ambiguous = [0]
 
     def mapper(x: Execution) -> tuple[str | None, bool | None]:
-        if "index" not in state:
-            rev = git.resolve_commit(repo, commit)
-            state["index"] = build_index(discover_mod.discover(repo, config, rev=rev))
-        m = classify(state["index"], x)
+        m = classify(index, x)
         ambiguous[0] += m.ambiguous
         return m.id, m.expensive
 
     return mapper, lambda: ambiguous[0]
+
+
+def universe_for(tests: Mapping[str, Mapping[str, Any]]) -> dict[str, frozenset[str]]:
+    """The tiers (``all``, ``expensive``, ``cheap``) of a stored test set, as sets of test ids."""
+    return {
+        "all": frozenset(tests),
+        "expensive": frozenset(t for t, v in tests.items() if v["expensive"]),
+        "cheap": frozenset(t for t, v in tests.items() if not v["expensive"]),
+    }
+
+
+def lazy_mapper(
+    repo: git.Repo, config: Config, commit: str
+) -> tuple[
+    Callable[[Execution], tuple[str | None, bool | None]],
+    Callable[[], int],
+    Callable[[], dict[str, frozenset[str]]],
+]:
+    """A mapper for ``record_run`` that discovers the tests at ``commit`` on its first call, a
+    function giving how many identities it found ambiguous, and a function giving the tiers
+    (``all``, ``expensive``, ``cheap``) as sets of test ids from the same discovery (it runs the
+    discovery, once, if the mapper never did)."""
+    state: dict = {}
+    ambiguous = [0]
+
+    def ensure() -> None:
+        if "index" not in state:
+            rev = git.resolve_commit(repo, commit)
+            found = discover_mod.discover(repo, config, rev=rev)
+            state["found"] = found
+            state["index"] = build_index(found)
+
+    def mapper(x: Execution) -> tuple[str | None, bool | None]:
+        ensure()
+        m = classify(state["index"], x)
+        ambiguous[0] += m.ambiguous
+        return m.id, m.expensive
+
+    def universe() -> dict[str, frozenset[str]]:
+        ensure()
+        tests = state["found"].tests.values()
+        return {
+            "all": frozenset(t.id for t in tests),
+            "expensive": frozenset(t.id for t in tests if t.expensive),
+            "cheap": frozenset(t.id for t in tests if not t.expensive),
+        }
+
+    return mapper, lambda: ambiguous[0], universe

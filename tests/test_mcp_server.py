@@ -118,9 +118,13 @@ def test_argument_mapping(repo, monkeypatch):
 
 
 def test_index_status_equals_the_command(repo):
+    from tests.test_summary import _put_records
+
+    _put_records(repo / ".doodlebug" / "results")  # the results summary rides along
     engine.search("cart", repo=str(repo), keyword_only=True)
     r = call(repo, "index_status", {})
     assert not r.is_error
+    assert r.structured_content["results"]["records"] == 2
     out = dbug("status", "--repo", str(repo))
     assert r.structured_content == json.loads(out.stdout)
     assert r.content[0].text + "\n" == out.stdout

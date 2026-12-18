@@ -17,7 +17,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
-from doodlebug import background, engine
+from doodlebug import background, engine, report
 from doodlebug.cli import render_json
 from doodlebug.errors import DoodlebugError
 
@@ -50,8 +50,9 @@ SEARCH_DESCRIPTION = (
 STATUS_DESCRIPTION = (
     "Show what is indexed for the project's tests: the keyword cache and the vectors. Read-only. "
     "Check it when search_tests reports notes or a keyword mode; if index.vectors is `none`, ask "
-    "the user to run `dbug index`. `all`, `rev` (which version of the test files, not a "
-    "change) and `repo` mean what they do for search_tests."
+    "the user to run `dbug index`. The `results` section reports the project's recorded test runs: "
+    "run counts, failures by tag, usable failures and verified flakes. `all`, `rev` (which "
+    "version of the test files, not a change) and `repo` mean what they do for search_tests."
 )
 
 
@@ -116,7 +117,7 @@ def build(repo: str, config: str | None) -> MCPServer:
         all: bool = False, rev: str | None = None, repo: str | None = None
     ) -> CallToolResult:
         def body() -> dict[str, Any]:
-            return engine.status(
+            return report.status(
                 repo=repo or default_repo, config=config, rev=rev, scope="all" if all else None
             )
 

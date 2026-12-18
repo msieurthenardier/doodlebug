@@ -1,6 +1,6 @@
 # Flight: Record every run
 
-**Status**: ready
+**Status**: in-flight
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -158,6 +158,10 @@ version 1 (converted on read) and version 2. Version 2 adds the following:
 - It is capped at 64 KB. Code files come before test files, so the cap cuts tests first. A cut
   diff is marked as cut in the record.
 - The record refers to the change by its hash.
+- **Amended at the flight review (owner decision, 2026-12-17): a diff is stored only for a run
+  with a failure.** A run with no failed or errored result gets no `change` block and nothing
+  written to `changes/`; its state and fingerprint are still recorded. An existing record with no
+  change takes the change of a later failing attempt.
 - No target branch or no merge base: the change is diffed against HEAD and the record says so in
   a note.
 - **Nothing private goes into a committed diff.** Uncommitted work is exactly what gets captured,

@@ -8,11 +8,69 @@ knows this layout. Every failure here is one stderr line; the exit status is nev
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
 from doodlebug import config as config_mod
 from doodlebug import git, mapping, results, runstate
+
+SWITCHES = ("--lf", "--ff", "--sw", "-x")
+# Options known to take no value, so the token after them is a path, not their value.
+NO_VALUE = frozenset(
+    "-v -vv -vvv -q -qq -s -l -h --verbose --quiet --showlocals --co --collect-only --pdb "
+    "--no-header --no-summary --strict-markers --strict-config --setup-show --trace --nf "
+    "--new-first --stepwise --stepwise-skip --cache-clear".split()
+)
+_ABSOLUTE = re.compile(r"[/~\\]|[A-Za-z]:")
+
+
+def _node(arg: str, root: Path, base: Path) -> str:
+    """A test path (and its `::` suffix) as repository-relative text, `<outside>` unless the path
+    exists under ``root`` when joined to ``base`` (pytest's invocation directory)."""
+    path, sep, rest = arg.partition("::")
+    try:
+        full = Path(os.path.abspath(base / path))
+        rel = full.relative_to(root).as_posix() if full.exists() else None
+    except (ValueError, OSError):
+        rel = None
+    if rel is None or _ABSOLUTE.match(rel) or ".." in rel:
+        return "<outside>"
+    return rel + sep + rest
+
+
+def selection_args(args: list[str], root: Path | str, cwd: Path | str | None = None) -> list[str]:
+    """Only what chose the tests, from pytest's invocation arguments, by allowlist: positional
+    test paths and `--deselect` nodes (repository-relative, `<outside>` unless they exist inside
+    ``root``; ``cwd`` is where pytest was run), `-k` and `-m` text, `--maxfail N` (digits), and
+    `--lf --ff --sw -x`. Every other option is dropped, with the value it may take (an unknown
+    option drops a following token that is not an option). No environment value is read."""
+    root = Path(root).resolve()
+    base = Path(cwd) if cwd is not None else root
+    out: list[str] = []
+    rest = list(args)
+    while rest:
+        a = rest.pop(0)
+        flag, eq, value = a.partition("=")
+        if not a.startswith("-"):
+            out.append(_node(a, root, base))
+        elif a in SWITCHES:
+            out.append(a)
+        elif flag in ("-k", "-m", "--deselect", "--maxfail"):
+            if not eq:
+                value = rest.pop(0) if rest else ""
+            if flag == "--maxfail":
+                if value.isdigit():
+                    out.extend([flag, value])
+            elif flag == "--deselect":
+                out.extend([flag, _node(value, root, base)])
+            else:
+                out.extend([flag, value])
+        elif not eq and a not in NO_VALUE and not (len(a) > 2 and a[1] != "-"):
+            if rest and not rest[0].startswith("-"):
+                rest.pop(0)  # an unknown option may take a value: drop it too
+    return out
+
 
 OUTCOMES = {"passed": "passed", "failed": "failed", "skipped": "skipped"}
 
@@ -50,6 +108,8 @@ class Recorder:
         self.executions: list[results.Execution] = []
         self.deselected: list[results.Execution] = []
         self.complete: bool | None = True
+        self.invoked: list[str] | None = None
+        self.env = env
 
     def _skip(self, reason: object) -> None:
         self.on = False
@@ -94,12 +154,19 @@ class Recorder:
         if stopped or any("::" in a for a in args):
             self.complete = None
 
+    def invocation(self, args: list[str], cwd: Path | str | None = None) -> None:
+        """pytest's invocation arguments (and directory), kept only as the selection stored."""
+        self.invoked = selection_args(args, self.root, cwd)
+
     def finish(self) -> None:
         if not self.on or self.state is None or self.repo is None:
             return
         if not self.executions:
             return
         try:
+            label, label_notes = results.resolve_label(None, self.env)
+            for note in label_notes:
+                print(f"doodlebug: {note}", file=sys.stderr)
             mapper, _ = mapping.mapper_for(self.state.tests)
             summary = results.record_run(
                 self.executions,
@@ -109,6 +176,8 @@ class Recorder:
                 mapper=mapper,
                 universe=mapping.universe_for(self.state.tests) if self.state.tests else None,
                 source="library",
+                label=label,
+                selection=self.invoked,
                 complete=self.complete,
                 partial=self.deselected,
             )

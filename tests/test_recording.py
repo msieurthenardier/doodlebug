@@ -166,3 +166,45 @@ def test_a_broken_hook_setup_prints_one_line_and_never_fails(monkeypatch, capsys
 
     conftest.pytest_configure(Cfg())
     assert capsys.readouterr().err == "doodlebug: recording skipped: no option\n"
+
+
+def test_selection_is_an_allowlist_of_repository_relative_values(tmp_path):
+    root = project(tmp_path)
+    (root / "sub").mkdir()
+    sel = recording.selection_args
+    args = [
+        str(root / "tests" / "test_a.py"), "tests/test_b.py::t[x]", "../elsewhere", "/etc/hosts",
+        "C:\\Users\\bob\\p\\tests", "nothere.py", "-k", "export", "-m=not slow", "--lf", "-x",
+        "--deselect", "tests/test_a.py::t", "--deselect=/abs/tests/a.py::t",
+        "--deselect=/home/u/p/x", "--maxfail", "2", "--maxfail=x/y",
+        "--cov-report", "xml:/home/u/c.xml", "--override-ini", "k=pw123", "--tb", "short",
+        "--basetemp=/home/u/tmp", "-p", "no:cacheprovider", "-v", "tests/test_b.py",
+    ]  # fmt: skip
+    assert sel(args, root) == [
+        "tests/test_a.py", "tests/test_b.py::t[x]", "<outside>", "<outside>", "<outside>",
+        "<outside>", "-k", "export", "-m", "not slow", "--lf", "-x",
+        "--deselect", "tests/test_a.py::t", "--deselect", "<outside>",
+        "--deselect", "<outside>", "--maxfail", "2", "tests/test_b.py",
+    ]  # fmt: skip
+    # run from a subdirectory: paths are taken from where pytest ran, stored relative to the root
+    sub = root / "sub"
+    assert sel(["../tests/test_a.py", "--deselect", "../tests/test_b.py::t"], root, sub) == [
+        "tests/test_a.py", "--deselect", "tests/test_b.py::t",
+    ]  # fmt: skip
+    assert sel(["tests/test_a.py"], root, root / "sub") == ["<outside>"]
+
+
+def test_the_hook_records_label_and_selection(tmp_path):
+    root = project(tmp_path)
+    rec = recording.Recorder(root, env={"DOODLEBUG_RUN_LABEL": "agent:developer"})
+    rec.start()
+    rec.invocation(["-m", "not slow", "tests/test_a.py"])
+    feed(rec, *RUN)
+    rec.finish()
+    (path,) = (root / "test-records").glob("*.json")
+    r = results.read(path)
+    assert r.run.label == "agent:developer" and r.run.selection == (
+        "-m",
+        "not slow",
+        "tests/test_a.py",
+    )

@@ -692,6 +692,24 @@ def test_check_state_guards(proj, tmp_path):
     assert st is None and "another repository" in notes[0]
     gone = replace(s, commit="1" * 40)
     assert "not in this repository" in runstate.check_state(repo, gone)[1][0]
+    unknown_base = replace(s, base="2" * 40)
+    assert "base is not in this repository" in runstate.check_state(repo, unknown_base)[1][0]
+
+
+def test_record_cli_complete_label_and_selection(proj, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("DOODLEBUG_RUN_LABEL", raising=False)
+    j = junit_file(tmp_path, passing=("tests/test_a.py",))
+    argv = ["record", j, "--key", "pr:1", "--repo", proj, "--out", tmp_path / "out"]
+    code, d = cli_run(capsys, *argv, "--run-id", "1", "--complete", "--label", "bad label")
+    assert code == 0 and any("label was dropped" in n for n in d["notes"])
+    rec = results.read(d["path"])
+    assert rec.attempts[0].ran.complete is True
+    assert rec.run.label is None and rec.run.selection is None
+    code, d = cli_run(capsys, *argv, "--run-id", "2", "--label", "runner", "--selection=-k")
+    rec = results.read(d["path"])
+    assert rec.attempts[0].ran.complete is None
+    assert (rec.run.label, rec.run.selection) == ("runner", ("-k",))
 
 
 def test_a_file_withheld_only_at_record_time_is_dropped_from_a_tampered_state(proj):

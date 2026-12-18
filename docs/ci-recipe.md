@@ -142,6 +142,7 @@ jobs:
             --commit "$HEAD_SHA" \
             --tested-commit "$MERGE_SHA" \
             --target "$BASE_REF"
+          # CI sets CI=true, so the record's run.label is "ci" without a flag; --label overrides it
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

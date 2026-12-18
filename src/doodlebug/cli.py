@@ -124,6 +124,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     r.add_argument("--url", metavar="URL", help="the run's web address")
     r.add_argument(
+        "--label",
+        metavar="TEXT",
+        help="which run this is, e.g. agent:developer (default: $DOODLEBUG_RUN_LABEL, else `ci` "
+        "when $CI is set; at most 64 of A-Z a-z 0-9 . _ : / -)",
+    )
+    r.add_argument(
+        "--selection",
+        metavar="ARG",
+        action="append",
+        help="a test-selection argument of the run to store (repeat; at most 32, 200 characters "
+        "each, scanned for secrets; default: none)",
+    )
+    r.add_argument(
         "--commit", metavar="REV", help="the commit under test (default HEAD, or the state's)"
     )
     r.add_argument(
@@ -346,6 +359,8 @@ def _record(args: argparse.Namespace) -> dict:
     parsed = junit.read(args.junit)
     repo = git.open_repo(args.repo)
     notes = list(parsed.notes)
+    label, label_notes = results.resolve_label(args.label)
+    notes.extend(label_notes)
     cfg = _config_for(args, repo, notes)
     directory = results.results_dir(repo, cfg, args.out)
     artifacts = _artifacts(repo, args.junit)
@@ -360,6 +375,8 @@ def _record(args: argparse.Namespace) -> dict:
         key=args.key,
         run_id=args.run_id,
         url=args.url,
+        label=label,
+        selection=args.selection,
         attempt=args.attempt,
         commit=args.commit or "HEAD",
         tested_commit=args.tested_commit,

@@ -274,7 +274,8 @@ at 15 to 91 minutes (grafana, 17M tokens, the worst). Throughput on a CPU was ab
 ### `dbug record`
 
 `dbug record JUNIT... [--key pr:N|branch:NAME|commit:SHA] [--run-id ID] [--attempt N] [--url URL]
-[--commit REV] [--tested-commit REV] [--target BRANCH] [--state FILE] [--complete] [--out DIR]` reads JUnit XML
+[--label TEXT] [--selection=ARG]... [--commit REV] [--tested-commit REV] [--target BRANCH]
+[--state FILE] [--complete] [--out DIR]` reads JUnit XML
 (untrusted: no DOCTYPE, capped sizes), maps each test case to a test id by unique path suffix at
 the **tested state** (see below: the `--state` file's test set, else the working tree now, or
 the `--commit` tree when that is not HEAD), and merges the run into its record file, one JSON file
@@ -288,6 +289,14 @@ A local run needs no `--key` or `--run-id`. The default key is `branch:<current 
 `--commit` is HEAD and HEAD is on a branch, and `commit:<the commit>` otherwise (a detached
 HEAD, or another `--commit`). The default run id is a UTC time and 8 random hex characters, so
 each call writes its own file. CI passes both, as before.
+
+`--label TEXT` says which run is which (`agent:developer`, `runner`, `ci`): it is `run.label`.
+Without it the label is `$DOODLEBUG_RUN_LABEL`, else `ci` when `$CI` is `1`, `true`, `yes` or
+`on`, else null. A label is 1 to 64 characters of `A-Z a-z 0-9 . _ : / -`, not starting with `/`; an invalid one is
+dropped with a note, never an error. `--selection=ARG` (repeatable; write `=` so a value like `-k`
+is not read as an option) stores the arguments that chose the tests as `run.selection`, at most 32
+entries of 200 characters, each replaced by `<withheld>` when it looks like a credential; without
+it `run.selection` is null. Both are set when the record is created (the first attempt).
 
 With no `--state`, the tested state is captured when `record` runs, and a note says so ("the tested
 state was captured after the run, not before"). With `--commit` naming a commit other than HEAD
@@ -458,7 +467,17 @@ commit's), so a red-first test and a renamed one are new, a new sibling file nex
 owner is not; it is null when the entry has no id, and is decided when the entry is created and
 never changes. `id` is the mapped test (or null), `tag` is one of `unknown`,
 `real`, `flaky`, `broken_base`, `infra`, and `verified` is derived: true or false for `flaky`,
-null otherwise. Failure messages and output are never recorded.
+null otherwise. `counts` are filled for every attempt (a hook-recorded `library` one counts its
+executions as a JUnit one does; only a record written by an earlier build has nulls). `run.label`
+and `run.selection` (above) are optional on read and always written (null when unknown); the
+pytest hook of a development run stores as `selection` only an allowlist: the positional test
+paths and `--deselect` nodes (repository-relative, taken from the directory pytest ran in;
+`<outside>` unless the path exists inside the repository), the text of `-k` and `-m` as typed
+(secret-scanned, capped), `--maxfail N` (digits only) and `--lf`, `--ff`, `--sw`, `-x`. Every other
+option is dropped, with the value it may take; no environment value is read. A value that is
+absolute (`/`, `~`, `\`, a drive letter) or holds `..` is stored as `<outside>`, whoever supplied
+it (`--selection` applies the same rule). A label may not start with `/`.
+Failure messages and output are never recorded.
 
 ```json
 {
@@ -469,7 +488,13 @@ null otherwise. Failure messages and output are never recorded.
   },
   "run": {
     "id": "9001",
-    "url": "https://ci.example.org/runs/9001"
+    "url": "https://ci.example.org/runs/9001",
+    "label": "agent:developer",
+    "selection": [
+      "-m",
+      "not slow",
+      "tests/test_tag.py"
+    ]
   },
   "commit": "1f3a5c7e9b0d2f4a6c8e0b1d3f5a7c9e1b3d5f70",
   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -479,12 +504,10 @@ null otherwise. Failure messages and output are never recorded.
   "attempts": [
     {
       "n": 1,
-      "source": "junit",
-      "tested_commit": "cccccccccccccccccccccccccccccccccccccccc",
-      "files": [
-        "junit-1.xml"
-      ],
-      "digest": "ab12",
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
       "counts": {
         "cases": 2,
         "passed": 1,

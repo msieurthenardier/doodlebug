@@ -588,13 +588,51 @@ def test_hundred_attempt_cap():
     assert green.status == "capped" and green.record is rec and "100" in green.notes[0]
 
 
-def test_library_counts_are_null_unless_given():
-    r = add(make(), [Execution(None, "", "t/a.py", "failed", None)], source="library")
-    assert r.counts == Counts()
-    counts = json.loads(results.dumps(r.record))["attempts"][0]["counts"]
-    assert set(counts.values()) == {None} and "results_dropped" not in counts
+def test_library_counts_are_computed_unless_given():
+    execs = [ex("a"), ex("b", "passed"), ex("c", "skipped"), ex("d", "error")]
+    r = add(make(), execs, source="library")
+    assert (r.counts.cases, r.counts.passed, r.counts.failed) == (4, 1, 1)
+    assert (r.counts.errors, r.counts.skipped, r.counts.unmapped) == (1, 1, 0)
+    assert results.from_json(json.loads(results.dumps(r.record))).attempts[0].counts == r.counts
     given = add(make(), [ex("a")], source="library", counts=Counts(1, 0, 1, 0, 0, 0, 0, 0))
     assert given.counts.cases == 1
+
+
+def test_label_resolution_order_and_validation():
+    env = {"DOODLEBUG_RUN_LABEL": "runner", "CI": "true"}
+    assert results.resolve_label("agent:developer", env) == ("agent:developer", [])
+    assert results.resolve_label(None, env) == ("runner", [])
+    assert results.resolve_label(None, {"CI": "True"}) == ("ci", [])
+    assert results.resolve_label(None, {"CI": "0"}) == (None, [])
+    assert results.resolve_label(None, {}) == (None, [])
+    for bad in ("has space", "x" * 65, "", "é", "/home/u", "~x"):
+        label, notes = results.resolve_label(bad, env)
+        assert label is None and len(notes) == 1  # dropped, with a note, never an error
+    assert results.resolve_label("x" * 64, {})[0] == "x" * 64
+
+
+def test_run_label_and_selection_are_stored_validated_and_survive_a_tag(tmp_path):
+    secret = "gh" + "p_" + "A1" * 20
+    rec = make(label="agent:developer", selection=["-k", "export", secret, *["t"] * 40])
+    assert rec.run.selection[:3] == ("-k", "export", "<withheld>") and len(rec.run.selection) == 32
+    assert len(make(selection=["x" * 300]).run.selection[0]) == 200
+    odd = make(selection=["-k", "a/../b", "/abs/t.py", "--deselect=/h/t.py::t", "C:\\x", "t/../u"])
+    assert odd.run.selection == (
+        "-k", "a/../b", "<outside>", "--deselect=<outside>", "<outside>", "<outside>",
+    )  # fmt: skip
+    rec = add(rec, [ex("a", file="t/a.py")]).record
+    path = tmp_path / "r.json"
+    results.write(rec, path)
+    new, _ = results.tag(results.read(path), "t/a.py", as_="real")
+    results.write(new, path)
+    back = results.read(path)
+    assert back.run.label == "agent:developer" and back.run.selection == rec.run.selection
+    raw = json.loads(path.read_text())
+    del raw["run"]["label"], raw["run"]["selection"]  # optional on read
+    assert results.from_json(raw).run.label is None
+    for bad in (replace(rec.run, label="a b"), replace(rec.run, selection=("x" * 201,))):
+        with pytest.raises(RecordError):
+            results.validate(replace(rec, run=bad))
 
 
 def test_library_record_round_trips(tmp_path):

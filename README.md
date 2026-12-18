@@ -157,6 +157,10 @@ so. Capturing never writes into your `.git`. Nothing private goes into a stored 
 deny-listed names, over 64 KB, or matching a secret pattern are withheld whole, counted and never
 named; `[results] diff = false` stores none. See docs/interface.md.
 
+A record says which run is which: `run.label` (`dbug record --label TEXT`, else
+`DOODLEBUG_RUN_LABEL`, else `ci` when `CI` is set; for example `agent:developer`, `runner`),
+`run.selection` (`--selection=ARG`, repeatable) and the `counts` of each attempt.
+
 `dbug tag` sets `real`, `flaky`, `broken_base`, `infra` or `unknown` on every entry with that test
 id (narrow with `--case`, `--class`, `--file`; `-` names an unmapped test; `--broken-by COMMIT`
 goes with `real`) and prints the changed entries; a `flaky` tag is marked verified when the

@@ -120,6 +120,8 @@ file name holds the key (a pull request, a branch or a commit) and the run id.
 - The files are safe to commit: they hold test identities, outcomes, durations and a one-line
   reason, never failure messages or output. They travel in the pull request's branch and land
   with its merge.
+- `run.label` says which run is which (`ci`, `runner`, `agent:developer`): `dbug record --label`,
+  else `$DOODLEBUG_RUN_LABEL`, else `ci` when `$CI` is set.
 - Change a tag with `dbug tag RECORD TEST --as real|flaky|broken_base|infra|unknown`, not by
   hand. A hand edit that breaks the format makes `dbug record` and `dbug tag` refuse the file.
 - `changes/<sha256>.diff` files hold the change a run tested, stored only for a run with a failure

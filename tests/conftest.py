@@ -194,6 +194,8 @@ class _RecordRuns:
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
         try:
+            params = session.config.invocation_params
+            self.recorder.invocation(list(params.args), params.dir)
             self.recorder.selection(
                 list(session.config.args),
                 bool(session.shouldstop or session.shouldfail or exitstatus == 2),

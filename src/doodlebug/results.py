@@ -60,6 +60,13 @@ MAX_RAN = 5000  # ids one attempt's `ran` lists (the rest are counted in `trunca
 MAX_RAN_TOTAL = 50000  # ids (ran and skipped) stored across one record's attempts
 TIERS = ("all", "expensive", "cheap")  # the `ran.tier` shorthands, in precedence order
 
+MAX_LABEL = 64
+MAX_SELECTION = 32
+CAP_SELECTION_ARG = 200
+_LABEL = re.compile(r"[A-Za-z0-9._:-][A-Za-z0-9._:/-]{0,63}")  # no leading /
+_ABSOLUTE = re.compile(r"[/~\\]|[A-Za-z]:")
+_TRUE = ("1", "true", "yes", "on")
+
 _HEX_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 _HEX_DIGEST = re.compile(r"[0-9a-f]{1,128}")
@@ -86,7 +93,7 @@ class Execution:
 
 @dataclass(frozen=True)
 class Counts:
-    """An attempt's counts over the distinct identities in it; None for a library attempt."""
+    """An attempt's counts over the distinct identities in it (null only in an older record)."""
 
     cases: int | None = None
     passed: int | None = None
@@ -102,8 +109,13 @@ class Counts:
 
 @dataclass(frozen=True)
 class Run:
+    """``label`` says which run is which (`agent:developer`, `ci`); ``selection`` is the capped,
+    scanned arguments that chose the tests (a hook-recorded run); both are optional."""
+
     id: str
     url: str | None = None
+    label: str | None = None
+    selection: tuple[str, ...] | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -427,7 +439,13 @@ def _counts_from_json(raw: object) -> Counts:
 
 
 def _run_to_json(r: Run) -> dict:
-    return {"id": r.id, "url": r.url, **_sorted_extra(r.extra)}
+    return {
+        "id": r.id,
+        "url": r.url,
+        "label": r.label,
+        "selection": None if r.selection is None else list(r.selection),
+        **_sorted_extra(r.extra),
+    }
 
 
 _RAN_KEYS = ("tier", "count", "hash", "ids", "skipped", "truncated", "complete", "partial")
@@ -686,11 +704,16 @@ def from_json(raw: object) -> Record:
         )
     extra = _take(raw, _TOP_KEYS, "the record", optional=("state", "change"))
     run = _obj(raw["run"], "run")
-    run_extra = _take(run, ("id", "url"), "run")
+    run_extra = _take(
+        run, ("id", "url", "label", "selection"), "run", optional=("label", "selection")
+    )
+    selection = run.get("selection")
+    if selection is not None:
+        selection = tuple(_list(selection, "run selection"))
     rec = Record(
         raw["created_by"],
         _obj(raw["key"], "key"),
-        Run(run["id"], run["url"], run_extra),
+        Run(run["id"], run["url"], run.get("label"), selection, run_extra),
         raw["commit"],
         raw["tree"],
         raw["target"],
@@ -840,6 +863,21 @@ def _validate_entry(e: Entry, attempts: set[int], version: int = 2) -> None:
             raise RecordError(f"{where}: unknown result in attempt {o.attempt}")
 
 
+def _validate_run_fields(run: Run) -> None:
+    if run.label is not None and not (_is_str(run.label) and _LABEL.fullmatch(run.label)):
+        raise RecordError("run label must be null or 1 to 64 characters of A-Z a-z 0-9 . _ : / -")
+    sel = run.selection
+    if sel is not None and not (
+        isinstance(sel, tuple)
+        and len(sel) <= MAX_SELECTION
+        and all(_is_str(a) and len(a) <= CAP_SELECTION_ARG for a in sel)
+    ):
+        raise RecordError(
+            f"run selection must be at most {MAX_SELECTION} strings of at most "
+            f"{CAP_SELECTION_ARG} characters"
+        )
+
+
 def validate(rec: Record) -> None:
     """Raise RecordError if ``rec`` could not be read back from its serialization."""
     if rec.version not in RECORD_MAJORS:
@@ -854,6 +892,7 @@ def validate(rec: Record) -> None:
         raise RecordError(f"run id is longer than {CAP_RUN_ID} characters")
     if (msg := _key_problem(rec.key, rec.version)) or (msg := _url_problem(rec.run.url)):
         raise RecordError(msg)
+    _validate_run_fields(rec.run)
     if not (_is_str(rec.commit) and _HEX_ID.fullmatch(rec.commit)):
         raise RecordError("commit must be 40 or 64 lowercase hex characters")
     _hex_or_none(rec.tree, "tree")
@@ -988,11 +1027,56 @@ def write(rec: Record, path: Path | str) -> None:
 
 
 # --- building -------------------------------------------------------------------------------
+def resolve_label(
+    explicit: str | None = None, env: Mapping[str, str] | None = None
+) -> tuple[str | None, list[str]]:
+    """The run's label: ``explicit``, else ``DOODLEBUG_RUN_LABEL``, else ``ci`` when ``CI`` is
+    true-ish, else None. An invalid one is dropped (never an error) with a note."""
+    env = os.environ if env is None else env
+    if explicit is not None:
+        label, where = explicit, "the label"
+    elif env.get("DOODLEBUG_RUN_LABEL"):
+        label, where = env["DOODLEBUG_RUN_LABEL"], "DOODLEBUG_RUN_LABEL"
+    elif env.get("CI", "").strip().lower() in _TRUE:
+        return "ci", []
+    else:
+        return None, []
+    if _LABEL.fullmatch(label):
+        return label, []
+    return None, [
+        f"{where} was dropped: a label is 1 to {MAX_LABEL} characters of A-Z a-z 0-9 . _ : / -, "
+        "not starting with /"
+    ]
+
+
+def clean_selection(args: Iterable[str] | None) -> tuple[str, ...] | None:
+    """Selection arguments capped (32 entries, 200 characters each). A path-like value that is
+    absolute (`/`, `~`, `\\`, a drive) or holds `..` becomes ``<outside>``; an entry that looks
+    like a credential becomes ``<withheld>``. `-k` and `-m` text is kept as typed."""
+    if args is None:
+        return None
+    out: list[str] = []
+    for a in list(args)[:MAX_SELECTION]:
+        a = str(a)
+        prev = out[-1] if out else ""
+        flag, eq, value = a.partition("=")
+        if a.startswith("-"):
+            check = value if eq and flag not in ("-k", "-m") else ""
+        else:
+            check = "" if prev in ("-k", "-m") else a
+        if check and (_ABSOLUTE.match(check) or ".." in check):
+            a = f"{flag}=<outside>" if a.startswith("-") else "<outside>"
+        out.append("<withheld>" if runstate.has_secret(a) else _printable(a, CAP_SELECTION_ARG))
+    return tuple(out)
+
+
 def new_record(
     *,
     key: Mapping[str, Any] | str,
     run_id: str | int,
     url: str | None = None,
+    label: str | None = None,
+    selection: Iterable[str] | None = None,
     commit: str,
     tree: str | None = None,
     target: str | None = None,
@@ -1023,7 +1107,7 @@ def new_record(
     return Record(
         created_by=f"doodlebug {__version__}",
         key=key,
-        run=Run(rid, url),
+        run=Run(rid, url, label, clean_selection(selection)),
         commit=commit,
         tree=tree,
         target=target,
@@ -1286,12 +1370,9 @@ def add_attempt(
         )
 
     if counts is None:
-        if source == "library":
-            counts = Counts()
-        else:
-            counts = Counts(
-                len(groups), passed, failed, errors, skipped, flaky, unmapped, truncated, dropped
-            )
+        counts = Counts(
+            len(groups), passed, failed, errors, skipped, flaky, unmapped, truncated, dropped
+        )
     ran = None
     if rec.version >= 2:
         left_out = {_ident(i) for i, _ in map(mapper, partial)} - {None}
@@ -1498,6 +1579,8 @@ def record_run(
     key: Mapping[str, Any] | str | None = None,
     run_id: str | int | None = None,
     url: str | None = None,
+    label: str | None = None,
+    selection: Iterable[str] | None = None,
     attempt: int | None = None,
     commit: str = "HEAD",
     tested_commit: str | None = None,
@@ -1603,6 +1686,8 @@ def record_run(
             key=key,
             run_id=rid,
             url=url,
+            label=label,
+            selection=selection,
             commit=commit_id,
             tree=tree,
             target=target,

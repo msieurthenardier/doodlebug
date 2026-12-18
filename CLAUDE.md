@@ -63,7 +63,9 @@ its own records go to the committed `test-records/` (`[results] dir` in the root
 Development runs record automatically: every pytest session here (full or partial) writes one
 record through `tests/conftest.py` and `tests/recording.py` (the library calls `begin` and `record`
 use; errors are one stderr line, never a changed exit status), and the records are committed with
-the work. `DOODLEBUG_RECORD=0` turns recording off; collect-only runs never record.
+the work, labelled by `DOODLEBUG_RUN_LABEL` (`agent:developer`, `runner`; `ci` when `CI` is set)
+with the selecting pytest arguments (an allowlist, `tests/recording.py`) as `run.selection`.
+`DOODLEBUG_RECORD=0` turns recording off; collect-only runs never record.
 `dbug record` reads JUnit XML (untrusted: `junit.py` streams it through expat and refuses any
 DOCTYPE; keep it that way, no ElementTree) and maps cases to test ids in `mapping.py`, over the
 tested state's test set (the `--state` file's, else discovery at the working tree now, or at the

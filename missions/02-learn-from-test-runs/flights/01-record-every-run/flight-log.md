@@ -520,3 +520,31 @@ Ready. Not started.
 - Legs 1–4 marked `completed`. They are committed as one flight commit, with a draft PR.
 - **Next:** release v0.2.0 (the owner merges, then the tag), then Leg 5 (`the-one-recording`)
   and Leg 6 (the HAT).
+
+### Follow-up: run label, selection and counts
+
+Owner request on the open PR: a record should say which run is which. Additive to
+`doodlebug.record/2` (optional on read, always written, kept by `dbug tag`).
+
+- **`counts`** are now computed for hook-recorded (`library`) attempts, as for JUnit ones.
+  Nothing downstream read them as null (only `ran` and the entries feed flake logic).
+- **`run.label`:** `dbug record --label`, else `DOODLEBUG_RUN_LABEL`, else `ci` when `CI` is
+  true-ish (`1`, `true`, `yes`, `on`), else null. At most 64 of `A-Za-z0-9._:/-`; an invalid
+  one is dropped with a note. The pytest hook uses `results.resolve_label`.
+- **`run.selection`:** the hook stores only positional paths (repository-relative, `<outside>`
+  otherwise) and `-k -m --deselect --lf --ff --sw -x --maxfail` with values; `dbug record
+  --selection=ARG` (repeatable; `=` form so `-k` is not read as an option). At most 32 entries
+  of 200 characters; an entry that trips the secret scan becomes `<withheld>`.
+- Tests: one per field, plus the two earlier low gaps (`record --complete` through the CLI;
+  `check_state` with an unknown `base`). Docs: interface, ci-recipe, README, CLAUDE.md,
+  test-records and scaffold READMEs. The interface example is regenerated from the code.
+- Full fast suite with recording on and `DOODLEBUG_RUN_LABEL=agent:developer`: 570 executions,
+  all passed, 82 s wall at load about 6; its record is in `test-records/`.
+- **Review fix (privacy, HIGH):** the hook's `selection_args` was a denylist, so values of
+  unknown options (`--deselect=/abs/...`, `--cov-report xml:/abs`, `--override-ini k=v`,
+  `--tb short`) and Windows paths were stored. It is now an allowlist: positionals and
+  `--deselect` nodes (taken from pytest's invocation directory, kept only if they exist inside
+  the repository, else `<outside>`), `-k`/`-m` text, `--maxfail N` (digits), `--lf --ff --sw -x`;
+  every other option is dropped with the value it may take. `clean_selection` (so also
+  `dbug record --selection`) turns any absolute-looking (`/`, `~`, `\`, drive) or `..` value into
+  `<outside>`; a label may not start with `/`. Tests cover each case reviewed.

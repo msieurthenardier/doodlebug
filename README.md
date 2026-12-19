@@ -150,12 +150,13 @@ dbug tag .doodlebug/results/pr-42-9001.json tests/e2e/test_cart.py --as flaky --
 
 A record also keeps the **state** the run tested (a fingerprint of the working tree, uncommitted
 and untracked files included, and whether it was dirty) and the **change** (a diff of that state
-against the merge base with `--target`, or against HEAD, at most 64 KB, stored as
-`<results dir>/changes/<sha256>.diff`, only for a run with a failure). `dbug begin --out-state FILE` captures both before the
+against the merge base with the target (`--target`, else `[results] target`, else the branch
+`origin/HEAD` points to), or against HEAD, at most 64 KB, stored as
+`<results dir>/changes/<sha256>.diff`, with its manifest `<sha256>.json` beside it listing every file of the change, only for a run with a failure; what one key stores is bounded, about 160 KB, and past that a change is recorded but not stored). `dbug begin --out-state FILE` captures both before the
 run, and `dbug record --state FILE` uses them, so a red-first test that is not committed yet maps
 and is marked `new`; without `--state` the state is captured when `record` runs, and a note says
 so. Capturing never writes into your `.git`. Nothing private goes into a stored diff: files with
-deny-listed names, over 64 KB, or matching a secret pattern are withheld whole, counted and never
+deny-listed names, over 1 MB, or matching a secret pattern are withheld whole, counted and never
 named; `[results] diff = false` stores none. See docs/interface.md.
 
 A record says which run is which: `run.label` (`dbug record --label TEXT`, else

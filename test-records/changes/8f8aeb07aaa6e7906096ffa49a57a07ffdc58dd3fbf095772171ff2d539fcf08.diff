@@ -1,0 +1,1547 @@
+diff --git a/src/doodlebug/change.py b/src/doodlebug/change.py
+new file mode 100644
+index 0000000..4fa47dd
+--- /dev/null
++++ b/src/doodlebug/change.py
+@@ -0,0 +1,264 @@
++"""The stored change's fill and manifest: pure functions over parsed diff sections.
++
++Input is a change's eligible files, each with its diff sections, status, kind and recency; output
++is the kept diff text and one manifest entry per file. The fill depends only on the change, never
++on test outcomes. This module imports only the standard library, runs no process and reads no
++repository: ``runstate`` builds the sections, this module decides what is kept.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++from collections.abc import Callable, Iterable
++from dataclasses import dataclass
++from pathlib import PurePosixPath
++
++CAP = 64 * 1024
++PER_FILE = 8 * 1024
++TEST_RESERVE = 0.20
++MANIFEST_SCHEMA = "doodlebug.manifest/1"
++FILL = "tiers-shares/1"
++MAX_MANIFEST = 128 * 1024
++MAX_MANIFEST_ENTRIES = 5000
++MAX_PATH = 4096
++
++SOURCE_EXTS = frozenset(
++    (
++        ".py .pyi .js .mjs .cjs .jsx .ts .tsx .html .htm .css .scss .sass .less .vue .svelte "
++        ".go .rs .java .kt .kts .scala .c .h .cc .cpp .cxx .hpp .hh .cs .rb .php .swift .m .mm "
++        ".sql .sh .bash .zsh .ps1 .lua .pl .r .jl .ex .exs .erl .hs .ml .clj .dart .groovy .tf "
++        ".proto .graphql .j2 .jinja .jinja2 .tmpl .tpl .hbs .mustache .ejs .erb"
++    ).split()
++)
++
++STATUSES = ("A", "M", "D", "T")
++KINDS = ("test", "source", "other")
++RECENCIES = ("uncommitted", "committed")
++KEPT = ("whole", "truncated", "cut")
++
++_TIERS = {
++    ("source", "uncommitted"): 0,
++    ("source", "committed"): 1,
++    ("test", "uncommitted"): 2,
++    ("test", "committed"): 3,
++    ("other", "uncommitted"): 4,
++    ("other", "committed"): 5,
++}
++_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
++
++
++def kind_of(path: str, test_paths: Iterable[str]) -> str:
++    """``test`` for a discovered test path, else ``source`` by extension, else ``other``."""
++    if path in test_paths:
++        return "test"
++    if PurePosixPath(path).suffix.lower() in SOURCE_EXTS:
++        return "source"
++    return "other"
++
++
++def tier_of(kind: str, recency: str) -> int:
++    """The fill order's single definition: 0 uncommitted source, 1 committed source, 2 and 3
++    tests, 4 and 5 other."""
++    try:
++        return _TIERS[(kind, recency)]
++    except KeyError:
++        raise ValueError(f"unknown kind/recency: {kind!r}/{recency!r}") from None
++
++
++@dataclass(frozen=True)
++class Unit:
++    """One file of the change; ``sections`` is one diff section, or two for a type change."""
++
++    path: str
++    status: str
++    kind: str
++    recency: str
++    sections: tuple[str, ...]
++
++
++@dataclass(frozen=True)
++class Entry:
++    """One manifest entry; ``added`` and ``removed`` are both None for a binary file."""
++
++    path: str
++    status: str
++    kind: str
++    recency: str
++    added: int | None
++    removed: int | None
++    kept: str
++    kept_lines: int | None = None
++
++
++@dataclass(frozen=True)
++class Filled:
++    text: str | None
++    hash: str | None
++    bytes: int
++    files: int
++    truncated: int
++    cut: int
++    entries: tuple[Entry, ...]
++
++
++@dataclass(frozen=True)
++class Manifest:
++    diff: str
++    fill: str
++    entries: tuple[Entry, ...]
++    unlisted: int
++
++
++class ManifestError(ValueError):
++    """A manifest that fails the strict parser; the message names the reason."""
++
++
++# --- parsing a section ---------------------------------------------------------------------------
++def _u8(s: str) -> int:
++    return len(s.encode("utf-8", "replace"))
++
++
++@dataclass(frozen=True)
++class _Op:
++    tag: str  # " ", "-" or "+"
++    text: str  # the line and its no-newline marker lines, each ending in "\n"
++    size: int
++
++
++@dataclass(frozen=True)
++class _Hunk:
++    header: str  # the header line as written, without its "\n"
++    old_start: int
++    old_count: int
++    new_start: int
++    tail: str
++    ops: tuple[_Op, ...]
++
++    @property
++    def header_size(self) -> int:
++        return _u8(self.header) + 1
++
++    def text(self, k: int | None = None) -> str:
++        """The hunk with its first ``k`` lines (all when None); a cut hunk gets new counts."""
++        k = len(self.ops) if k is None else k
++        return self.header_for(k) + "\n" + "".join(op.text for op in self.ops[:k])
++
++    def header_for(self, k: int) -> str:
++        if k == len(self.ops):
++            return self.header
++        kept = self.ops[:k]
++        return self.header_counts(
++            sum(op.tag != "+" for op in kept), sum(op.tag != "-" for op in kept)
++        )
++
++    def header_counts(self, old: int, new: int) -> str:
++        return f"@@ -{self.old_start},{old} +{self.new_start},{new} @@{self.tail}"
++
++
++@dataclass(frozen=True)
++class _Sec:
++    text: str
++    size: int
++    head: str
++    head_size: int
++    hunks: tuple[_Hunk, ...]
++    kind: str  # mod, new, del or plain (kept whole or cut)
++    binary: bool
++    lines: int
++    added: int
++    removed: int
++
++
++def _is_binary_line(line: str) -> bool:
++    return line == "GIT binary patch" or (
++        line.startswith("Binary files ") and line.endswith(" differ")
++    )
++
++
++def _parse(text: str) -> _Sec:
++    """Split a section into header, hunks and body lines. Hunk bodies end by the header's counts,
++    never by a line's prefix. A section that does not parse cleanly is ``plain``."""
++    if not text.endswith("\n"):
++        text += "\n"
++    lines = text.split("\n")[:-1]
++    n = len(lines)
++    i = 0
++    while i < n and not _HUNK.match(lines[i]):
++        i += 1
++    head_lines = lines[:i]
++    head = "".join(f"{ln}\n" for ln in head_lines)
++    binary = any(_is_binary_line(ln) for ln in head_lines)
++    hunks: list[_Hunk] = []
++    clean = not binary
++    while clean and i < n:
++        m = _HUNK.match(lines[i])
++        if not m:
++            clean = False
++            break
++        old = int(m[2]) if m[2] is not None else 1
++        new = int(m[4]) if m[4] is not None else 1
++        header = lines[i]
++        want_old = old
++        i += 1
++        ops: list[_Op] = []
++        while (old > 0 or new > 0) and i < n:
++            ln = lines[i]
++            c = ln[:1]
++            if c == " " or ln == "":
++                tag = " "
++                old -= 1
++                new -= 1
++            elif c == "-":
++                tag = "-"
++                old -= 1
++            elif c == "+":
++                tag = "+"
++                new -= 1
++            else:
++                break
++            i += 1
++            chunk = [ln]
++            while i < n and lines[i].startswith("\\"):
++                chunk.append(lines[i])
++                i += 1
++            body = "".join(f"{x}\n" for x in chunk)
++            ops.append(_Op(tag, body, _u8(body)))
++        if old != 0 or new != 0:
++            clean = False
++            break
++        hunks.append(_Hunk(header, int(m[1]), want_old, int(m[3]), m[5], tuple(ops)))
++    if not clean or not hunks:
++        hunks = []
++    if binary:
++        kind = "plain"
++    elif not hunks:
++        kind = "plain"
++    elif any(ln.startswith("deleted file mode") for ln in head_lines):
++        kind = "del"
++    elif len(hunks) == 1 and (
++        any(ln.startswith("new file mode") for ln in head_lines)
++        or (hunks[0].old_start == 0 and hunks[0].old_count == 0)
++    ):
++        kind = "new"
++    else:
++        kind = "mod"
++    ops_all = [op for h in hunks for op in h.ops]
++    return _Sec(
++        text=text,
++        size=_u8(text),
++        head=head,
++        head_size=_u8(head),
++        hunks=tuple(hunks),
++        kind=kind,
++        binary=binary,
++        lines=len(ops_all),
++        added=sum(op.tag == "+" for op in ops_all),
++        removed=sum(op.tag == "-" for op in ops_all),
++    )
++
++
++def _points(sec: _Sec) -> list[tuple[int, int, tuple[int, int] | None]]:
++    """Every legal prefix of a section as ``(bytes, body lines kept, plan)``; the plan is
++    ``(hunk index, lines of that hunk)``, and None for the whole section. This one function is the
+diff --git a/src/doodlebug/cli.py b/src/doodlebug/cli.py
+index 191e6fa..596f6ea 100644
+--- a/src/doodlebug/cli.py
++++ b/src/doodlebug/cli.py
+@@ -288,12 +288,16 @@ def _begin(args: argparse.Namespace) -> dict:
+     directory = results.results_dir(repo, cfg, args.out)
+     forbid = [repo.root, directory]
+     runstate.check_out_path(args.out_state, forbid)
++    target, source, target_note = runstate.resolve_target(repo, cfg, args.target)
++    if target_note:
++        notes.append(target_note)
+     with _terminate_cleanly():
+         state = runstate.capture(
+             repo,
+             cfg,
+             results_rel=results.rel_in_repo(repo, directory),
+-            target=args.target,
++            target=target,
++            target_source=source,
+             diff=cfg.results_diff,
+             captured="begin",
+             artifacts=_artifacts(repo, args.junit),
+@@ -311,6 +315,10 @@ def _begin(args: argparse.Namespace) -> dict:
+             "files": state.files,
+             "withheld": state.withheld,
+             "cut": state.cut,
++            "truncated": state.truncated,
++            "withheld_by": dict(state.withheld_by),
++            "withheld_kinds": dict(state.withheld_kinds),
++            "manifest_bytes": len(state.manifest.encode("ascii")) if state.manifest else 0,
+         },
+         "seconds": state.seconds,
+         "notes": [*notes, *state.notes],
+diff --git a/src/doodlebug/config.py b/src/doodlebug/config.py
+index ae7fe66..d0aeacc 100644
+--- a/src/doodlebug/config.py
++++ b/src/doodlebug/config.py
+@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
+ from pathlib import Path, PurePosixPath
+ 
+ from doodlebug.errors import ConfigError, UsageError
+-from doodlebug.git import Repo
++from doodlebug.git import Repo, branch_name_problem
+ 
+ CONFIG_NAME = "doodlebug.toml"
+ DEFAULT_BUDGET = 20
+@@ -63,6 +63,7 @@ class Config:
+     auto_index: bool = False  # [index] auto: `dbug query` may start a background build
+     results_dir: str | None = None  # [results] dir: where records go, relative to the root
+     results_diff: bool = True  # [results] diff: store the change a run tested
++    results_target: str | None = None  # [results] target: the branch a change is measured from
+ 
+ 
+ def parse_budget(value: object) -> Budget:
+@@ -202,16 +203,23 @@ def parse(text: str, path: Path | None = None) -> Config:
+ 
+     results_dir = None
+     results_diff = True
++    results_target = None
+     if "results" in data:
+         results = data["results"]
+         if not isinstance(results, dict):
+             raise ConfigError("`results` must be a table")
+-        _check_keys(results, {"dir", "diff"}, "[results]")
++        _check_keys(results, {"dir", "diff", "target"}, "[results]")
+         if "dir" in results:
+             results_dir = _results_dir_syntax(results["dir"])
+         results_diff = results.get("diff", True)
+         if not isinstance(results_diff, bool):
+             raise ConfigError("[results] `diff` must be true or false")
++        if "target" in results:
++            results_target = results["target"]
++            if not isinstance(results_target, str):
++                raise ConfigError("[results] `target` must be a string")
++            if problem := branch_name_problem(results_target):
++                raise ConfigError(f"[results] `target`: {problem}")
+ 
+     return Config(
+         tuple(entries),
+@@ -225,6 +233,7 @@ def parse(text: str, path: Path | None = None) -> Config:
+         auto,
+         results_dir=results_dir,
+         results_diff=results_diff,
++        results_target=results_target,
+     )
+ 
+ 
+diff --git a/src/doodlebug/git.py b/src/doodlebug/git.py
+index cf74981..17e5586 100644
+--- a/src/doodlebug/git.py
++++ b/src/doodlebug/git.py
+@@ -99,13 +99,15 @@ def run(
+     ok: tuple[int, ...] = (0,),
+     env: Mapping[str, str] | None = None,
+     timeout: float | None = None,
++    exit_codes: list[int] | None = None,
+ ) -> bytes:
+     """Run git in ``root`` and return stdout. Missing objects raise NotAvailableOffline.
+ 
+     ``env`` may set only ``GIT_INDEX_FILE``, ``GIT_OBJECT_DIRECTORY`` and
+     ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` (a ValueError otherwise); it is applied after the
+     stripped environment. ``timeout`` (seconds) kills git and every process it started, and
+-    raises GitError. An OSError starting git (an argument list too long, say) is a GitError.
++    raises GitError. ``exit_codes``, when given, receives the exit status of a run that
++    succeeded (one of ``ok``). An OSError starting git (an argument list too long, say) is a GitError.
+     """
+     extra = dict(env or {})
+     if bad := sorted(k for k in extra if k not in ALLOWED_ENV):
+@@ -135,6 +137,8 @@ def run(
+         proc.communicate()
+         raise
+     if proc.returncode in ok:
++        if exit_codes is not None:
++            exit_codes.append(proc.returncode)
+         return stdout
+     err = _text(stderr).strip()
+     last = err.splitlines()[-1] if err else "no message"
+@@ -195,6 +199,37 @@ def current_branch(repo: Repo) -> str | None:
+     return out or None
+ 
+ 
++_NAME_CONTROL = re.compile(r"[\x00-\x20\x7f]")
++MAX_BRANCH_NAME = 200  # the state's and the record's cap on a target
++
++
++def branch_name_problem(name: str) -> str | None:
++    """Why ``name`` is not an acceptable (non-null) target branch name, or None when it is."""
++    if not name:
++        return "target must be a non-empty string or null"
++    if name.startswith("-"):
++        return "target must not start with `-`"
++    if any(c in name for c in "\n\r\0:^~") or ".." in name or _NAME_CONTROL.search(name):
++        return "target must be a branch name: no control characters, `..`, `:`, `^` or `~`"
++    if len(name) > MAX_BRANCH_NAME:
++        return f"target must be at most {MAX_BRANCH_NAME} characters"
++    return None
++
++
++def origin_head(repo: Repo) -> str | None:
++    """The branch ``refs/remotes/origin/HEAD`` points to (``origin/`` stripped), or None when
++    there is no such ref, it points elsewhere, or the name is not an acceptable branch name."""
++    out = _text(
++        run(repo.root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", ok=(0, 1))
++    ).strip()
++    if not out.startswith("origin/"):
++        return None
++    name = out[len("origin/") :]
++    if not name or branch_name_problem(name):
++        return None
++    return name
++
++
+ def resolve_commit(repo: Repo, rev: str) -> str:
+     """The full commit id of a commit or tag (peeled); a tree, blob or unknown revision is a
+     GitError, and one that reads as an option or holds a newline or NUL is a UsageError."""
+@@ -228,6 +263,13 @@ def merge_base(repo: Repo, a: str, b: str) -> str | None:
+     return out or None
+ 
+ 
++def is_ancestor(repo: Repo, a: str, b: str) -> bool:
++    """Whether commit ``a`` is an ancestor of (or equal to) commit ``b``."""
++    code: list[int] = []
++    run(repo.root, "merge-base", "--is-ancestor", a, b, ok=(0, 1), exit_codes=code)
++    return code[0] == 0
++
++
+ def is_ignored(repo: Repo, path: str) -> bool:
+     """Whether ``path`` (relative to the working tree's root) is ignored by a ``.gitignore``
+     rule. Asked of a path that need not exist yet; no ``--no-index``."""
+diff --git a/src/doodlebug/results.py b/src/doodlebug/results.py
+index 24f5523..f7a2ca7 100644
+--- a/src/doodlebug/results.py
++++ b/src/doodlebug/results.py
+@@ -31,6 +31,7 @@ from typing import Any
+ from urllib.parse import urlsplit
+ 
+ from doodlebug import __version__, git, runstate
++from doodlebug import change as change_mod
+ from doodlebug import config as config_mod
+ from doodlebug.errors import (
+     ConfigError,
+@@ -204,6 +205,13 @@ class Change:
+     withheld: int  # files kept out (a deny-listed name, over the size limit, or a secret)
+     cut: int  # files dropped by the 64 KB cap
+     against: str  # "base" | "head"
++    # Optional fields written from 0.3.0 on (None in a change 0.2.0 stored):
++    fingerprint: str | None = None  # the state the diff was taken from
++    fill: str | None = None  # names the fill rules that chose the kept content
++    manifest: str | None = None  # the hash of changes/<manifest>.json
++    truncated: int | None = None  # files kept as a truncated patch
++    withheld_by: Mapping[str, int] | None = None  # name, size, secret
++    withheld_kinds: Mapping[str, int] | None = None  # source, test, other
+     extra: Mapping[str, Any] = field(default_factory=dict)
+ 
+ 
+@@ -223,6 +231,7 @@ class Record:
+     version: int = 2  # the schema's major version this record is written as
+     state: State | None = None  # version 2 only
+     change: Change | None = None  # version 2 only
++    target_source: str | None = None  # "flag" | "config" | "inferred"; version 2, with a target
+ 
+ 
+ @dataclass(frozen=True)
+@@ -317,11 +326,7 @@ def _target_problem(target: object) -> str | None:
+         return None
+     if not _is_str(target) or not target:
+         return "target must be a non-empty string or null"
+-    if target.startswith("-"):
+-        return "target must not start with `-`"
+-    if any(c in target for c in "\n\r\0:^~") or ".." in target or _CONTROL.search(target):
+-        return "target must be a branch name: no control characters, `..`, `:`, `^` or `~`"
+-    return None
++    return git.branch_name_problem(target)
+ 
+ 
+ def _created_problem(created: object) -> str | None:
+@@ -623,6 +628,7 @@ _TOP_KEYS = (
+     "commit",
+     "tree",
+     "target",
++    "target_source",
+     "base",
+     "created",
+     "attempts",
+@@ -632,8 +638,18 @@ _TOP_KEYS = (
+ )
+ 
+ 
++_TARGET_SOURCES = ("flag", "config", "inferred")
+ _STATE_KEYS = ("fingerprint", "dirty", "captured", "changed_during_run", "record_fingerprint")
+ _CHANGE_KEYS = ("hash", "bytes", "files", "withheld", "cut", "against")
++# written after the legacy keys, in this order, each only when not None
++_CHANGE_OPTIONAL = (
++    "fingerprint",
++    "fill",
++    "manifest",
++    "truncated",
++    "withheld_by",
++    "withheld_kinds",
++)
+ 
+ 
+ def state_to_json(s: State) -> dict:
+@@ -643,6 +659,10 @@ def state_to_json(s: State) -> dict:
+ 
+ def change_to_json(c: Change) -> dict:
+     out = {k: getattr(c, k) for k in _CHANGE_KEYS}
++    for k in _CHANGE_OPTIONAL:
++        v = getattr(c, k)
++        if v is not None:
++            out[k] = dict(v) if isinstance(v, Mapping) else v
+     return {**out, **_sorted_extra(c.extra)}
+ 
+ 
+@@ -654,8 +674,12 @@ def _state_from_json(raw: object) -> State:
+ 
+ def _change_from_json(raw: object) -> Change:
+     raw = _obj(raw, "change")
+-    extra = _take(raw, _CHANGE_KEYS, "change")
+-    return Change(*(raw[k] for k in _CHANGE_KEYS), extra=extra)
++    extra = _take(raw, (*_CHANGE_KEYS, *_CHANGE_OPTIONAL), "change", optional=_CHANGE_OPTIONAL)
++    return Change(
++        *(raw[k] for k in _CHANGE_KEYS),
++        **{k: raw.get(k) for k in _CHANGE_OPTIONAL},
++        extra=extra,
++    )
+ 
+ 
+ def to_json(rec: Record) -> dict:
+@@ -675,6 +699,7 @@ def to_json(rec: Record) -> dict:
+         "commit": rec.commit,
+         "tree": rec.tree,
+         "target": rec.target,
++        **({"target_source": rec.target_source} if rec.target_source is not None else {}),
+         "base": rec.base,
+         "created": rec.created,
+         "attempts": [_attempt_to_json(a, rec.version) for a in rec.attempts],
+@@ -698,11 +723,11 @@ def from_json(raw: object) -> Record:
+         )
+     if version not in RECORD_MAJORS:
+         raise RecordError(f"unsupported record schema {schema!r}")
+-    if version < 2 and ("state" in raw or "change" in raw):
++    if version < 2 and ("state" in raw or "change" in raw or "target_source" in raw):
+         raise RecordError(
+             "the record has `state` or `change`, which a version 1 record cannot hold"
+         )
+-    extra = _take(raw, _TOP_KEYS, "the record", optional=("state", "change"))
++    extra = _take(raw, _TOP_KEYS, "the record", optional=("state", "change", "target_source"))
+     run = _obj(raw["run"], "run")
+     run_extra = _take(
+         run, ("id", "url", "label", "selection"), "run", optional=("label", "selection")
+@@ -725,6 +750,7 @@ def from_json(raw: object) -> Record:
+         version,
+         _state_from_json(raw["state"]) if raw.get("state") is not None else None,
+         _change_from_json(raw["change"]) if raw.get("change") is not None else None,
++        raw.get("target_source"),
+     )
+     validate(rec)
+     return rec
+@@ -827,6 +853,45 @@ def _validate_change(c: object) -> None:
+         raise RecordError("a change with no hash has no bytes or files")
+     if c.against not in AGAINST:
+         raise RecordError(f"change has an unknown `against` {c.against!r}")
++    _validate_change_fields(c)
++
++
++def _validate_change_fields(c: Change) -> None:
++    """The optional fields of a 0.3.0 change: the four counts and the fingerprint are all present
++    or all absent, and the manifest and fill are present exactly when they are and a diff is."""
++    group = (c.truncated, c.withheld_by, c.withheld_kinds, c.fingerprint)
++    present = [v is not None for v in group]
++    if any(present) and not all(present):
++        raise RecordError(
++            "change `truncated`, `withheld_by`, `withheld_kinds` and `fingerprint` "
++            "are all present or all absent"
++        )
++    if not all(present):
++        if c.fill is not None or c.manifest is not None:
++            raise RecordError("change `fill` and `manifest` need `truncated` and the other fields")
++        return
++    if not (_is_int(c.truncated) and 0 <= c.truncated <= c.files):
++        raise RecordError("change `truncated` must be an integer from 0 to `files`")
++    for what, v, keys in (
++        ("withheld_by", c.withheld_by, ("name", "size", "secret")),
++        ("withheld_kinds", c.withheld_kinds, ("source", "test", "other")),
++    ):
++        if not (isinstance(v, Mapping) and set(v) == set(keys)):
++            raise RecordError(f"change `{what}` must have exactly the keys {', '.join(keys)}")
++        if not all(_is_int(n) and n >= 0 for n in v.values()):
++            raise RecordError(f"change `{what}` values must be integers of 0 or more")
++        if sum(v.values()) != c.withheld:
++            raise RecordError(f"change `{what}` must sum to `withheld`")
++    if not (_is_str(c.fingerprint) and _HEX_ID.fullmatch(c.fingerprint)):
++        raise RecordError("change `fingerprint` must be 40 or 64 lowercase hex characters")
++    if c.hash is None:
++        if c.fill is not None or c.manifest is not None:
++            raise RecordError("a change with no hash has no `fill` or `manifest`")
++        return
++    if c.fill != change_mod.FILL:
++        raise RecordError(f"change `fill` must be {change_mod.FILL!r}")
++    if not (_is_str(c.manifest) and _HEX_SHA256.fullmatch(c.manifest)):
++        raise RecordError("change `manifest` must be 64 lowercase hex characters")
+ 
+ 
+ def _validate_entry(e: Entry, attempts: set[int], version: int = 2) -> None:
+diff --git a/src/doodlebug/runstate.py b/src/doodlebug/runstate.py
+index 4ebf339..6b578a9 100644
+--- a/src/doodlebug/runstate.py
++++ b/src/doodlebug/runstate.py
+@@ -9,13 +9,15 @@ hashed raw (no clean filter, textconv or external diff ever runs; a symlink is i
+ the fingerprint is an equality key only: it can differ across machines and it is not comparable
+ with discovery's blob ids.
+ 
+-The change is the diff of that tree against the merge base (or HEAD), cut to 64 KB. Nothing private
+-goes into it: a deny list by name, a size limit, and a scan of every line of a file's section for
++The change is the diff of that tree against the merge base (or HEAD), filled into 64 KB by
++``change.fill`` and listed by a manifest. Nothing private goes into it: a deny list by name, a
++secret-shaped path, a size limit on the blobs, and a scan of every line of a file's whole diff for
+ secrets withhold the whole file, and a withheld file is counted but never named.
+ 
+-This module imports only ``git``, ``config`` and ``discover`` (no ``results``, no ``mapping``, no
+-engine, pipeline, cache or model code). The state file (``doodlebug.runstate/1``) is untrusted when
+-read back.
++This module imports only ``git``, ``change``, ``config``, ``discover`` and ``errors`` (no
++``results``, no ``mapping``, no engine, pipeline, cache or model code). The state file
++(``doodlebug.runstate/2``, which carries the manifest beside the diff) is untrusted when read
++back.
+ """
+ 
+ from __future__ import annotations
+@@ -36,17 +38,20 @@ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ 
+-from doodlebug import git
++from doodlebug import change, git
+ from doodlebug.config import Config
+ from doodlebug.discover import discover
+ from doodlebug.errors import GitError, UsageError
+ 
+-SCHEMA = "doodlebug.runstate/1"
++SCHEMA = "doodlebug.runstate/2"
+ CAPTURED = ("begin", "record", "commit")
+ AGAINST = ("base", "head")
+ 
+ MAX_STATE_BYTES = 8 * 1024 * 1024  # a state file is refused past this, on write and on read
+-MAX_DIFF = 64 * 1024  # the stored diff, and the largest section or blob it may hold
++MAX_DIFF = 64 * 1024  # the stored diff (the total; a section may be any size up to the scan limit)
++MAX_SCAN = 1024 * 1024  # a file with a blob over this is withheld (reason `size`)
++SCAN_BUDGET = 16 * 1024 * 1024  # patch text read and scanned in all; past it files are cut
++CHUNK_SCAN = 4 * 1024 * 1024  # both blob sizes of the files in one `diff-tree -p` call
+ BIG_FILE = 8 * 1024 * 1024  # a candidate over this is fingerprinted without being stored
+ MAX_DIFF_FILES = 20000  # above this many eligible files no diff is stored
+ CHUNK_PATHS = 500  # paths in one `diff-tree -p` call
+@@ -149,6 +154,13 @@ def is_artifact(path: str) -> bool:
+     return any(fnmatch.fnmatchcase(parts[-1], pat) for pat in ARTIFACT_NAMES)
+ 
+ 
++_REASONS = ("name", "size", "secret")
++
++
++def _zeros(keys: Iterable[str]) -> dict[str, int]:
++    return {k: 0 for k in keys}
++
++
+ # --- the state --------------------------------------------------------------------------------
+ @dataclass(frozen=True)
+ class RunState:
+@@ -170,6 +182,13 @@ class RunState:
+     repo_id: str
+     seconds: float
+     notes: tuple[str, ...] = field(default_factory=tuple)
++    manifest: str | None = None
++    manifest_hash: str | None = None
++    truncated: int = 0
++    withheld_by: Mapping[str, int] = field(default_factory=lambda: _zeros(_REASONS))
++    withheld_kinds: Mapping[str, int] = field(default_factory=lambda: _zeros(change.KINDS))
++    fill: str | None = None
++    target_source: str | None = None  # "flag" (--target) when `target` is set; else None
+ 
+ 
+ def _now_text(now: Callable[[], datetime] | None) -> str:
+@@ -435,9 +454,17 @@ class _Diff:
+     files: int
+     withheld: int
+     cut: int
++    truncated: int = 0
++    withheld_by: Mapping[str, int] = field(default_factory=lambda: _zeros(_REASONS))
++    withheld_kinds: Mapping[str, int] = field(default_factory=lambda: _zeros(change.KINDS))
++    manifest: str | None = None
++    manifest_hash: str | None = None
++    fill: str | None = None
+ 
+ 
+ _NO_DIFF = _Diff(None, None, 0, 0, 0, 0)
++
++
+ _UNQUOTE = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+ 
+ 
+@@ -512,29 +539,54 @@ def _u8(s: str) -> int:
+     return len(s.encode("utf-8", "replace"))
+ 
+ 
+-def _finish(units: list[tuple[str, str]], test_paths: frozenset[str], withheld: int) -> _Diff:
+-    """Order (code before tests, each by path), apply the cap at file boundaries."""
+-    by_path: dict[str, list[str]] = {}
+-    for path, section in units:
+-        by_path.setdefault(path, []).append(section)
+-    ordered = sorted(by_path, key=lambda p: (p in test_paths, p))
+-    kept: list[str] = []
+-    used = 0
+-    cut = 0
+-    full = False
+-    for path in ordered:
+-        text = "".join(by_path[path])
+-        if full or used + _u8(text) > MAX_DIFF:
+-            full = True
+-            cut += 1
+-            continue
+-        kept.append(text)
+-        used += _u8(text)
+-    text = "".join(kept)
+-    if not text:
+-        return _Diff(None, None, 0, 0, withheld, cut)
+-    raw = text.encode("utf-8")
+-    return _Diff(text, hashlib.sha256(raw).hexdigest(), len(raw), len(kept), withheld, cut)
++def _raw_list(
++    run: Callable[..., bytes], a: str, b: str, spec: list[str]
++) -> list[tuple[str, str, str, str, str, str]]:
++    """``diff-tree --raw`` from tree ``a`` to tree ``b`` as (old mode, new mode, old sha, new sha,
++    status, path), with the results directory left out."""
++    raw = run(
++        "diff-tree",
++        "-r",
++        "--raw",
++        "-z",
++        "--no-renames",
++        "--no-abbrev",
++        a,
++        b,
++        *(["--", *spec] if spec else []),
++    ).split(b"\0")
++    out = []
++    for meta, path in zip(raw[0::2], raw[1::2], strict=False):
++        f = meta.lstrip(b":").decode("ascii", "replace").split(" ")
++        if len(f) >= 5:
++            out.append((f[0], f[1], f[2], f[3], f[4][:1], git._text(path)))
++    return out
++
++
++def _numstat(
++    run: Callable[..., bytes], ref: str, tree: str, entries: list
++) -> dict[str, tuple[int | None, int | None]]:
++    """Added and removed line counts of ``entries`` (None for a binary file), without any patch."""
++    out: dict[str, tuple[int | None, int | None]] = {}
++    for chunk in _chunks(entries, max_paths=MAX_DIFF_FILES):
++        data = run(
++            "diff-tree",
++            "-r",
++            "--numstat",
++            "-z",
++            "--no-renames",
++            ref,
++            tree,
++            "--",
++            *(f":(top,literal){e[5]}" for e in chunk),
++        )
++        for rec in git._text(data).split("\0"):
++            f = rec.lstrip("\n").split("\t", 2)
++            if len(f) == 3:
++                a, r = f[0], f[1]
++                ok = a.isdigit() and r.isdigit()
++                out[f[2]] = (int(a), int(r)) if ok else (None, None)
++    return out
+ 
+ 
+ def _build_diff(
+@@ -546,8 +598,21 @@ def _build_diff(
+     results_rel: str | None,
+     test_paths: frozenset[str],
+     artifacts: frozenset[str],
+-    commit_mode: bool,
++    filter_artifacts: bool,
+     notes: list[str],
++    head_tree: str | None = None,
++    recency: str = "uncommitted",
++    max_scan: int = MAX_SCAN,
++    scan_budget: int = SCAN_BUDGET,
++    per_file: int = change.PER_FILE,
++    test_reserve: float = change.TEST_RESERVE,
++    cap: int = MAX_DIFF,
+ ) -> _Diff:
+-    """The patch from ``ref`` to ``tree``, with every withholding rule applied."""
++    """The change from ``ref`` to ``tree``: every withholding rule, then ``change.fill``.
++
++    ``filter_artifacts`` leaves added run artifacts out (whenever ``ref`` is a base's tree).
++    Every file is ``recency`` (``uncommitted`` for a run against HEAD, ``committed`` for a
++    commit) unless ``head_tree`` is given: then a file also in the HEAD-to-``tree`` list is
++    ``uncommitted`` and the others ``committed``."""
++    cap = min(cap, MAX_DIFF)
+     spec = [f":(exclude,top,literal){results_rel}"] if results_rel else []
+diff --git a/src/doodlebug/scaffold.py b/src/doodlebug/scaffold.py
+index c7bd323..df54ee9 100644
+--- a/src/doodlebug/scaffold.py
++++ b/src/doodlebug/scaffold.py
+@@ -125,7 +125,8 @@ file name holds the key (a pull request, a branch or a commit) and the run id.
+ - Change a tag with `dbug tag RECORD TEST --as real|flaky|broken_base|infra|unknown`, not by
+   hand. A hand edit that breaks the format makes `dbug record` and `dbug tag` refuse the file.
+ - `changes/<sha256>.diff` files hold the change a run tested, stored only for a run with a failure
+-  (at most 64 KB, with deny-listed, oversized and secret-looking files withheld); commit them
++  (at most 64 KB, with deny-listed, oversized and secret-looking files withheld), and each has a
++  `changes/<sha256>.json` manifest beside it that lists every file of the change; commit them
+   with the records.
+ - Records and stored diffs hold file names and the text of uncommitted changes. In a public
+   repository they are public: check what you commit, and set `[results] diff = false` to store
+diff --git a/tests/recording.py b/tests/recording.py
+index 4e2056a..dd2a7fc 100644
+--- a/tests/recording.py
++++ b/tests/recording.py
+@@ -123,10 +123,13 @@ class Recorder:
+             self.repo = git.open_repo(self.root)
+             self.config = config_mod.load(self.root / config_mod.CONFIG_NAME)
+             directory = results.results_dir(self.repo, self.config, None)
++            target, source, _ = runstate.resolve_target(self.repo, self.config, None)
+             self.state = runstate.capture(
+                 self.repo,
+                 self.config,
+                 results_rel=results.rel_in_repo(self.repo, directory),
++                target=target,
++                target_source=source,
+                 diff=self.config.results_diff,
+                 captured="begin",
+             )
+diff --git a/tests/test_change.py b/tests/test_change.py
+new file mode 100644
+index 0000000..feaf008
+--- /dev/null
++++ b/tests/test_change.py
+@@ -0,0 +1,200 @@
++"""The stored change's fill, truncation and manifest (``doodlebug.change``): pure functions over
++parsed diff sections, plus one git-backed check that truncated diffs still apply. Secret-shaped
++strings are built by concatenation, never written out."""
++
++from __future__ import annotations
++
++import ast
++import json
++import os
++import random
++import subprocess
++from pathlib import Path
++
++import pytest
++
++from doodlebug import change, runstate
++from doodlebug.change import Entry, ManifestError, Unit
++from tests.conftest import git as git_
++
++HEX = "ab" * 32
++PAD = "p" * 30
++
++
++# --- builders ------------------------------------------------------------------------------------
++def head(path, mode=""):
++    top = f"diff --git a/{path} b/{path}\n{mode}"
++    return top + f"index 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n"
++
++
++def hunk(old_start, new_start, ops, tail=""):
++    """A hunk with correct counts; ``ops`` are full body lines (a marker starts with a backslash)"""
++    body = [o for o in ops if not o.startswith("\\")]
++    old = sum(not o.startswith("+") for o in body)
++    new = sum(not o.startswith("-") for o in body)
++    return "".join(
++        [f"@@ -{old_start},{old} +{new_start},{new} @@{tail}\n", *[o + "\n" for o in ops]]
++    )
++
++
++def mod(path, *hunks):
++    return head(path) + "".join(hunks)
++
++
++def new_file(path, lines, marker=False):
++    body = "".join(f"+{x}\n" for x in lines) + ("\\ No newline at end of file\n" if marker else "")
++    return (
++        f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n"
++        f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
++    )
++
++
++def deletion(path, lines):
++    body = "".join(f"-{x}\n" for x in lines)
++    return (
++        f"diff --git a/{path} b/{path}\ndeleted file mode 100644\nindex 1111111..0000000\n"
++        f"--- a/{path}\n+++ /dev/null\n@@ -1,{len(lines)} +0,0 @@\n{body}"
++    )
++
++
++def unit(path, sections, status="M", kind="source", recency="uncommitted"):
++    if isinstance(sections, str):
++        sections = (sections,)
++    return Unit(path, status, kind, recency, tuple(sections))
++
++
++def new_unit(path, n, kind="source", recency="uncommitted", width=20):
++    return unit(
++        path,
++        new_file(path, [f"{i:0{width}d}"[-width:] for i in range(n)]),
++        "A",
++        kind,
++        recency,
++    )
++
++
++def indivisible_unit(path, n, kind="source", recency="uncommitted"):
++    """Three context lines, ``n`` changed lines each way, three context lines."""
++    ops = [" c1", " c2", " c3"]
++    ops += [f"-old{i:04d}" for i in range(n)] + [f"+new{i:04d}" for i in range(n)]
++    ops += [" d1", " d2", " d3"]
++    return unit(path, mod(path, hunk(10, 10, ops)), "M", kind, recency)
++
++
++def by_path(filled):
++    """The kept bytes of each path in a fill's text."""
++    out = {}
++    if filled.text:
++        parts = filled.text.split("diff --git ")[1:]
++        for part in parts:
++            path = part.split("\n", 1)[0].split(" b/", 1)[1]
++            out[path] = out.get(path, 0) + len(("diff --git " + part).encode())
++    return out
++
++
++def kept(filled):
++    return {e.path: e.kept for e in filled.entries}
++
++
++def check_invariants(filled, units, cap, per_file):
++    assert filled.bytes <= cap
++    assert filled.files + filled.cut == len(list(units))
++    assert filled.truncated <= filled.files
++    assert all(b <= per_file for b in by_path(filled).values())
++
++
++# --- AC1: kinds ----------------------------------------------------------------------------------
++def test_kind_of_follows_the_rules():
++    tests = {"tests/test_a.py", "spec/a.js"}
++    assert change.kind_of("tests/test_a.py", tests) == "test"  # a source extension, still a test
++    assert change.kind_of("src/app.py", tests) == "source"
++    assert change.kind_of("web/Index.HTML", tests) == "source"
++    for p in ("README.md", "data.json", "Makefile", "a/b/config.yaml", "x."):
++        assert change.kind_of(p, tests) == "other", p
++    assert change.kind_of(".bashrc", tests) == "other"  # a dotfile has no extension
++    assert change.kind_of("pkg/.env.py", tests) == "source"
++    assert change.kind_of("a.d/Makefile", tests) == "other"
++
++
++def test_source_extensions_hold_the_required_list_and_exclude_prose_and_data():
++    need = (
++        ".py .pyi .js .mjs .cjs .jsx .ts .tsx .html .htm .css .scss .sass .less .vue .svelte "
++        ".go .rs .java .kt .kts .scala .c .h .cc .cpp .cxx .hpp .hh .cs .rb .php .swift .m .mm "
++        ".sql .sh .bash .zsh .ps1 .lua .pl .r .jl .ex .exs .erl .hs .ml .clj .dart .groovy .tf "
++        ".proto .graphql .j2 .jinja .jinja2 .tmpl .tpl .hbs .mustache .ejs .erb"
++    ).split()
++    assert set(need) <= change.SOURCE_EXTS
++    assert not {".md", ".json", ".yaml", ".yml", ".toml", ".txt", ".csv", ".xml", ".lock"} & (
++        change.SOURCE_EXTS
++    )
++    assert all(e == e.lower() and e.startswith(".") for e in change.SOURCE_EXTS)
++
++
++# --- AC2: line counts ----------------------------------------------------------------------------
++def counts(u):
++    p = change._parse_unit(u)
++    return p.added, p.removed
++
++
++def test_the_round_trip_of_a_parsed_section_is_byte_exact():
++    text = mod("a.py", hunk(1, 1, [" a", "-b", "+c", " d\r"], " def f():"), hunk(20, 20, ["+x"]))
++    sec = change._parse(text)
++    rebuilt = sec.head + "".join(h.text() for h in sec.hunks)
++    assert rebuilt == text and sec.kind == "mod"
++
++
++def test_counts_use_the_hunk_header_not_the_line_prefix():
++    # A removed line "-- x" renders as "--- x"; an added line "++ y" renders as "+++ y".
++    text = mod(
++        "a.sql",
++        hunk(1, 1, [" keep", "--- x", "-- gone", "+++ y", "+ok", "\\ No newline at end of file"]),
++    )
++    assert counts(unit("a.sql", text)) == (2, 2)
++
++
++def test_counts_over_all_sections_of_a_type_change():
++    t = unit("l", (deletion("l", ["a", "b"]), new_file("l", ["x", "y", "z"])), "T")
++    assert counts(t) == (3, 2)
++
++
++def test_counts_for_binary_mode_only_and_empty_files():
++    binary = (
++        "diff --git a/b.bin b/b.bin\nindex 1..2 100644\nBinary files a/b.bin and b/b.bin differ\n"
++    )
++    assert counts(unit("b.bin", binary)) == (None, None)
++    patch = "diff --git a/p.bin b/p.bin\nindex 1..2 100644\nGIT binary patch\nliteral 3\nKcmZ\n\n"
++    assert counts(unit("p.bin", patch)) == (None, None)
++    mode = "diff --git a/s b/s\nold mode 100644\nnew mode 100755\n"
++    assert counts(unit("s", mode)) == (0, 0)
++    empty = "diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n"
++    assert counts(unit("e", empty, "A")) == (0, 0)
++
++
++def test_the_empty_string_after_the_final_newline_is_not_a_line():
++    sec = change._parse(mod("a.py", hunk(1, 1, ["-a", "+b"])))
++    assert sec.lines == 2
++
++
++# --- AC3: tier order -----------------------------------------------------------------------------
++def test_tier_of_is_the_single_definition_of_the_order():
++    order = [
++        ("source", "uncommitted"),
++        ("source", "committed"),
++        ("test", "uncommitted"),
++        ("test", "committed"),
++        ("other", "uncommitted"),
++        ("other", "committed"),
++    ]
++    assert [change.tier_of(*kr) for kr in order] == [0, 1, 2, 3, 4, 5]
++    with pytest.raises(ValueError):
++        change.tier_of("source", "both")
++
++
++def test_units_fill_in_tier_order_then_by_path():
++    us = [
++        new_unit("z_other_c.md", 2, "other", "committed"),
++        new_unit("a_other_u.md", 2, "other", "uncommitted"),
++        new_unit("t_test_c.py", 2, "test", "committed"),
++        new_unit("b_test_u.py", 2, "test", "uncommitted"),
++        new_unit("s_src_c.py", 2, "source", "committed"),
++        new_unit("y_src_u.py", 2, "source", "uncommitted"),
+diff --git a/tests/test_recording.py b/tests/test_recording.py
+index 4becf2c..4fa9e86 100644
+--- a/tests/test_recording.py
++++ b/tests/test_recording.py
+@@ -38,7 +38,13 @@ def test_the_repository_config_and_ignore_rules():
+     assert cfg.results_dir == "test-records" and cfg.tests
+     assert not any(e.expensive for e in cfg.tests)
+     check = subprocess.run(
+-        ["git", "check-ignore", "test-records/x.json", "test-records/changes/x.diff"],
++        [
++            "git",
++            "check-ignore",
++            "test-records/x.json",
++            "test-records/changes/x.diff",
++            "test-records/changes/x.json",
++        ],
+         cwd=conftest.REPO_ROOT,
+     )
+     assert check.returncode == 1  # not ignored
+diff --git a/tests/test_results.py b/tests/test_results.py
+index cf03183..4f65b0e 100644
+--- a/tests/test_results.py
++++ b/tests/test_results.py
+@@ -14,7 +14,7 @@ from pathlib import Path
+ import pytest
+ 
+ from doodlebug import config as config_mod
+-from doodlebug import git, junit, mapping, results
++from doodlebug import git, junit, mapping, results, runstate
+ from doodlebug.discover import Discovery, FoundTest, Member
+ from doodlebug.errors import ConfigError, GitError, RecordError, UsageError
+ from doodlebug.results import Counts, Execution
+diff --git a/tests/test_runstate.py b/tests/test_runstate.py
+index 4ee692c..5ae8fce 100644
+--- a/tests/test_runstate.py
++++ b/tests/test_runstate.py
+@@ -16,7 +16,7 @@ from pathlib import Path
+ 
+ import pytest
+ 
+-from doodlebug import cli, git, results, runstate
++from doodlebug import change, cli, git, results, runstate
+ from doodlebug import config as config_mod
+ from doodlebug.errors import GitError, UsageError
+ from tests.conftest import commit as commit_
+@@ -539,11 +539,20 @@ def test_withheld_files_are_kept_out_and_never_named(proj, tmp_path, capsys):
+             "src/ok.py": "fine = 2\n",
+         },
+     )
+-    s = cap(proj)
++    s = cap(proj, max_scan=50000)  # a small limit, so the 70 KB file is over it
+     assert s.withheld == 5 and s.files == 1
++    assert s.withheld_by == {"name": 2, "size": 1, "secret": 2}
++    assert s.withheld_kinds == {"test": 0, "source": 2, "other": 3}
+     assert "fine = 2" in s.diff
+     names = ("src/app.py", "src/conf.py", "my_secret_notes", ".env", "blob_big_one")
+     assert not any(n in s.diff for n in names)
++    assert not any(n in s.manifest for n in names)
++    assert "src/ok.py" in s.manifest
++    # the same file under the real limit is no longer withheld: it is truncated, not named away
++    again = cap(proj)
++    assert again.withheld == 4 and again.withheld_by["size"] == 0
++    entry = _manifest(again)["blob_big_one.txt"]  # one 70 KB line: it cannot be divided, so cut
++    assert entry["kept"] in ("truncated", "cut") and again.cut >= 1
+     st = tmp_path / "w.json"
+     runstate.write_state(st, s)
+     code, d = cli_run(capsys, "record", junit_file(tmp_path), "--state", st, "--key", "pr:3",
+@@ -551,20 +560,20 @@ def test_withheld_files_are_kept_out_and_never_named(proj, tmp_path, capsys):
+     assert code == 0 and d["change"]["withheld"] == 5
+     everything = st.read_text() + Path(d["path"]).read_text()
+     everything += next((proj / REL / "changes").iterdir()).read_text()
+-    assert not any(n in everything for n in names)
++    assert not any(n in everything for n in names)  # the state file, the record and the diff
+ 
+ 
+-def test_code_files_come_before_tests_and_the_cap_cuts_tests_first(proj):
++def test_source_fills_first_and_the_test_reserve_keeps_a_test_file(proj):
+     write(
+         proj,
+         {
+             "src/z_code.py": "z = 1\n" + "# pad\n" * 3000,
+             "src/a_code.py": "a = 1\n" + "# pad\n" * 3000,
++            "tests/test_b.py": "def test_b(): pass\n" + "# pad\n" * 3000,
++            "tests/test_c.py": "def test_c(): pass\n" + "# pad\n" * 3000,
++            "src/m_code.py": "m = 1\n" + "# pad\n" * 3000,
+         },
+     )
+-    write(proj, {"tests/test_b.py": "def test_b(): pass\n" + "# pad\n" * 3000})
+-    write(proj, {"tests/test_c.py": "def test_c(): pass\n" + "# pad\n" * 3000})
+-    write(proj, {"src/m_code.py": "m = 1\n" + "# pad\n" * 3000})
+     s = cap(proj)
+     order = [
+         line[len("diff --git a/") :].split(" ")[0]
+@@ -573,18 +582,21 @@ def test_code_files_come_before_tests_and_the_cap_cuts_tests_first(proj):
+     ]
+     assert order[:3] == ["src/a_code.py", "src/m_code.py", "src/z_code.py"]
+     assert s.bytes <= 64 * 1024 and len(s.diff.encode()) == s.bytes
+-    assert s.cut == 2 and s.files == 3
+-    assert "tests/test_b.py" not in s.diff and "tests/test_c.py" not in s.diff
++    assert {"tests/test_b.py", "tests/test_c.py"} & set(order)  # the reserve keeps a test file
++    assert s.fill == "tiers-shares/1" and s.truncated >= 1
+ 
+ 
+-def test_tests_follow_code_when_all_fit(proj):
+-    write(proj, {"src/z.py": "z = 1\n", "tests/test_a.py": "def test_a(): assert 0\n"})
++def test_tier_order_when_everything_fits(proj):
++    write(
++        proj,
++        {"src/z.py": "z = 1\n", "tests/test_a.py": "def test_a(): assert 0\n", "notes.md": "hi\n"},
++    )
+     order = [
+         line.split(" ")[2][2:]
+         for line in cap(proj).diff.splitlines()
+         if line.startswith("diff --git")
+     ]
+-    assert order == ["src/z.py", "tests/test_a.py"]
++    assert order == ["src/z.py", "tests/test_a.py", "notes.md"]
+ 
+ 
+ def test_an_empty_diff_is_none(proj):
+@@ -600,6 +612,9 @@ def test_state_file_round_trip(proj, tmp_path):
+     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+     back, why = runstate.read_state(path)
+     assert why is None and back == s
++    assert back.manifest and back.fill == "tiers-shares/1" and back.target_source is None
++    t = runstate.write_state(tmp_path / "t.json", cap(proj, target="main"))
++    assert runstate.read_state(t)[0].target_source == "flag"
+     assert runstate.write_state(tmp_path / "s.json", s) == path  # atomic replace
+ 
+ 
+@@ -611,6 +626,18 @@ def _write_doc(path, doc):
+     Path(path).write_text(json.dumps(doc))
+ 
+ 
++def _set_manifest(doc, text):
++    doc["change"]["manifest"] = text
++    doc["change"]["manifest_hash"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
++
++
++def _remanifest(doc, edit):
++    m = json.loads(doc["change"]["manifest"])
++    edit(m)
++    text = json.dumps(m, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
++    _set_manifest(doc, text)
++
++
+ def test_tampered_state_files_are_refused(proj, tmp_path):
+     write(proj, {"src/app.py": "x = 2\n"})
+     path = runstate.write_state(tmp_path / "s.json", cap(proj))
+diff --git a/tests/test_summary.py b/tests/test_summary.py
+index 822eae1..1e39e1d 100644
+--- a/tests/test_summary.py
++++ b/tests/test_summary.py
+@@ -4,8 +4,10 @@ import hashlib
+ import json
+ import os
+ import time
++from dataclasses import replace
++from pathlib import Path
+ 
+-from doodlebug import results
++from doodlebug import results, runstate
+ from doodlebug.results import Attempt, Change, Counts, Entry, Outcome, Ran, Record, Run, State
+ 
+ A, B, C = "a" * 40, "b" * 40, "c" * 40
+@@ -288,10 +290,121 @@ def test_diff_health(tmp_path):
+         ch = Change(hashes[k], 1, 1, 0, 0, "head")
+         write(d, f"r{i}.json", rec(str(i), [attempt(1, A)], [], change=ch))
+     c = results.summarize(d)["changes"]
+-    assert c == {"files": 4, "bytes": c["bytes"], "missing": 1, "corrupt": 1, "unreferenced": 2}
++    assert {k: c[k] for k in ("files", "bytes", "missing", "corrupt", "unreferenced")} == {
++        "files": 4,
++        "bytes": c["bytes"],
++        "missing": 1,
++        "corrupt": 1,
++        "unreferenced": 2,
++    }
++    assert c["manifests"] == {"files": 0, "bytes": 0, "missing": 0, "corrupt": 0, "unreferenced": 0}
+     assert c["bytes"] == len(texts["a"]) + len(texts["d"]) + len(b"edited\n") + 1
+ 
+ 
++def _stored(d, tag, **kw):
++    """A change whose diff and manifest are on disk, valid and bound to each other."""
++    from doodlebug import change as change_mod
++
++    diff = f"diff {tag}\n".encode()
++    dh = hashlib.sha256(diff).hexdigest()
++    entry = change_mod.Entry(f"src/{tag}.py", "M", "source", "uncommitted", 1, 0, "whole")
++    man = change_mod.manifest_bytes([entry], dh)
++    mh = hashlib.sha256(man).hexdigest()
++    (d / "changes").mkdir(parents=True, exist_ok=True)
++    (d / "changes" / f"{dh}.diff").write_bytes(diff)
++    (d / "changes" / f"{mh}.json").write_bytes(man)
++    return _change(dh, mh, **kw), dh, mh
++
++
++def _change(dh, mh, *, fp="1" * 40, by=(0, 0, 0), kinds=(0, 0, 0), against="head"):
++    name, size, secret = by
++    return Change(
++        dh, 9, 1, name + size + secret, 0, against, fingerprint=fp, fill="tiers-shares/1",
++        manifest=mh, truncated=0, withheld_by={"name": name, "size": size, "secret": secret},
++        withheld_kinds=dict(zip(("source", "test", "other"), kinds, strict=True)),
++    )  # fmt: skip
++
++
++def test_manifest_health(tmp_path):
++    d = tmp_path / "res"
++    ok, _, mh_ok = _stored(d, "ok")
++    gone, _, mh_gone = _stored(d, "gone")
++    bad, _, mh_bad = _stored(d, "bad")
++    (d / "changes" / f"{mh_gone}.json").unlink()  # a manifest no file backs: missing
++    (d / "changes" / f"{mh_bad}.json").write_bytes(b"{}")  # not its hash: corrupt
++    (d / "changes" / ("a" * 64 + ".json")).write_bytes(b"{}")  # no record names it
++    (d / "changes" / "notes.txt").write_bytes(b"ignored")  # neither a diff nor a manifest
++    for i, c in enumerate((ok, gone, bad)):
++        write(d, f"r{i}.json", rec(str(i), [attempt(1, A)], [], change=c))
++    out = results.summarize(d)
++    m = out["changes"]["manifests"]
++    assert m == {"files": 3, "bytes": m["bytes"], "missing": 1, "corrupt": 1, "unreferenced": 1}
++    assert m["bytes"] == len(b"{}") * 2 + (d / "changes" / f"{mh_ok}.json").stat().st_size
++    assert out["changes"]["files"] == 3  # the diffs only
++    diff_bytes = sum(p.stat().st_size for p in (d / "changes").glob("*.diff"))
++    assert out["changes"]["bytes"] == diff_bytes
++    top = sum(p.stat().st_size for p in d.glob("*.json"))
++    assert out["files"] == len(list(d.glob("*.json"))) + 3 + 3
++    assert out["bytes"] == top + diff_bytes + m["bytes"]
++
++
++def test_a_manifest_naming_another_diff_is_corrupt(tmp_path):
++    d = tmp_path / "res"
++    c, dh, mh = _stored(d, "one")
++    other, odh, _ = _stored(d, "two")
++    write(d, "r.json", rec("1", [attempt(1, A)], [], change=replace(c, hash=odh, manifest=mh)))
++    assert results.summarize(d)["changes"]["manifests"]["corrupt"] == 1
++
++
++def test_a_cut_scan_leaves_manifests_unreferenced_unknown(tmp_path):
++    d = tmp_path / "res"
++    c, *_ = _stored(d, "one")
++    write(d, "r.json", rec("1", [attempt(1, A)], [], change=c))
++    (d / "bad.json").write_text("nope")
++    assert results.summarize(d)["changes"]["manifests"]["unreferenced"] is None
++    d2 = tmp_path / "res2"
++    for i in range(3):
++        write(d2, f"r{i}.json", rec(str(i), [attempt(1, A)], [], change=_stored(d2, str(i))[0]))
++    assert results.summarize(d2, max_files=2)["changes"]["manifests"]["unreferenced"] is None
++    assert results.summarize(d2)["changes"]["manifests"]["unreferenced"] == 0
++
++
++def test_withheld_counts_once_per_distinct_change_and_0_2_0_changes_are_apart(tmp_path):
++    d = tmp_path / "res"
++    one, *_ = _stored(d, "one", fp="1" * 40, by=(2, 1, 0), kinds=(1, 1, 1))
++    two, *_ = _stored(d, "two", fp="2" * 40, by=(0, 0, 3), kinds=(0, 2, 1))
++    write(d, "r0.json", rec("0", [attempt(1, A)], [], change=one))
++    write(d, "r1.json", rec("1", [attempt(1, A)], [], change=one))  # the same state: once
++    write(d, "r2.json", rec("2", [attempt(1, A)], [], change=two))
++    write(d, "r3.json", rec("3", [attempt(1, A)], [], change=replace(two, against="base")))
++    old = Change("c" * 64, 5, 1, 4, 0, "head")  # written by 0.2.0
++    write(d, "r4.json", rec("4", [attempt(1, A)], [], change=old))
++    write(d, "r5.json", rec("5", [attempt(1, A)], [], change=old))
++    write(d, "r6.json", rec("6", [attempt(1, A)], [], change=None))
++    c = results.summarize(d)["changes"]
++    assert c["withheld_by"] == {"name": 2, "size": 1, "secret": 6}  # one + two + two(base)
++    assert c["withheld_kinds"] == {"source": 1, "test": 5, "other": 3}
++    assert c["withheld_unknown"] == 8  # per record
++
++
++def test_a_shared_change_is_counted_once_in_the_manifest_files(tmp_path):
++    d = tmp_path / "res"
++    c, *_ = _stored(d, "one")
++    for i in range(2):
++        write(d, f"r{i}.json", rec(str(i), [attempt(1, A)], [], change=c))
++    m = results.summarize(d)["changes"]["manifests"]
++    assert (m["files"], m["missing"], m["corrupt"], m["unreferenced"]) == (1, 0, 0, 0)
++
++
++def test_empty_summary_has_the_new_keys():
++    c = results.empty_summary("x")["changes"]
++    assert c["manifests"] == {"files": 0, "bytes": 0, "missing": 0, "corrupt": 0, "unreferenced": 0}
++    assert c["withheld_by"] == {"name": 0, "size": 0, "secret": 0}
++    assert c["withheld_kinds"] == {"source": 0, "test": 0, "other": 0}
++    assert c["withheld_unknown"] == 0
++    assert results.summarize(Path("/nonexistent-dir-xyz"))["changes"] == c
++
++
+ def test_a_symlinked_diff_is_not_followed(tmp_path):
+     d = tmp_path / "res"
+     (d / "changes").mkdir(parents=True)
+@@ -308,8 +421,9 @@ def test_three_hundred_records_summarize_quickly(tmp_path):
+     d = tmp_path / "res"
+     ids = [f"tests/test_{i:04d}.py" for i in range(300)]
+     base = rec("0", [attempt(1, A, ids)], [entry(ids[0], (1, F), new=False)])
+-    for i in range(300):
+-        write(d, f"r{i:04d}.json", rec(str(i), base.attempts, base.tests))
++    for i in range(300):  # each with a stored diff and manifest, to be checked
++        c, *_ = _stored(d, str(i))
++        write(d, f"r{i:04d}.json", rec(str(i), base.attempts, base.tests, change=c))
+     times = []
+     for _ in range(3):
+         t = time.perf_counter()
+@@ -317,6 +431,7 @@ def test_three_hundred_records_summarize_quickly(tmp_path):
+         times.append(time.perf_counter() - t)
+     print("summarize 300 records:", [round(x, 2) for x in times], os.getloadavg())
+     assert out["records"] == 300 and min(times) < 0.6
++    assert out["changes"]["manifests"]["files"] == 300
+ 
+ 
+ # --- the attempt's state, written by record_run -----------------------------------------------
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 0877495..b95e82e 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -70,7 +70,7 @@ with the selecting pytest arguments (an allowlist, `tests/recording.py`) as `run
+ DOCTYPE; keep it that way, no ElementTree) and maps cases to test ids in `mapping.py`, over the
+ tested state's test set (the `--state` file's, else discovery at the working tree now, or at the
+ `--commit` tree when that is not HEAD); neither touches the cache or the model.
+-`src/doodlebug/runstate.py` (the tested state and the stored change) imports only `git`, `config`,
++`src/doodlebug/runstate.py` (the tested state and the stored change) imports only `git`, `change`, `config`,
+ `discover` and `errors`, never `results`, `mapping`, the engine, the pipeline, the cache or the
+ model. It **never writes to the project's index, refs, object store or working tree**: it works on
+ a copy of the index and a private object store in a temporary directory, with every git call
+diff --git a/README.md b/README.md
+index d1c842e..e6c40fc 100644
+--- a/README.md
++++ b/README.md
+@@ -151,7 +151,7 @@ dbug tag .doodlebug/results/pr-42-9001.json tests/e2e/test_cart.py --as flaky --
+ A record also keeps the **state** the run tested (a fingerprint of the working tree, uncommitted
+ and untracked files included, and whether it was dirty) and the **change** (a diff of that state
+ against the merge base with `--target`, or against HEAD, at most 64 KB, stored as
+-`<results dir>/changes/<sha256>.diff`, only for a run with a failure). `dbug begin --out-state FILE` captures both before the
++`<results dir>/changes/<sha256>.diff`, with its manifest `<sha256>.json` beside it listing every file of the change, only for a run with a failure). `dbug begin --out-state FILE` captures both before the
+ run, and `dbug record --state FILE` uses them, so a red-first test that is not committed yet maps
+ and is marked `new`; without `--state` the state is captured when `record` runs, and a note says
+ so. Capturing never writes into your `.git`. Nothing private goes into a stored diff: files with
+diff --git a/docs/interface.md b/docs/interface.md
+index d4323f6..242fa9a 100644
+--- a/docs/interface.md
++++ b/docs/interface.md
+@@ -317,7 +317,7 @@ diff (pass the same paths to `begin --junit`).
+ 
+ `dbug begin --out-state FILE [--target BRANCH] [--out DIR] [--junit PATH]...` captures the tested
+ state **before** the run, which can take half an hour while the tree changes, and writes **only**
+-the state file (`doodlebug.runstate/1`): the fingerprint, the commit and base, the discovered test
+-set (each test's `expensive` flag and member paths), and the change as a diff text with the
+-privacy rules below already applied. `dbug record --state FILE` then maps at the begin-time test
++the state file (`doodlebug.runstate/2`): the fingerprint, the commit and base, the discovered test
++set (each test's `expensive` flag and member paths), and the change as a diff text and its
++manifest, with the privacy rules below already applied. `dbug record --state FILE` then maps at the begin-time test
+ set (a test file deleted during the run still maps), compares the fingerprint again, and stores
+diff --git a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md
+index 8691162..0cd688b 100644
+--- a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md
++++ b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md
+@@ -1,6 +1,6 @@
+ # Flight: Usable stored changes
+ 
+-**Status**: ready
++**Status**: in-flight
+ **Mission**: [Learn from test runs](../../mission.md)
+ 
+ ## Contributing to Criteria
+@@ -134,6 +134,6 @@ Planning prose and data are always last, whatever their recency.
+ tiers 3 and 4, and source fills only the rest. Whatever tests leave unused goes back to source,
+ then to other. The owner chose this on 2026-12-18. A real agent's change includes its test
+ edits, and those carry identifiers that link to other tests. The reserve depends only on file
+-kinds, never on which tests failed (DD1). Leg 1's replay reports how the reserve was used.
++kinds, never on which tests failed (DD1). The `state-file-v2` replay reports how the reserve was used.
+ 
+ Within a tier:
+diff --git a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/01-fill-and-truncate.md b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/01-fill-and-truncate.md
+new file mode 100644
+index 0000000..03b7721
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/01-fill-and-truncate.md
+@@ -0,0 +1,18 @@
++# Leg: fill-and-truncate
++
++**Status**: landed
++**Flight**: [Usable stored changes](../flight.md)
++
++## Objective
++Add a new pure module, `src/doodlebug/change.py`, that holds DD2's fill and DD4's manifest
++model.
++- **Input:** a change's eligible files, each with its diff sections, status, kind and recency.
++- **Output:** the stored diff's text, and one manifest entry per file.
++
++Files are filled by tier with a test reserve and equal shares. Each file is kept whole,
++truncated to a prefix that is still a valid patch, or cut. The manifest has a deterministic
++serialisation, a cap and a strict parser. Nothing calls the module yet: the `state-v2` leg wires
++it into `runstate`.
++
++## Context
++- **Flight design decisions implemented here:**
+diff --git a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/02-withhold-and-fill.md b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/02-withhold-and-fill.md
+new file mode 100644
+index 0000000..1930d44
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/02-withhold-and-fill.md
+@@ -0,0 +1,19 @@
++# Leg: withhold-and-fill
++
++**Status**: landed
++**Flight**: [Usable stored changes](../flight.md)
++
++## Objective
++`capture` and `for_commit` build the stored change with Leg 1's `change.py`:
++- files are withheld by DD3's rules, with counts by reason and by kind;
++- a scan budget bounds what is read;
++- every eligible file gets a kind and a recency;
++- the fill replaces `_finish`;
++- `RunState` carries the manifest.
++
++The state file is unchanged in this leg: the `state-file-v2` leg writes and validates the new
++fields.
++
++## Context
++- **Split from `state-v2`** after its design review (see the flight log). This leg is that
++  leg's AC1–AC9, plus the tests and docs they need. The `state-file-v2` leg takes the state file,
+diff --git a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/03-state-file-v2.md b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/03-state-file-v2.md
+new file mode 100644
+index 0000000..6be94d3
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/03-state-file-v2.md
+@@ -0,0 +1,21 @@
++# Leg: state-file-v2
++
++**Status**: landed
++**Flight**: [Usable stored changes](../flight.md)
++
++## Objective
++The state file becomes `doodlebug.runstate/2`:
++- it carries the manifest, the new counts and `target_source`;
++- `read_state` validates them strictly;
++- `check_state` rechecks the manifest with the diff;
++- `begin`'s summary shows them.
++
++The leg ends with the replay of real output at the-one's `0e4dfa06`, the first fitness
++checkpoint.
++
++## Context
++- **Split from `state-v2`** after its design review (see the flight log). It is that leg's AC10–AC13
++  and AC17–AC19.
++- **Flight design decisions implemented here:**
++  - DD4's state-file part;
++  - DD5's `target_source` in the state file. Today a target comes only from `--target`, so it
+diff --git a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/04-records-and-status.md b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/04-records-and-status.md
+new file mode 100644
+index 0000000..7ae5553
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/04-records-and-status.md
+@@ -0,0 +1,21 @@
++# Leg: records-and-status
++
++**Status**: landed
++**Flight**: [Usable stored changes](../flight.md)
++
++## Objective
++A failing run's record stores its manifest beside its diff, as `changes/<sha256>.json`.
++- **The record's `change`** gains typed, optional fields: `manifest`, `truncated`,
++  `withheld_by`, `withheld_kinds`, `fingerprint` (DD6) and `fill`. They are validated strictly,
++  and doodlebug 0.2.0 can still read them.
++- **`dbug status`** counts manifests and withheld files.
++- **The docs** describe the new stored change.
++
++The leg also carries one fix from `withhold-and-fill`: a clean tree that has a base is all
++`committed`.
++
++## Context
++- **Flight design decisions implemented here:**
++  - DD4's record and status parts;
++  - DD6.
++
+diff --git a/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/05-default-target.md b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/05-default-target.md
+new file mode 100644
+index 0000000..f276aa2
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/05-default-target.md
+@@ -0,0 +1,19 @@
++# Leg: default-target
++
++**Status**: in-flight
++**Flight**: [Usable stored changes](../flight.md)
++
++## Objective
++Local runs diff against the merge base with the project's target branch without anyone passing
++`--target`. One library function, `resolve_target`, decides the target, first match winning:
++1. `--target`;
++2. `[results] target` in `doodlebug.toml`;
++3. the branch `origin/HEAD` points to;
++4. none.
++
++Every caller uses it, and the record says where its target came from. `base_of` takes the
++nearer of the remote and local merge bases.
++
++## Context
++- **Flight design decision implemented here:** DD5, whole. Read it in `../flight.md`, which has
++  every rule: the order, inference, the nearer base, "with a state, the state decides", the

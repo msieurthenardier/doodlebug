@@ -105,8 +105,21 @@ def run(
     ``env`` may set only ``GIT_INDEX_FILE``, ``GIT_OBJECT_DIRECTORY`` and
     ``GIT_ALTERNATE_OBJECT_DIRECTORIES`` (a ValueError otherwise); it is applied after the
     stripped environment. ``timeout`` (seconds) kills git and every process it started, and
-    raises GitError. An OSError starting git (an argument list too long, say) is a GitError.
+    raises GitError. An OSError starting git (an argument list too long, say) is a
+    GitError.
     """
+    return _run_status(root, *args, input=input, ok=ok, env=env, timeout=timeout)[0]
+
+
+def _run_status(
+    root: Path | str,
+    *args: str,
+    input: bytes | None = None,
+    ok: tuple[int, ...] = (0,),
+    env: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+) -> tuple[bytes, int]:
+    """:func:`run`'s body: stdout and the exit status of a run that exited with one of ``ok``."""
     extra = dict(env or {})
     if bad := sorted(k for k in extra if k not in ALLOWED_ENV):
         raise ValueError(f"git.run may not set {', '.join(bad)}")
@@ -135,7 +148,7 @@ def run(
         proc.communicate()
         raise
     if proc.returncode in ok:
-        return stdout
+        return stdout, proc.returncode
     err = _text(stderr).strip()
     last = err.splitlines()[-1] if err else "no message"
     if any(h in err.lower() for h in _MISSING_HINTS):
@@ -195,6 +208,37 @@ def current_branch(repo: Repo) -> str | None:
     return out or None
 
 
+_NAME_CONTROL = re.compile(r"[\x00-\x20\x7f]")
+MAX_BRANCH_NAME = 200  # the state's and the record's cap on a target
+
+
+def branch_name_problem(name: str) -> str | None:
+    """Why ``name`` is not an acceptable (non-null) target branch name, or None when it is."""
+    if not name:
+        return "target must be a non-empty string or null"
+    if name.startswith("-"):
+        return "target must not start with `-`"
+    if any(c in name for c in "\n\r\0:^~") or ".." in name or _NAME_CONTROL.search(name):
+        return "target must be a branch name: no control characters, `..`, `:`, `^` or `~`"
+    if len(name) > MAX_BRANCH_NAME:
+        return f"target must be at most {MAX_BRANCH_NAME} characters"
+    return None
+
+
+def origin_head(repo: Repo) -> str | None:
+    """The branch ``refs/remotes/origin/HEAD`` points to (``origin/`` stripped), or None when
+    there is no such ref, it points elsewhere, or the name is not an acceptable branch name."""
+    out = _text(
+        run(repo.root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", ok=(0, 1))
+    ).strip()
+    if not out.startswith("origin/"):
+        return None
+    name = out[len("origin/") :]
+    if not name or branch_name_problem(name):
+        return None
+    return name
+
+
 def resolve_commit(repo: Repo, rev: str) -> str:
     """The full commit id of a commit or tag (peeled); a tree, blob or unknown revision is a
     GitError, and one that reads as an option or holds a newline or NUL is a UsageError."""
@@ -226,6 +270,11 @@ def merge_base(repo: Repo, a: str, b: str) -> str | None:
     or None when they share no history."""
     out = _text(run(repo.root, "merge-base", a, b, ok=(0, 1))).strip()
     return out or None
+
+
+def is_ancestor(repo: Repo, a: str, b: str) -> bool:
+    """Whether commit ``a`` is an ancestor of (or equal to) commit ``b``."""
+    return _run_status(repo.root, "merge-base", "--is-ancestor", a, b, ok=(0, 1))[1] == 0
 
 
 def is_ignored(repo: Repo, path: str) -> bool:

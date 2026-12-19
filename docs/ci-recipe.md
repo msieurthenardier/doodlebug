@@ -142,6 +142,8 @@ jobs:
             --commit "$HEAD_SHA" \
             --tested-commit "$MERGE_SHA" \
             --target "$BASE_REF"
+          # --target is explicit, so it wins over [results] target and over origin/HEAD
+          # (which a shallow or detached CI checkout may not have).
           # CI sets CI=true, so the record's run.label is "ci" without a flag; --label overrides it
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -170,7 +172,9 @@ Notes on the example:
 - **The state and the change.** There is no working tree to read in this job: `--commit` names
   the pull request head, which is not the checked-out merge commit, so `record` takes that
   commit's tree as the fingerprint (`state.captured: "commit"`, not dirty) and stores the diff
-  `base..commit`, where the base is the merge base with `--target` (`fetch-depth: 0` makes it
+  `base..commit`, where the base is the merge base with the target (`--target`, else
+  `[results] target`, else `origin/HEAD`'s branch; the recipe passes `--target`, which wins;
+  `fetch-depth: 0` makes it
   resolvable; without a base the change is empty and a note says so). It also writes the diff to
   `<results dir>/changes/<sha256>.diff`, at most 64 KB, with the privacy rules in
   [interface.md](interface.md) (a deny list, a size limit and a secret scan; a withheld file is

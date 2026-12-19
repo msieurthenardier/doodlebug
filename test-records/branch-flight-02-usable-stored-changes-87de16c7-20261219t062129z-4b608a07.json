@@ -1,0 +1,64 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.2.0",
+  "key": {
+    "branch": "flight/02-usable-stored-changes"
+  },
+  "run": {
+    "id": "20261219t062129z-4b608a07",
+    "url": null,
+    "label": null,
+    "selection": [
+      "-m",
+      "not slow",
+      "-x"
+    ]
+  },
+  "commit": "a423751a739d4589427a9d0619ca8c1acd75c97f",
+  "tree": "6d5fcac4383e6c0e46ca2e0aa99131086f265c33",
+  "target": null,
+  "base": null,
+  "created": "2026-12-19T06:21:29Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 713,
+        "passed": 713,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 19,
+        "hash": "531786a0389ef25f72c705c2679d90a73807ec1bc3b8e205248914efce1de68e",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_semantic.py"
+        ]
+      },
+      "fingerprint": "5628100249796b340c6cafc9518a26178c598fbc",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "5628100249796b340c6cafc9518a26178c598fbc",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null
+}

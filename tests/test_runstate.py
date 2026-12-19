@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from doodlebug import cli, git, results, runstate
+from doodlebug import change, cli, git, results, runstate
 from doodlebug import config as config_mod
 from doodlebug.errors import GitError, UsageError
 from tests.conftest import commit as commit_
@@ -539,11 +539,20 @@ def test_withheld_files_are_kept_out_and_never_named(proj, tmp_path, capsys):
             "src/ok.py": "fine = 2\n",
         },
     )
-    s = cap(proj)
+    s = cap(proj, max_scan=50000)  # a small limit, so the 70 KB file is over it
     assert s.withheld == 5 and s.files == 1
+    assert s.withheld_by == {"name": 2, "size": 1, "secret": 2}
+    assert s.withheld_kinds == {"test": 0, "source": 2, "other": 3}
     assert "fine = 2" in s.diff
     names = ("src/app.py", "src/conf.py", "my_secret_notes", ".env", "blob_big_one")
     assert not any(n in s.diff for n in names)
+    assert not any(n in s.manifest for n in names)
+    assert "src/ok.py" in s.manifest
+    # the same file under the real limit is no longer withheld: it is truncated, not named away
+    again = cap(proj)
+    assert again.withheld == 4 and again.withheld_by["size"] == 0
+    entry = _manifest(again)["blob_big_one.txt"]  # one 70 KB line: it cannot be divided, so cut
+    assert entry["kept"] in ("truncated", "cut") and again.cut >= 1
     st = tmp_path / "w.json"
     runstate.write_state(st, s)
     code, d = cli_run(capsys, "record", junit_file(tmp_path), "--state", st, "--key", "pr:3",
@@ -551,20 +560,20 @@ def test_withheld_files_are_kept_out_and_never_named(proj, tmp_path, capsys):
     assert code == 0 and d["change"]["withheld"] == 5
     everything = st.read_text() + Path(d["path"]).read_text()
     everything += next((proj / REL / "changes").iterdir()).read_text()
-    assert not any(n in everything for n in names)
+    assert not any(n in everything for n in names)  # the state file, the record and the diff
 
 
-def test_code_files_come_before_tests_and_the_cap_cuts_tests_first(proj):
+def test_source_fills_first_and_the_test_reserve_keeps_a_test_file(proj):
     write(
         proj,
         {
             "src/z_code.py": "z = 1\n" + "# pad\n" * 3000,
             "src/a_code.py": "a = 1\n" + "# pad\n" * 3000,
+            "tests/test_b.py": "def test_b(): pass\n" + "# pad\n" * 3000,
+            "tests/test_c.py": "def test_c(): pass\n" + "# pad\n" * 3000,
+            "src/m_code.py": "m = 1\n" + "# pad\n" * 3000,
         },
     )
-    write(proj, {"tests/test_b.py": "def test_b(): pass\n" + "# pad\n" * 3000})
-    write(proj, {"tests/test_c.py": "def test_c(): pass\n" + "# pad\n" * 3000})
-    write(proj, {"src/m_code.py": "m = 1\n" + "# pad\n" * 3000})
     s = cap(proj)
     order = [
         line[len("diff --git a/") :].split(" ")[0]
@@ -573,18 +582,21 @@ def test_code_files_come_before_tests_and_the_cap_cuts_tests_first(proj):
     ]
     assert order[:3] == ["src/a_code.py", "src/m_code.py", "src/z_code.py"]
     assert s.bytes <= 64 * 1024 and len(s.diff.encode()) == s.bytes
-    assert s.cut == 2 and s.files == 3
-    assert "tests/test_b.py" not in s.diff and "tests/test_c.py" not in s.diff
+    assert {"tests/test_b.py", "tests/test_c.py"} & set(order)  # the reserve keeps a test file
+    assert s.fill == "tiers-shares/1" and s.truncated >= 1
 
 
-def test_tests_follow_code_when_all_fit(proj):
-    write(proj, {"src/z.py": "z = 1\n", "tests/test_a.py": "def test_a(): assert 0\n"})
+def test_tier_order_when_everything_fits(proj):
+    write(
+        proj,
+        {"src/z.py": "z = 1\n", "tests/test_a.py": "def test_a(): assert 0\n", "notes.md": "hi\n"},
+    )
     order = [
         line.split(" ")[2][2:]
         for line in cap(proj).diff.splitlines()
         if line.startswith("diff --git")
     ]
-    assert order == ["src/z.py", "tests/test_a.py"]
+    assert order == ["src/z.py", "tests/test_a.py", "notes.md"]
 
 
 def test_an_empty_diff_is_none(proj):
@@ -600,6 +612,9 @@ def test_state_file_round_trip(proj, tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     back, why = runstate.read_state(path)
     assert why is None and back == s
+    assert back.manifest and back.fill == "tiers-shares/1" and back.target_source is None
+    t = runstate.write_state(tmp_path / "t.json", cap(proj, target="main"))
+    assert runstate.read_state(t)[0].target_source == "flag"
     assert runstate.write_state(tmp_path / "s.json", s) == path  # atomic replace
 
 
@@ -609,6 +624,18 @@ def _doc(path):
 
 def _write_doc(path, doc):
     Path(path).write_text(json.dumps(doc))
+
+
+def _set_manifest(doc, text):
+    doc["change"]["manifest"] = text
+    doc["change"]["manifest_hash"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _remanifest(doc, edit):
+    m = json.loads(doc["change"]["manifest"])
+    edit(m)
+    text = json.dumps(m, sort_keys=True, ensure_ascii=True, separators=(",", ":")) + "\n"
+    _set_manifest(doc, text)
 
 
 def test_tampered_state_files_are_refused(proj, tmp_path):
@@ -627,7 +654,55 @@ def test_tampered_state_files_are_refused(proj, tmp_path):
     assert state is None and "hash" in why
     for edit, text in (
         (lambda d: d.update(extra=1), "unknown keys"),
-        (lambda d: d.update(schema="doodlebug.runstate/2"), "not a"),
+        (lambda d: d.update(schema="doodlebug.runstate/1"), "not a doodlebug.runstate/2 file"),
+        (lambda d: d.update(schema="doodlebug.runstate/3"), "not a"),
+        (lambda d: d.update(target_source="flag"), "target_source"),
+        (lambda d: d.pop("target_source"), "unknown keys"),
+        (lambda d: d["change"].pop("manifest"), "bad `change`"),
+        (lambda d: d["change"].update(manifest=None), "without its manifest"),
+        (lambda d: d["change"].update(manifest_hash=None), "without its manifest"),
+        (lambda d: d["change"].update(manifest_hash="0" * 64), "does not match its hash"),
+        (lambda d: d["change"].update(manifest=d["change"]["manifest"] + " "), "hash"),
+        (lambda d: d["change"].update(fill="path-order/1"), "fill"),
+        (lambda d: d["change"].update(fill=None), "fill"),
+        (lambda d: d["change"].update(truncated=1), "`truncated` does not match"),
+        (lambda d: d["change"].update(truncated=-1), "truncated"),
+        (lambda d: d["change"].update(withheld_by=None), "withheld_by"),
+        (lambda d: d["change"]["withheld_by"].update(extra=0), "withheld_by"),
+        (lambda d: d["change"]["withheld_by"].update(name=1), "does not sum"),
+        (lambda d: d["change"]["withheld_by"].update(name=True), "withheld_by"),
+        (lambda d: d["change"]["withheld_kinds"].update(source=-1), "withheld_kinds"),
+        (lambda d: d["change"]["withheld_kinds"].pop("test"), "withheld_kinds"),
+        (lambda d: d["change"]["withheld_kinds"].update(test=2), "does not sum"),
+        (lambda d: d["change"].update(cut=3), "counts do not match"),
+        (lambda d: _remanifest(d, lambda m: m.update(unlisted=4)), "counts do not match"),
+        (lambda d: _remanifest(d, lambda m: m.update(diff="0" * 64)), "different diff"),
+        (lambda d: _remanifest(d, lambda m: m.update(fill="x")), "wrong fill"),
+        (lambda d: _remanifest(d, lambda m: m.update(entries=[])), "does not match the diff"),
+        (lambda d: _remanifest(d, lambda m: m["entries"][0].update(path=".env")), "not allowed"),
+        (
+            lambda d: _remanifest(d, lambda m: m["entries"][0].update(path="AKIA" + "A" * 16)),
+            "not allowed",
+        ),
+        (lambda d: _remanifest(d, lambda m: m["entries"][0].update(path="../x")), "path"),
+        (
+            lambda d: _remanifest(
+                d, lambda m: m["entries"][0].update(kept="truncated", kept_lines=1)
+            ),
+            "`truncated` does not match",
+        ),
+        (
+            lambda d: _remanifest(d, lambda m: m["entries"].append(m["entries"][0])),
+            "strictly after",
+        ),
+        (lambda d: _remanifest(d, lambda m: m["entries"][0].update(kept="cut")), "does not match"),
+        (lambda d: _set_manifest(d, " " * (change.MAX_MANIFEST + 1)), "over the size cap"),
+        (lambda d: _set_manifest(d, "caf\u00e9"), "not ASCII"),
+        (lambda d: _set_manifest(d, "not json"), "refused"),
+        (
+            lambda d: d["change"].update(diff=None, hash=None, bytes=0, files=0),
+            "an empty change has a manifest",
+        ),
         (lambda d: d.update(fingerprint="zz"), "fingerprint"),
         (lambda d: d["tests"].update({"../x": {"expensive": True, "members": ["a"]}}), "relative"),
         (lambda d: d["tests"].update({"/abs": {"expensive": True, "members": ["a"]}}), "relative"),
@@ -639,6 +714,20 @@ def test_tampered_state_files_are_refused(proj, tmp_path):
     ):
         state, why = tampered(edit)
         assert state is None and text in why, (text, why)
+    # a state with a target needs a source, and only one of the three
+    withtarget = _doc(runstate.write_state(tmp_path / "w.json", cap(proj, target="main")))
+    assert withtarget["target_source"] == "flag"
+    for value in (None, "guess", 1):
+        doc = json.loads(json.dumps(withtarget))
+        doc["target_source"] = value
+        _write_doc(tmp_path / "t.json", doc)
+        state, why = runstate.read_state(tmp_path / "t.json")
+        assert state is None and "target_source" in why
+    for value in ("config", "inferred"):
+        doc = json.loads(json.dumps(withtarget))
+        doc["target_source"] = value
+        _write_doc(tmp_path / "t.json", doc)
+        assert runstate.read_state(tmp_path / "t.json")[0].target_source == value
 
 
 def test_bad_state_files_never_raise(tmp_path):
@@ -712,28 +801,84 @@ def test_record_cli_complete_label_and_selection(proj, tmp_path, capsys, monkeyp
     assert (rec.run.label, rec.run.selection) == ("runner", ("-k",))
 
 
+def _forge(s, extra_diff, extra_entries, unlisted_extra=0, drop_original=False):
+    """A consistent state (diff, manifest, counts) that also carries `extra_diff`'s files."""
+    base = "" if drop_original else s.diff
+    text = base + extra_diff
+    raw = text.encode()
+    h = hashlib.sha256(raw).hexdigest()
+    old = change.parse_manifest(s.manifest.encode(), s.diff_hash, lambda p: True)
+    entries = [*(() if drop_original else old.entries), *extra_entries]
+    mbytes = change.manifest_bytes(entries, h, unlisted_extra=unlisted_extra)
+    return replace(
+        s,
+        diff=text,
+        diff_hash=h,
+        bytes=len(raw),
+        files=s.files * (not drop_original) + len(extra_entries),
+        manifest=mbytes.decode(),
+        manifest_hash=hashlib.sha256(mbytes).hexdigest(),
+    )
+
+
+EVIL = (
+    "diff --git a/my secret notes.txt b/my secret notes.txt\n"
+    "new file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/my secret notes.txt\n"
+    "@@ -0,0 +1 @@\n+hello\n"
+)
+LEAKY = (
+    "diff --git a/conf.txt b/conf.txt\n"
+    "new file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/conf.txt\n"
+    "@@ -0,0 +1 @@\n+" + "AKIA" + "A" * 16 + "\n"
+)
+
+
 def test_a_file_withheld_only_at_record_time_is_dropped_from_a_tampered_state(proj):
     write(
         proj, {"src/app.py": "x = 2\n", "my notes.txt": "a note\n", "dir with space/id_rsa": "k\n"}
     )
     s = cap(proj)
     assert s.files == 2 and s.withheld == 1  # id_rsa is denied at capture
-    # a hand-edited state that carries a denied file with a space in its name
-    evil = s.diff + (
-        "diff --git a/my secret notes.txt b/my secret notes.txt\n"
-        "new file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/my secret notes.txt\n"
-        "@@ -0,0 +1 @@\n+hello\n"
-    )
-    raw = evil.encode()
-    forged = replace(
-        s, diff=evil, diff_hash=hashlib.sha256(raw).hexdigest(), bytes=len(raw), files=s.files + 1
-    )
+    # a hand-edited state that carries a denied file with a space in its name, and a manifest
+    # that lists it, with 3 files already unlisted
+    entry = change.Entry("my secret notes.txt", "A", "other", "uncommitted", 1, 0, "whole")
+    forged = _forge(s, EVIL, [entry], unlisted_extra=3)
+    leak = _forge(s, LEAKY, [change.Entry("conf.txt", "A", "other", "uncommitted", 1, 0, "whole")])
+    both = _forge(leak, EVIL, [entry])
     back, notes = runstate.check_state(open_(proj), forged)
     assert back is not None and "my secret notes" not in back.diff
     assert back.withheld == s.withheld + 1 and back.files == s.files
     assert any("withheld at record" in n for n in notes)
+    assert back.withheld_by["name"] == s.withheld_by["name"] + 1
+    assert back.withheld_kinds["other"] == s.withheld_kinds["other"] + 1
+    assert sum(back.withheld_by.values()) == back.withheld == sum(back.withheld_kinds.values())
+    # the manifest names the new diff, drops the entry and keeps the unlisted count
+    m = change.parse_manifest(back.manifest.encode(), back.diff_hash, lambda p: True)
+    assert [e.path for e in m.entries] == sorted(_manifest(s)) and m.unlisted == 3
+    assert back.manifest_hash == hashlib.sha256(back.manifest.encode()).hexdigest()
+    assert back.diff_hash == hashlib.sha256(back.diff.encode()).hexdigest() != forged.diff_hash
+    assert back.bytes == len(back.diff.encode()) and back.truncated == 0
+    # a secret in the content is dropped with reason `secret`
+    got, _ = runstate.check_state(open_(proj), leak)
+    assert got.withheld_by["secret"] == s.withheld_by["secret"] + 1 and "conf.txt" not in got.diff
+    assert "conf.txt" not in got.manifest and got.files == s.files
+    twice, _ = runstate.check_state(open_(proj), both)
+    assert twice.withheld == s.withheld + 2 and twice.diff == s.diff
+    # nothing left kept: the diff and the manifest both go, the cut count stays
+    only = _forge(s, EVIL, [entry], drop_original=True)
+    only = replace(only, cut=2, truncated=0)
+    gone, _ = runstate.check_state(open_(proj), only)
+    assert (gone.diff, gone.diff_hash, gone.manifest, gone.manifest_hash, gone.fill) == (None,) * 5
+    assert (gone.bytes, gone.files, gone.truncated, gone.cut) == (0, 0, 0, 2)
+    assert gone.withheld == s.withheld + 1
+    # a manifest that does not match the diff, or is missing, is not trusted
+    assert runstate.check_state(open_(proj), replace(forged, manifest=None))[0] is None
+    stale = replace(forged, manifest=s.manifest, manifest_hash=s.manifest_hash)
+    assert runstate.check_state(open_(proj), stale)[0] is None
     unparseable = replace(forged, diff="diff --git nonsense\n", files=1)
     assert runstate.check_state(open_(proj), unparseable)[0] is None
+    # an untouched state comes back as it was
+    assert runstate.check_state(open_(proj), s)[0] == s
 
 
 def test_a_header_with_a_quoted_name_parses(proj):
@@ -765,23 +910,65 @@ def test_store_and_read_change(proj, tmp_path):
     write(proj, {"src/app.py": "x = 2\n"})
     s = cap(proj)
     d = tmp_path / "res"
-    h = runstate.store_change(d, s)
-    assert (
-        h == s.diff_hash
-        and hashlib.sha256((d / "changes" / f"{h}.diff").read_bytes()).hexdigest() == h
-    )
+    h, m = runstate.store_change(d, s)
+    assert (h, m) == (s.diff_hash, s.manifest_hash)
+    assert hashlib.sha256((d / "changes" / f"{h}.diff").read_bytes()).hexdigest() == h
+    assert hashlib.sha256((d / "changes" / f"{m}.json").read_bytes()).hexdigest() == m
+    assert (d / "changes" / f"{m}.json").stat().st_mode & 0o777 == 0o644
     assert runstate.read_change(d, h) == (s.diff, None)
+    man, why = runstate.read_manifest(d, m, h)
+    assert why is None and [e.path for e in man.entries] == ["src/app.py"]
     first = (d / "changes" / f"{h}.diff").stat().st_ino
-    assert runstate.store_change(d, s) == h and (d / "changes" / f"{h}.diff").stat().st_ino == first
+    mfirst = (d / "changes" / f"{m}.json").stat().st_ino
+    assert runstate.store_change(d, s) == (h, m)
+    assert (d / "changes" / f"{h}.diff").stat().st_ino == first
+    assert (d / "changes" / f"{m}.json").stat().st_ino == mfirst  # written only once
     (d / "changes" / f"{h}.diff").write_text("tampered")
     assert runstate.read_change(d, h) == (None, "corrupt")
-    assert runstate.store_change(d, s) == h  # a corrupt file is replaced
+    assert runstate.store_change(d, s) == (h, m)  # a corrupt diff is replaced, the manifest stays
     assert runstate.read_change(d, h) == (s.diff, None)
+    assert (d / "changes" / f"{m}.json").stat().st_ino == mfirst
+    (d / "changes" / f"{h}.diff").unlink()
+    assert runstate.store_change(d, s) == (h, m) and runstate.read_change(d, h) == (s.diff, None)
     assert runstate.read_change(d, "f" * 64) == (None, "absent")
     assert runstate.read_change(d, "../x") == (None, "absent")
     (d / "changes" / f"{'e' * 64}.diff").mkdir()
     assert runstate.read_change(d, "e" * 64) == (None, "unreadable")
     assert runstate.store_change(d, cap(make_repo(tmp_path, "empty2"))) is None
+
+
+def test_read_manifest_reasons(proj, tmp_path):
+    write(proj, {"src/app.py": "x = 2\n"})
+    s = cap(proj)
+    d = tmp_path / "res"
+    h, m = runstate.store_change(d, s)
+    path = d / "changes" / f"{m}.json"
+    assert runstate.read_manifest(d, "f" * 64, h) == (None, "absent")
+    assert runstate.read_manifest(d, "../x", h) == (None, "absent")
+    assert runstate.read_manifest(d, m, "0" * 64) == (None, "corrupt")  # another diff
+    path.write_bytes(path.read_bytes() + b" ")
+    assert runstate.read_manifest(d, m, h) == (None, "corrupt")  # not its hash
+    big = b" " * (change.MAX_MANIFEST + 1)
+    other = d / "changes" / f"{hashlib.sha256(big).hexdigest()}.json"
+    other.write_bytes(big)
+    assert runstate.read_manifest(d, hashlib.sha256(big).hexdigest(), h) == (None, "corrupt")
+    junk = b'{"schema": 1}'
+    jpath = d / "changes" / f"{hashlib.sha256(junk).hexdigest()}.json"
+    jpath.write_bytes(junk)
+    assert runstate.read_manifest(d, hashlib.sha256(junk).hexdigest(), h) == (None, "corrupt")
+    (d / "changes" / f"{'e' * 64}.json").mkdir()
+    assert runstate.read_manifest(d, "e" * 64, h) == (None, "unreadable")
+
+
+def test_store_change_refuses_half_a_change(proj, tmp_path):
+    write(proj, {"src/app.py": "x = 2\n"})
+    s = cap(proj)
+    d = tmp_path / "res"
+    with pytest.raises(UsageError, match="no manifest"):
+        runstate.store_change(d, replace(s, manifest=None, manifest_hash=None))
+    with pytest.raises(UsageError, match="manifest does not match"):
+        runstate.store_change(d, replace(s, manifest_hash="0" * 64))
+    assert not (d / "changes").exists()  # nothing was stored
 
 
 # --- dbug begin and record --state --------------------------------------------------------------
@@ -792,7 +979,11 @@ def test_begin_summary_and_refusal_inside_the_tree(proj, tmp_path, capsys):
     assert set(d) == {"path", "fingerprint", "dirty", "captured", "against", "tests", "change",
                       "seconds", "notes"}  # fmt: skip
     assert d["dirty"] is True and d["tests"] == 2 and d["change"]["files"] == 1
-    assert set(d["change"]) == {"bytes", "files", "withheld", "cut"}
+    assert set(d["change"]) == {"bytes", "files", "withheld", "cut", "truncated", "withheld_by",
+                                "withheld_kinds", "manifest_bytes"}  # fmt: skip
+    assert d["change"]["manifest_bytes"] == len(_doc(st)["change"]["manifest"])
+    assert d["change"]["withheld_by"] == {"name": 0, "size": 0, "secret": 0}
+    assert d["change"]["withheld_kinds"] == {"test": 0, "source": 0, "other": 0}
     bad = proj / "inside.json"
     code, err = cli_run(capsys, "begin", "--out-state", bad, "--repo", proj)
     assert code == 2 and "outside" in err["error"] and not bad.exists()
@@ -903,9 +1094,11 @@ def test_stored_diffs_are_deduplicated_and_named_by_hash(proj, tmp_path, capsys)
         assert code == 0
         hashes.add(results.read(d["path"]).change.hash)
     (h,) = hashes
-    files = list((proj / REL / "changes").iterdir())
-    assert [f.name for f in files] == [f"{h}.diff"]
-    assert hashlib.sha256(files[0].read_bytes()).hexdigest() == h
+    files = sorted((proj / REL / "changes").iterdir())
+    m = results.read(d["path"]).change.manifest
+    assert [f.name for f in files] == sorted([f"{h}.diff", f"{m}.json"])
+    for f in files:
+        assert hashlib.sha256(f.read_bytes()).hexdigest() == f.name.split(".")[0]
 
 
 def test_diff_false_stores_nothing(tmp_path, capsys):
@@ -935,13 +1128,16 @@ def test_no_state_file_captures_at_record_time_with_a_note(proj, tmp_path, capsy
     assert rec.tests[0].new is True and rec.state.dirty
 
 
-@pytest.mark.parametrize("why", ["other", "garbage"])
+@pytest.mark.parametrize("why", ["other", "garbage", "v1"])
 def test_a_bad_state_file_falls_back_with_a_note(proj, tmp_path, capsys, why):
     write(proj, {"src/app.py": "x = 2\n"})
     code, _, st = begin(capsys, proj, tmp_path)
     doc = _doc(st)
     if why == "other":
         doc["repo_id"] = "0" * 64
+        _write_doc(st, doc)
+    elif why == "v1":
+        doc["schema"] = "doodlebug.runstate/1"
         _write_doc(st, doc)
     else:
         st.write_text("not json")
@@ -1060,10 +1256,10 @@ def test_a_second_attempt_keeps_the_first_state_and_change(proj, tmp_path, capsy
     assert d2["attempt"] == 2 and any("different state" in n for n in d2["notes"])
     second = results.read(d2["path"])
     assert second.state == first.state and second.change == first.change
-    assert len(list((proj / REL / "changes").iterdir())) == 1  # no orphan diff
+    assert len(list((proj / REL / "changes").iterdir())) == 2  # no orphan diff
     # a no-op leaves nothing new either
     code, d3 = cli_run(capsys, "record", j2, "--key", "pr:1", "--run-id", "1", "--repo", proj)
-    assert d3["written"] is False and len(list((proj / REL / "changes").iterdir())) == 1
+    assert d3["written"] is False and len(list((proj / REL / "changes").iterdir())) == 2
 
 
 def test_a_timeout_fails_begin_with_a_clear_error(proj, tmp_path, capsys, monkeypatch):
@@ -1145,11 +1341,12 @@ def _imports(mod):
     return names
 
 
-def test_runstate_imports_only_git_config_discover_and_errors():
+def test_runstate_imports_only_git_change_config_discover_and_errors():
     mine = {n for n in _imports(runstate) if n.startswith("doodlebug")}
     assert mine <= {
         "doodlebug",
         "doodlebug.git",
+        "doodlebug.change",
         "doodlebug.config",
         "doodlebug.discover",
         "doodlebug.errors",
@@ -1202,3 +1399,306 @@ def test_mapper_and_universe_from_a_stored_test_set():
     assert u["all"] == frozenset(tests)
     assert u["expensive"] == {"tests/e2e/test_a.py", "tests/e2e/test_b.py"}
     assert u["cheap"] == {"tests/unit/test_a.py"}
+
+
+# --- the change on a branch: recency, run artifacts, the order a reader sees, DD3 ----------------
+@pytest.fixture
+def branchy(proj):
+    """``main`` plus a branch with committed work, then uncommitted edits (one file is in both)."""
+    git_(proj, "checkout", "-q", "-b", "feature")
+    pad = "# pad\n" * 400
+    commit_(
+        proj,
+        {
+            "src/both.py": "b = 1\n" + pad,
+            "src/old.py": "o = 1\n",
+            "tests/test_c.py": "def test_c():\n    pass\n",
+            "committed.md": "# plan\n" + "words\n" * 400,
+            "junit.xml": "<testsuites/>",
+        },
+    )
+    write(
+        proj,
+        {
+            "src/both.py": "b = 2\n" + pad,
+            "src/new.py": "n = 1\n" + pad,
+            "tests/test_u.py": "def test_u():\n    pass\n",
+            "fresh.md": "# fresh\n" + "words\n" * 400,
+        },
+    )
+    return proj
+
+
+def _manifest(s):
+    return {e["path"]: e for e in json.loads(s.manifest)["entries"]}
+
+
+def test_recency_artifacts_and_the_order_a_reader_sees(branchy):
+    s = cap(branchy, target="main")
+    m = _manifest(s)
+    assert "junit.xml" not in m and "junit.xml" not in s.diff  # a committed run artifact
+    assert {p: e["recency"] for p, e in m.items()} == {
+        "src/both.py": "uncommitted",  # in both lists: uncommitted
+        "src/old.py": "committed",
+        "src/new.py": "uncommitted",
+        "tests/test_c.py": "committed",
+        "tests/test_u.py": "uncommitted",
+        "committed.md": "committed",
+        "fresh.md": "uncommitted",
+    }
+    assert {p: e["kind"] for p, e in m.items()}["tests/test_u.py"] == "test"
+    assert list(m) == sorted(m)  # the manifest is by path
+    order = [x.split(" ")[2][2:] for x in s.diff.splitlines() if x.startswith("diff --git")]
+    assert order == [
+        "src/both.py",
+        "src/new.py",
+        "src/old.py",
+        "tests/test_u.py",
+        "tests/test_c.py",
+        "committed.md" if "committed.md" in order else "fresh.md",
+    ][: len(order)] or order[:5] == [
+        "src/both.py", "src/new.py", "src/old.py", "tests/test_u.py", "tests/test_c.py",
+    ]  # fmt: skip
+    assert s.manifest_hash == hashlib.sha256(s.manifest.encode()).hexdigest()
+    assert json.loads(s.manifest)["diff"] == s.diff_hash
+    # a small cap: the source and the reserved test come first, the prose is what is cut
+    small = cap(branchy, target="main", cap=6000)
+    sm = _manifest(small)
+    assert small.bytes <= 6000 and sm["src/both.py"]["kept"] != "cut"
+    assert sm["committed.md"]["kept"] == "cut" and sm["fresh.md"]["kept"] == "cut"
+    assert small.cut >= 2 and "committed.md" not in small.diff
+    # a commit run: nothing is uncommitted, and no second list is read
+    c = runstate.for_commit(open_(branchy), cfg_of(branchy), "HEAD", target="main")
+    cm = _manifest(c)
+    assert {e["recency"] for e in cm.values()} == {"committed"}
+    assert "junit.xml" not in cm and "src/old.py" in cm
+
+
+def test_withholding_by_name_size_and_secret_on_a_branch(branchy, monkeypatch):
+    commit_(branchy, {"data/huge_committed.txt": "z" * 120_000})
+    write(
+        branchy,
+        {
+            f"src/{AKIA}.py": "k = 1\n",  # a secret-shaped path
+            "src/hides.py": "ok = 1\n",
+            "data/untracked_big.txt": "u" * 101_000,
+            "src/seventy.py": "x = 1\n" + "# pad\n" * 14000,  # 70 KB: no longer withheld
+        },
+    )
+    monkeypatch.setattr(runstate, "BIG_FILE", 100_000)  # the untracked file is never stored
+    s = cap(branchy, target="main", max_scan=100_000)
+    names = (AKIA, "huge_committed", "untracked_big")
+    everything = s.diff + s.manifest + "\n".join(s.notes)
+    assert not any(n in everything for n in names)
+    assert s.withheld_by["name"] == 1  # the secret-shaped path
+    assert s.withheld_by["size"] >= 2  # a probed blob over max_scan, and a blob never stored
+    assert sum(s.withheld_by.values()) == s.withheld == sum(s.withheld_kinds.values())
+    m = _manifest(s)
+    assert "src/seventy.py" in m and m["src/seventy.py"]["kept"] in ("whole", "truncated")
+
+
+# --- the fill and the scan budget, over scripted git output -------------------------------------
+class FakeGit:
+    """A scripted ``run``: canned ``--raw`` and ``cat-file`` output, patches by path, no git."""
+
+    def __init__(self, files, sizes=None):
+        self.files = files  # path -> (status, patch text, numstat added, numstat removed)
+        self.sizes = sizes or {}
+        self.patched: list[list[str]] = []
+        self.numstat_calls = 0
+
+    def sha(self, path, new):
+        return ("b" if new else "a") * 8 + hashlib.sha1(path.encode()).hexdigest()[:32]
+
+    def __call__(self, *args, input=None):
+        if "--raw" in args:
+            out = b""
+            for path, (status, *_rest) in self.files.items():
+                old = "0" * 40 if status == "A" else self.sha(path, False)
+                new = "0" * 40 if status == "D" else self.sha(path, True)
+                out += f":100644 100644 {old} {new} {status}\0{path}\0".encode()
+            return out
+        if args[0] == "cat-file":
+            lines = []
+            for sha in git._text(input).split():
+                size = self.sizes.get(sha, 300)
+                lines.append(f"{sha} missing" if size is None else f"{sha} blob {size}")
+            return git._bytes("\n".join(lines) + "\n")
+        paths = [a.split(")", 1)[1] for a in args[args.index("--") + 1 :]]
+        if "--numstat" in args:
+            self.numstat_calls += 1
+            return b"".join(
+                f"{self.files[p][2]}\t{self.files[p][3]}\t{p}\0".encode().replace(b"None", b"-")
+                for p in paths
+            )
+        self.patched.append(paths)
+        return "".join(self.files[p][1] for p in paths[::-1]).encode()  # not in the asked order
+
+
+def new_section(path, lines, text="line"):
+    return (
+        f"diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..1111111\n"
+        f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n" + f"+{text}\n" * lines
+    )
+
+
+def scripted(files, sizes=None, **kw):
+    fake = FakeGit(files, sizes)
+    kw.setdefault("notes", [])
+    stored = runstate._build_diff(
+        None,
+        fake,
+        "r" * 40,
+        "t" * 40,
+        results_rel=None,
+        test_paths=frozenset({"tests/test_t.py"}),
+        artifacts=frozenset(),
+        filter_artifacts=False,
+        **kw,
+    )
+    return fake, stored
+
+
+def test_a_clean_tree_with_a_base_is_all_committed():
+    files = {
+        "src/a.py": ("A", new_section("src/a.py", 3), 3, 0),
+        "tests/test_t.py": ("A", new_section("tests/test_t.py", 3), 3, 0),
+    }
+
+    def recency(**kw):
+        _, st = scripted(files, **kw)
+        return {e["path"]: e["recency"] for e in json.loads(st.manifest)["entries"]}
+
+    both = {"src/a.py": "committed", "tests/test_t.py": "committed"}
+    assert recency(head_tree="t" * 40) == both  # a base, and nothing moved since HEAD
+    assert set(recency().values()) == {"uncommitted"}  # no base: the default
+    assert set(recency(recency="committed").values()) == {"committed"}  # for_commit
+
+
+def test_scan_budget_cuts_in_fill_order_and_never_stores_what_it_did_not_scan(monkeypatch):
+    monkeypatch.setattr(runstate, "CHUNK_PATHS", 1)
+    files = {  # given in an order unlike the fill order
+        "notes.md": ("A", new_section("notes.md", 50), 50, 0),
+        "tests/test_t.py": ("A", new_section("tests/test_t.py", 50), 50, 0),
+        "src/z.py": ("A", new_section("src/z.py", 3000, "BBBB"), 3000, 0),
+        "src/a.py": ("A", new_section("src/a.py", 3000, "AAAA"), 3000, 0),
+    }
+    notes: list[str] = []
+    fake, st = scripted(files, scan_budget=30000, notes=notes)
+    # a.py (tier 0, first by path) is read; z.py is read and discarded; nothing after is read
+    assert fake.patched == [["src/a.py"], ["src/z.py"]]
+    assert "BBBB" not in st.text and "AAAA" in st.text
+    m = {e["path"]: e for e in json.loads(st.manifest)["entries"]}
+    assert {p: m[p]["kept"] for p in ("src/z.py", "tests/test_t.py", "notes.md")} == {
+        "src/z.py": "cut",
+        "tests/test_t.py": "cut",  # a huge source tier scan-cuts the test file too
+        "notes.md": "cut",
+    }
+    assert m["src/z.py"]["added"] == 3000 and m["src/z.py"]["removed"] == 0
+    assert m["src/a.py"]["kept"] in ("whole", "truncated")
+    assert fake.numstat_calls == 1 and st.cut == 3 and st.files == 1
+    assert any("scan budget cut 3" in n for n in notes) and not any("z.py" in n for n in notes)
+
+
+def test_numstat_marks_a_binary_file_null_and_chunks_follow_the_fill_order(monkeypatch):
+    monkeypatch.setattr(runstate, "CHUNK_SCAN", 500)  # 2 blobs of 300 bytes: a chunk each
+    files = {
+        "d.md": ("A", new_section("d.md", 2), 2, 0),
+        "tests/test_t.py": ("A", new_section("tests/test_t.py", 2), 2, 0),
+        "src/z.py": ("A", new_section("src/z.py", 2), 2, 0),
+        "src/a.py": ("A", new_section("src/a.py", 2), 2, 0),
+        "img.bin": ("A", new_section("img.bin", 2), None, None),
+    }
+    fake, st = scripted(files, scan_budget=0)
+    assert st.text is None and st.manifest is None and st.files == 0  # every file cut: no diff
+    assert st.cut == 5
+    fake, st = scripted(files)
+    assert [p[0] for p in fake.patched] == [
+        "src/a.py", "src/z.py", "tests/test_t.py", "d.md", "img.bin"
+    ]  # fmt: skip
+    assert st.cut == 0 and st.files == 5
+
+
+def test_missing_and_oversized_blobs_are_withheld_before_anything_is_read(monkeypatch):
+    files = {
+        "src/ok.py": ("M", new_section("src/ok.py", 3), 3, 0),
+        "src/gone.py": ("A", new_section("src/gone.py", 3), 3, 0),
+        "tests/test_t.py": ("A", new_section("tests/test_t.py", 3), 3, 0),
+    }
+    fake = FakeGit(files)
+    sizes = {fake.sha("src/gone.py", True): None, fake.sha("tests/test_t.py", True): 2_000_000}
+    fake, st = scripted(files, sizes)
+    assert fake.patched == [["src/ok.py"]]
+    assert st.withheld_by == {"name": 0, "size": 2, "secret": 0}
+    assert st.withheld_kinds == {"test": 1, "source": 1, "other": 0}
+
+
+def test_a_secret_in_either_section_of_a_type_change_withholds_the_unit_once():
+    clean = (
+        "diff --git a/src/t.py b/src/t.py\ndeleted file mode 100644\nindex 1111111..0000000\n"
+        "--- a/src/t.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x = 1\n"
+    )
+    dirty = new_section("src/t.py", 1, text=f"k = '{AKIA}'")
+    files = {
+        "src/t.py": ("T", clean + dirty, 1, 1),
+        "src/ok.py": ("A", new_section("src/ok.py", 2), 2, 0),
+    }
+    _, st = scripted(files)
+    assert st.withheld == 1 and st.withheld_by["secret"] == 1
+    assert st.withheld_kinds["source"] == 1
+    assert "src/t.py" not in st.manifest and st.files == 1
+
+
+# --- the default target (Leg 5) --------------------------------------------------------------
+def _origin_head(r, branch="main"):
+    git_(r, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+    git_(r, "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{branch}")
+
+
+def test_begin_resolves_the_target_and_says_where_it_came_from(proj, tmp_path, capsys):
+    code, d, st = begin(capsys, proj, tmp_path)
+    assert d["against"] == "head" and not any("the target is" in n for n in d["notes"])
+    assert _doc(st)["target_source"] is None
+    _origin_head(proj)
+    code, d, st = begin(capsys, proj, tmp_path)
+    assert "the target is main (from origin/HEAD)" in d["notes"] and d["against"] == "base"
+    assert _doc(st)["target"] == "main" and _doc(st)["target_source"] == "inferred"
+    code, d, st = begin(capsys, proj, tmp_path, "--target", "main")
+    assert _doc(st)["target_source"] == "flag"
+    (proj / "doodlebug.toml").write_text(CFG + '[results]\ntarget = "main"\n')
+    code, d, st = begin(capsys, proj, tmp_path)
+    assert _doc(st)["target_source"] == "config" and any(
+        "[results] target" in n for n in d["notes"]
+    )
+
+
+def test_a_record_without_a_state_infers_a_target_even_for_a_commit(proj, tmp_path, capsys):
+    _origin_head(proj)
+    first = git_(proj, "rev-parse", "HEAD").strip()
+    git_(proj, "checkout", "-q", "-b", "feat")
+    commit_(proj, {"src/more.py": "m = 1\n"})
+    j = junit_file(tmp_path, failing=("tests/test_a.py",))
+    code, d = cli_run(capsys, "record", j, "--key", "pr:1", "--run-id", "1", "--repo", proj)
+    rec = results.read(d["path"])
+    assert (rec.target, rec.target_source, rec.base) == ("main", "inferred", first)
+    code, d = cli_run(capsys, "record", j, "--commit", "HEAD", "--key", "pr:2", "--run-id", "1",
+                      "--repo", proj)  # fmt: skip
+    rec = results.read(d["path"])  # a --commit record now gets a base where it had none
+    assert (rec.target, rec.target_source, rec.base) == ("main", "inferred", first)
+    assert rec.change.against == "base"
+
+
+def test_a_state_decides_the_target_whatever_the_config_says_later(proj, tmp_path, capsys):
+    code, _, st = begin(capsys, proj, tmp_path)  # no target resolved: against HEAD
+    (proj / "doodlebug.toml").write_text(CFG + '[results]\ntarget = "main"\n')
+    j = junit_file(tmp_path, failing=("tests/test_a.py",))
+    code, d = cli_run(capsys, "record", j, "--state", st, "--key", "pr:1", "--run-id", "1",
+                      "--repo", proj)  # fmt: skip
+    rec = results.read(d["path"])
+    assert (rec.target, rec.target_source, rec.base) == (None, None, None)
+    assert rec.state.captured == "begin" and not any("not used" in n for n in d["notes"])
+    # an explicit --target that matches a config-sourced state keeps the source
+    code, _, st2 = begin(capsys, proj, tmp_path, name="s2.json")
+    code, d = cli_run(capsys, "record", j, "--state", st2, "--target", "main", "--key", "pr:2",
+                      "--run-id", "1", "--repo", proj)  # fmt: skip
+    assert results.read(d["path"]).target_source == "config"

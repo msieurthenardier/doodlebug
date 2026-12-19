@@ -38,7 +38,13 @@ def test_the_repository_config_and_ignore_rules():
     assert cfg.results_dir == "test-records" and cfg.tests
     assert not any(e.expensive for e in cfg.tests)
     check = subprocess.run(
-        ["git", "check-ignore", "test-records/x.json", "test-records/changes/x.diff"],
+        [
+            "git",
+            "check-ignore",
+            "test-records/x.json",
+            "test-records/changes/x.diff",
+            "test-records/changes/x.json",
+        ],
         cwd=conftest.REPO_ROOT,
     )
     assert check.returncode == 1  # not ignored
@@ -71,7 +77,9 @@ def test_a_session_records_one_version_2_record(tmp_path):
     assert r.version == 2 and dict(r.key) == {"branch": "main"}
     assert r.state.captured == "begin" and r.state.dirty
     (a,) = r.attempts
-    assert a.source == "library" and a.ran.ids == ("tests/test_a.py",)
+    assert a.source == "library" and a.ran.count == 1
+    # one file of a two-file tier: the near form would be no smaller, so the list
+    assert a.ran.ids == ("tests/test_a.py",) and a.ran.tier_except is None
     assert a.fingerprint == r.state.fingerprint
     assert [(e.id, e.outcomes[0].results) for e in r.tests] == [("tests/test_a.py", ("failed",))]
     assert r.change.hash and (root / "test-records" / "changes" / f"{r.change.hash}.diff").is_file()
@@ -207,4 +215,23 @@ def test_the_hook_records_label_and_selection(tmp_path):
         "-m",
         "not slow",
         "tests/test_a.py",
+    )
+
+
+def test_the_hook_resolves_the_target_like_begin(tmp_path, monkeypatch):
+    from doodlebug import git as git_mod
+
+    root = project(tmp_path)
+    monkeypatch.setattr(git_mod, "origin_head", lambda repo: "main")  # never the real checkout
+    rec = recording.Recorder(root, env={})
+    rec.start()
+    assert (rec.state.target, rec.state.target_source) == ("main", "inferred")
+    assert rec.state.against == "base"
+    monkeypatch.setattr(git_mod, "origin_head", lambda repo: None)
+    other = recording.Recorder(root, env={})
+    other.start()
+    assert (other.state.target, other.state.target_source, other.state.against) == (
+        None,
+        None,
+        "head",
     )

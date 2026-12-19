@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from doodlebug import config as config_mod
-from doodlebug import git, junit, mapping, results
+from doodlebug import git, junit, mapping, results, runstate
 from doodlebug.discover import Discovery, FoundTest, Member
 from doodlebug.errors import ConfigError, GitError, RecordError, UsageError
 from doodlebug.results import Counts, Execution
@@ -806,6 +806,7 @@ def test_record_run_origin_target_wins_and_shallow(gitrepo, tmp_path):
         commit="feat", target="main", out=tmp_path / "o", mapper=mapper, now=now,
     )  # fmt: skip
     assert results.read(s["path"]).base == old  # origin/main, not the local one
+    assert not any("shares no history" in n for n in s["notes"])
     shallow = tmp_path / "s"
     subprocess.run(
         ["git", "clone", "-q", "--depth", "1", "-b", "feat", f"file://{gitrepo}", str(shallow)],
@@ -1271,8 +1272,8 @@ def test_tier_shorthand_on_and_off_with_the_same_hash():
     off = ran_of(["a.py", "b.py", "c.py"], universe=None)
     assert off.tier is None and off.ids == ("a.py", "b.py", "c.py")
     assert (off.count, off.hash) == (full.count, full.hash)
-    subset = ran_of(["a.py"])
-    assert subset.tier is None and subset.ids == ("a.py",)
+    subset = ran_of(["a.py"])  # one test short of `cheap`: the near form is no smaller
+    assert subset.tier is None and subset.ids == ("a.py",) and subset.tier_except is None
     assert ran_of(["a.py", "zzz.py"]).tier is None  # a test outside the universe
     assert ran_of([]).tier is None  # an empty set never uses the shorthand
     same = {"all": UNIVERSE["cheap"], "expensive": frozenset(), "cheap": UNIVERSE["cheap"]}
@@ -1307,6 +1308,214 @@ def test_ran_total_cap_across_attempts(monkeypatch):
     assert stored == [3, 1, 0] and [a.ran.count for a in rec.attempts] == [3, 3, 3]
     assert [a.ran.truncated for a in rec.attempts] == [0, 2, 3]
     results.dumps(rec)
+
+
+# --- the near tier: `ran.tier_except` ---------------------------------------------------------
+def _files(n):
+    return [f"t{i:03d}.py" for i in range(n)]
+
+
+def _ran_near(files, universe, **kw):
+    execs = [ex(f, "passed", file=f) for f in files]
+    return add(make(), execs, universe=universe, **kw).record.attempts[0].ran
+
+
+def test_max_except_is_a_count_within_max_ran():
+    assert results.MAX_EXCEPT == 100 and results.MAX_EXCEPT <= results.MAX_RAN
+
+
+def test_an_exact_tier_wins_over_a_near_one():
+    u = {"all": frozenset(_files(5)), "cheap": frozenset(_files(5))}
+    r = _ran_near(_files(5), u)
+    assert (r.tier, r.ids, r.truncated, r.tier_except) == ("all", (), 0, None)
+
+
+def test_a_near_tier_stores_its_exceptions_and_a_form_for_0_2_0():
+    files = _files(10)
+    r = _ran_near(files[:8], {"cheap": frozenset(files)})
+    assert (r.tier, r.ids, r.count, r.truncated) == (None, (), 8, 8)
+    assert r.tier_except == results.TierExcept("cheap", (files[8], files[9]))
+    assert r.hash == results.ran_hash(files[:8])
+
+
+def test_the_tier_with_the_fewest_exceptions_wins_then_tiers_order():
+    files = _files(10)
+    u = {"all": frozenset(files), "expensive": frozenset(files[:9]), "cheap": frozenset(files)}
+    r = _ran_near(files[:7], u)
+    assert r.tier_except.tier == "expensive" and r.tier_except.ids == tuple(files[7:9])
+    tie = {"all": frozenset(files), "expensive": frozenset(), "cheap": frozenset(files)}
+    assert _ran_near(files[:7], tie).tier_except.tier == "all"  # a tie goes to the first
+    assert _ran_near(files[:7], {"cheap": frozenset(files)}).tier_except.tier == "cheap"
+
+
+def test_the_near_form_takes_at_most_max_except_exceptions():
+    files = _files(results.MAX_EXCEPT + 150)
+    u = {"all": frozenset(files)}
+    at = _ran_near(files[: len(files) - results.MAX_EXCEPT], u)
+    assert len(at.tier_except.ids) == results.MAX_EXCEPT and at.truncated == at.count
+    over = _ran_near(files[: len(files) - results.MAX_EXCEPT - 1], u)
+    assert over.tier_except is None and over.tier is None and len(over.ids) == over.count
+
+
+def test_the_near_form_is_never_used_without_a_fitting_tier_or_ids():
+    files = _files(10)
+    u = {"all": frozenset(files)}
+    out = _ran_near([*files[:8], "elsewhere.py"], u)  # an id outside every tier
+    assert out.tier_except is None and out.ids == tuple(sorted([*files[:8], "elsewhere.py"]))
+    assert _ran_near(files[:8], None).tier_except is None  # no universe
+    assert _ran_near([], u).tier_except is None  # an empty run
+    assert _ran_near(files[:8], lambda: u).tier_except is not None  # a function
+
+
+def test_the_near_form_keeps_skipped_and_partial():
+    files = _files(10)
+    execs = [ex(f, "skipped" if f == files[0] else "passed", file=f) for f in files[:8]]
+    r = (
+        add(make(), execs, universe={"all": frozenset(files)}, complete=False)
+        .record.attempts[0]
+        .ran
+    )
+    assert r.skipped == (files[0],) and r.complete is False
+    assert r.tier_except.ids == (files[8], files[9])
+
+
+def _near_rec(**kw):
+    """A valid near attempt to break one rule at a time."""
+    files = _files(10)
+    rec = add(
+        make(), [ex(f, "passed", file=f) for f in files[:8]], universe={"all": frozenset(files)}
+    )
+    a = rec.record.attempts[0]
+    return replace(rec.record, attempts=(replace(a, ran=replace(a.ran, **kw)),))
+
+
+def test_a_near_record_round_trips_byte_for_byte():
+    text = results.dumps(_near_rec())
+    raw = json.loads(text)["attempts"][0]["ran"]
+    assert list(raw)[-1] == "tier_except" and raw["tier"] is None and raw["ids"] == []
+    assert results.dumps(results.loads(text.encode())) == text
+    plain = results.dumps(_ran_rec())
+    assert "tier_except" not in plain and results.dumps(results.loads(plain.encode())) == plain
+    assert (
+        results.loads(text.encode()).attempts[0].ran.tier_except
+        == _near_rec().attempts[0].ran.tier_except
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [[], "all", {"tier": "all"}, {"ids": ["a"]}, {"tier": "all", "ids": ["a"], "more": 1}, None],
+)
+def test_a_malformed_tier_except_is_a_record_error(bad):
+    raw = json.loads(results.dumps(_near_rec()))
+    raw["attempts"][0]["ran"]["tier_except"] = bad
+    with pytest.raises(RecordError):
+        results.loads(json.dumps(raw).encode())
+
+
+def _te(**kw):
+    base = {"tier": "all", "ids": ("t008.py", "t009.py")}
+    return results.TierExcept(**{**base, **kw})
+
+
+@pytest.mark.parametrize(
+    "kw, fragment",
+    [
+        ({"tier": "all"}, "has a `tier` and a `tier_except`"),  # the mixed row
+        ({"ids": ("t000.py",)}, "needs no `ids`"),
+        ({"truncated": 3}, "equal to `count`"),
+        ({"truncated": 0}, "equal to `count`"),
+        ({"count": 0, "truncated": 0, "hash": results.ran_hash([])}, "equal to `count`"),
+        ({"tier_except": _te(tier="bogus")}, "unknown tier"),
+        ({"tier_except": _te(tier=["all"])}, "unknown tier"),
+        ({"tier_except": _te(tier=None)}, "unknown tier"),
+        ({"tier_except": _te(ids=())}, "1 to 100"),
+        ({"tier_except": _te(ids=("t009.py", "t008.py"))}, "sorted"),
+        ({"tier_except": _te(ids=("t008.py", "t008.py"))}, "sorted"),
+        ({"tier_except": _te(ids=("",))}, "non-empty"),
+        ({"tier_except": _te(ids=(1,))}, "non-empty"),
+        ({"tier_except": _te(ids=("x" * 301,))}, "longer"),
+        (
+            {"tier_except": _te(ids=tuple(f"x{i:03d}" for i in range(101)))},
+            "1 to 100",
+        ),
+        ({"skipped": ("t008.py",)}, "also skipped"),
+        ({"tier_except": "all"}, "object"),
+    ],
+)
+def test_near_ran_validation_rejects(kw, fragment):
+    with pytest.raises(RecordError, match=fragment):
+        results.dumps(_near_rec(**kw))
+
+
+def test_a_partial_id_may_also_be_an_exception():
+    """A file deselected whole never ran: the recorder lists it as partial, and the tier's
+    left-out tests include it."""
+    results.dumps(_near_rec(partial=("t008.py",)))
+
+
+def test_a_version_1_record_cannot_hold_a_near_ran():
+    with pytest.raises(RecordError, match="version 1"):
+        results.dumps(replace(_near_rec(), version=1))
+
+
+def test_exceptions_are_not_counted_toward_the_total_at_validation():
+    full = tuple(f"i{i:05d}" for i in range(results.MAX_RAN))
+    base = _near_rec()
+    listed = []
+    for n in range(1, results.MAX_RAN_TOTAL // results.MAX_RAN + 1):
+        r = results.Ran(None, len(full), results.ran_hash(full), full, (), 0, True)
+        listed.append(replace(base.attempts[0], n=n, ran=r))
+    near = replace(base.attempts[0], n=len(listed) + 1)
+    rec = replace(base, attempts=(*listed, near))
+    assert sum(len(a.ran.ids) for a in rec.attempts) == results.MAX_RAN_TOTAL
+    assert results.loads(results.dumps(rec).encode()) == rec  # reads: 50000 listed + one near
+
+
+def test_the_near_form_needs_the_room_for_its_exceptions(monkeypatch):
+    files = _files(10)
+    u = {"all": frozenset(files)}
+    monkeypatch.setattr(results, "MAX_RAN_TOTAL", 12)
+    first = add(make(), [ex(f, "passed", file=f) for f in files[:8]], universe=u).record
+    assert first.attempts[0].ran.tier_except is not None  # 2 exceptions of 12
+    second = add(first, [ex(f, "passed", file=f) for f in files[:8]], universe=u).record
+    assert second.attempts[1].ran.tier_except is not None  # 2 of the 10 left
+    monkeypatch.setattr(results, "MAX_RAN_TOTAL", 3)
+    cramped = add(make(), [ex(f, "passed", file=f) for f in files[:8]], universe=u).record
+    assert cramped.attempts[0].ran.tier_except is not None  # 2 of 3 fit
+    again = add(cramped, [ex(f, "passed", file=f) for f in files[:8]], universe=u).record
+    r = again.attempts[1].ran  # 2 of 3 used: 1 left, the exceptions do not fit; the list form
+    assert r.tier_except is None and len(r.ids) == 1 and r.truncated == 7
+    results.dumps(again)
+
+
+def test_skipped_is_cut_to_what_the_exceptions_leave(monkeypatch):
+    files = _files(10)
+    execs = [ex(f, "skipped", file=f) for f in files[:6]] + [
+        ex(f, "passed", file=f) for f in files[6:8]
+    ]
+    monkeypatch.setattr(results, "MAX_RAN_TOTAL", 5)
+    r = add(make(), execs, universe={"all": frozenset(files)}).record.attempts[0].ran
+    assert len(r.tier_except.ids) == 2 and len(r.skipped) == 3  # 5 - 2
+    results.dumps(add(make(), execs, universe={"all": frozenset(files)}).record)
+
+
+def test_the_unlisted_note_goes_with_a_loss_not_the_near_form(monkeypatch):
+    files = _files(10)
+    u = {"all": frozenset(files)}
+    execs = [ex(f, "passed", file=f) for f in files[:8]]
+
+    def noted(res):
+        return any("not listed in `ran`" in n for n in res.notes)
+
+    near = add(make(), execs, universe=u)
+    assert near.record.attempts[0].ran.tier_except is not None and not noted(near)
+    monkeypatch.setattr(results, "MAX_RAN_TOTAL", 1)  # the 2 exceptions do not fit: the fallback
+    fallback = add(make(), execs, universe=u)
+    assert fallback.record.attempts[0].ran.tier_except is None and noted(fallback)
+    monkeypatch.setattr(results, "MAX_RAN_TOTAL", 50000)
+    monkeypatch.setattr(results, "MAX_RAN", 3)
+    assert noted(add(make(), execs))  # the plain list, cut
 
 
 def test_commit_key_parse_file_name_and_validation():
@@ -1458,3 +1667,532 @@ def test_lazy_mapper_universe_comes_from_discovery(monkeypatch):
         "expensive": frozenset({"b.py"}),
         "cheap": frozenset({"a.py"}),
     }
+
+
+# --- the change's typed fields (0.3.0) ----------------------------------------------------------
+FP, DH, MH = "d" * 40, "e" * 64, "f" * 64
+LEGACY = ("hash", "bytes", "files", "withheld", "cut", "against")
+NEW = ("fingerprint", "fill", "manifest", "truncated", "withheld_by", "withheld_kinds")
+
+
+def full_change(**kw):
+    args = {
+        "hash": DH, "bytes": 100, "files": 3, "withheld": 3, "cut": 1, "against": "base",
+        "fingerprint": FP, "fill": "tiers-shares/1", "manifest": MH, "truncated": 2,
+        "withheld_by": {"name": 1, "size": 1, "secret": 1},
+        "withheld_kinds": {"source": 2, "test": 0, "other": 1},
+    }  # fmt: skip
+    args.update(kw)
+    return results.Change(**args)
+
+
+def with_change(c):
+    st = results.State(FP, False, "record")
+    return replace(BASE_REC, state=st, change=c)
+
+
+def test_a_full_change_round_trips_with_a_fixed_key_order(tmp_path):
+    rec = with_change(full_change())
+    text = results.dumps(rec)
+    assert list(json.loads(text)["change"]) == [*LEGACY, *NEW]
+    p = tmp_path / "r.json"
+    p.write_text(text)
+    back = results.read(p)
+    assert back == rec and back.change.truncated == 2 and back.change.fill == "tiers-shares/1"
+    assert dict(back.change.withheld_by) == {"name": 1, "size": 1, "secret": 1}
+    assert results.dumps(back) == text
+
+
+def test_a_0_2_0_change_has_none_of_the_fields_and_is_left_alone(tmp_path):
+    old = results.Change(DH, 10, 1, 0, 0, "head")
+    text = results.dumps(with_change(old))
+    assert list(json.loads(text)["change"]) == list(LEGACY)  # byte for byte what 0.2.0 wrote
+    p = tmp_path / "r.json"
+    p.write_text(text)
+    back = results.read(p)
+    assert all(getattr(back.change, k) is None for k in NEW) and results.dumps(back) == text
+
+
+def test_legacy_keys_of_a_full_change_stay_legacy_valid():
+    c = results.change_to_json(full_change())
+    assert [k for k in c if k in LEGACY] == list(LEGACY)
+    assert c["bytes"] <= 64 * 1024 and c["against"] in ("base", "head")
+    assert c["hash"] is not None  # no hash would mean no bytes or files
+    none = results.change_to_json(
+        full_change(hash=None, bytes=0, files=0, fill=None, manifest=None)
+    )
+    assert none["hash"] is None and none["bytes"] == 0 and none["files"] == 0
+
+
+def test_a_0_2_0_rewrite_order_still_reads_typed(tmp_path):
+    # 0.2.0 keeps unknown keys as extras, sorted after the legacy ones
+    raw = json.loads(results.dumps(with_change(full_change())))
+    ch = raw["change"]
+    raw["change"] = {**{k: ch[k] for k in LEGACY}, **{k: ch[k] for k in sorted(NEW)}}
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps(raw))
+    back = results.read(p).change
+    assert back == full_change() and back.extra == {}
+
+
+@pytest.mark.parametrize(
+    "kw, fragment",
+    [
+        ({"truncated": None}, "all present or all absent"),
+        ({"fingerprint": None}, "all present or all absent"),
+        ({"withheld_by": None}, "all present or all absent"),
+        ({"withheld_kinds": None}, "all present or all absent"),
+        ({"truncated": -1}, "`truncated`"),
+        ({"truncated": 4}, "`truncated`"),
+        ({"truncated": True}, "`truncated`"),
+        ({"truncated": "1"}, "`truncated`"),
+        ({"withheld_by": {"name": 3, "size": 0}}, "withheld_by"),
+        ({"withheld_by": {"name": 3, "size": 0, "secret": 0, "x": 0}}, "withheld_by"),
+        ({"withheld_by": {"name": 2, "size": 0, "secret": 0}}, "sum"),
+        ({"withheld_by": {"name": -1, "size": 3, "secret": 1}}, "withheld_by"),
+        ({"withheld_by": {"name": True, "size": 1, "secret": 1}}, "withheld_by"),
+        ({"withheld_kinds": {"source": 3}}, "withheld_kinds"),
+        ({"withheld_kinds": {"source": 1, "test": 0, "other": 1}}, "sum"),
+        ({"fingerprint": "ABC"}, "fingerprint"),
+        ({"fingerprint": "d" * 41}, "fingerprint"),
+        ({"fill": None}, "fill"),
+        ({"fill": "other/9"}, "fill"),
+        ({"manifest": None}, "manifest"),
+        ({"manifest": "F" * 64}, "manifest"),
+        ({"manifest": "f" * 40}, "manifest"),
+        ({"hash": None}, "no hash has no bytes or files"),  # the existing rule stays
+        ({"hash": None, "bytes": 0, "files": 0, "truncated": 0}, "no `fill` or `manifest`"),
+    ],
+)
+def test_the_new_change_fields_are_validated_strictly(tmp_path, kw, fragment):
+    with pytest.raises(RecordError, match=fragment):
+        results.dumps(with_change(full_change(**kw)))
+    # and a hand-edited file is refused when read, naming the file
+    good = json.loads(results.dumps(with_change(full_change())))
+    for k, v in kw.items():
+        good["change"][k] = v
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps(good))
+    with pytest.raises(RecordError, match=fragment):
+        results.read(p)
+
+
+def test_fill_and_manifest_without_the_counts_are_refused_and_a_hashless_change_has_neither():
+    bare = results.Change(DH, 10, 1, 0, 0, "head", fill="tiers-shares/1")
+    with pytest.raises(RecordError, match="fill"):
+        results.dumps(with_change(bare))
+    empty = full_change(hash=None, bytes=0, files=0, truncated=0, fill=None, manifest=None)
+    results.dumps(with_change(empty))  # all withheld: no diff, no manifest, yet the counts stay
+    with pytest.raises(RecordError, match="no `fill` or `manifest`"):
+        results.dumps(with_change(full_change(hash=None, bytes=0, files=0, truncated=0)))
+
+
+def test_change_of_copies_the_six_fields_from_a_state():
+    st = runstate.RunState(
+        commit=A, base=None, target=None, against="base", fingerprint=FP, dirty=True,
+        captured="begin", tests={}, diff="d", diff_hash=DH, bytes=1, files=1, withheld=2, cut=0,
+        created=CREATED, repo_id="0" * 64, seconds=0.0, manifest="{}", manifest_hash=MH,
+        truncated=1, withheld_by={"name": 1, "size": 1, "secret": 0},
+        withheld_kinds={"source": 1, "test": 1, "other": 0}, fill="tiers-shares/1",
+    )  # fmt: skip
+    c = results._change_of(st)
+    assert (c.fingerprint, c.manifest, c.fill, c.truncated) == (FP, MH, "tiers-shares/1", 1)
+    assert c.withheld_by == st.withheld_by and c.withheld_kinds == st.withheld_kinds
+    results.dumps(with_change(c))  # and it validates
+    nodiff = replace(
+        st, diff=None, diff_hash=None, bytes=0, files=0, manifest=None, manifest_hash=None,
+        fill=None, withheld=0, withheld_by={"name": 0, "size": 0, "secret": 0},
+        withheld_kinds={"source": 0, "test": 0, "other": 0}, truncated=0,
+    )  # fmt: skip
+    n = results._change_of(nodiff)
+    assert (n.hash, n.manifest, n.fill) == (None, None, None)
+    assert (n.fingerprint, n.truncated) == (FP, 0)
+    results.dumps(with_change(n))
+
+
+# --- the default target (Leg 5) --------------------------------------------------------------
+def test_is_ancestor_answers_both_ways(gitrepo):
+    repo = git.open_repo(gitrepo)
+    main, feat = (git.resolve_commit(repo, r) for r in ("main", "feat"))
+    assert git.is_ancestor(repo, main, feat) is True
+    assert git.is_ancestor(repo, feat, main) is False
+    assert git.is_ancestor(repo, main, main) is True
+    with pytest.raises(GitError):
+        git.is_ancestor(repo, "nosuch", main)  # any other exit is an error
+
+
+@pytest.mark.parametrize("n, ok", [(200, True), (201, False)])
+def test_branch_name_problem_caps_the_length_at_200(n, ok):
+    assert (git.branch_name_problem("a" * n) is None) is ok
+    assert (results._target_problem("a" * n) is None) is ok
+    if not ok:
+        assert "200" in git.branch_name_problem("a" * n)
+
+
+@pytest.mark.parametrize(
+    "name, fragment",
+    [("", "non-empty"), ("-x", "start with"), ("a:b", "branch name"), ("a..b", "branch name"),
+     ("a b", "branch name"), ("a\x7fb", "branch name"), ("release/1", None)],
+)  # fmt: skip
+def test_branch_name_problem_keeps_the_record_rules(name, fragment):
+    msg = git.branch_name_problem(name)
+    assert (msg is None) if fragment is None else (fragment in msg)
+
+
+def test_origin_head_reads_the_ref_and_refuses_the_odd(gitrepo, tmp_path):
+    clone = tmp_path / "c"
+    subprocess.run(["git", "clone", "-q", f"file://{gitrepo}", str(clone)], check=True)
+    repo = git.open_repo(clone)
+    git_(clone, "remote", "set-head", "origin", "main")
+    assert git.origin_head(repo) == "main"
+    git_(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/1")
+    assert git.origin_head(repo) == "release/1"  # exactly one `origin/` is stripped
+    git_(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/-x")
+    assert git.origin_head(repo) is None  # branch_name_problem refuses it
+    git_(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/upstream/main")
+    assert git.origin_head(repo) is None  # not under origin/
+    git_(clone, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+    assert git.origin_head(repo) is None
+    assert git.origin_head(git.open_repo(gitrepo)) is None  # a repository with no remote
+
+
+def test_resolve_target_takes_the_first_that_applies(monkeypatch):
+    repo = None
+    monkeypatch.setattr(git, "origin_head", lambda r: "trunk")
+    cfg = config_mod.Config(results_target="cfg")
+    assert runstate.resolve_target(repo, cfg, "flag")[:2] == ("flag", "flag")  # flag beats config
+    t, s, note = runstate.resolve_target(repo, cfg, None)
+    assert (t, s) == ("cfg", "config") and "[results] target" in note  # config beats inference
+    t, s, note = runstate.resolve_target(repo, config_mod.Config(), None)
+    assert (t, s) == ("trunk", "inferred") and "the target is trunk (from origin/HEAD)" == note
+    monkeypatch.setattr(git, "origin_head", lambda r: None)
+    assert runstate.resolve_target(repo, config_mod.Config(), None) == (None, None, None)
+
+
+def _base_repo(tmp_path):
+    """main: c1 c2 c3; feat at c2. Refs are placed by the tests with update-ref."""
+    r = tmp_path / "b"
+    r.mkdir()
+    git_(r, "init", "-q", "-b", "main")
+    ids = []
+    for i in range(3):
+        commit_(r, {"f.txt": str(i)})
+        ids.append(git_(r, "rev-parse", "HEAD").strip())
+    git_(r, "branch", "feat", ids[1])
+    git_(r, "checkout", "-q", "feat")
+    return r, ids
+
+
+def test_base_of_takes_the_nearer_of_the_remote_and_local_bases(tmp_path):
+    r, (c1, c2, c3) = _base_repo(tmp_path)
+    repo = git.open_repo(r)
+
+    def place(origin, local):
+        git_(r, "update-ref", "refs/remotes/origin/main", origin)
+        git_(r, "update-ref", "refs/heads/main", local)
+        notes: list[str] = []
+        return runstate.base_of(repo, c2, "main", notes), notes
+
+    assert place(c1, c3) == (c2, [])  # the local branch is ahead: its base is nearer
+    assert place(c3, c1) == (c2, [])  # the remote is ahead: its base is nearer
+    # diverged: the feature merges a side of each, so the two bases are not related
+    git_(r, "checkout", "-q", "-b", "l", c1)
+    commit_(r, {"l.txt": "l"})
+    l1 = git_(r, "rev-parse", "HEAD").strip()
+    git_(r, "checkout", "-q", "-b", "rr", c1)
+    commit_(r, {"r.txt": "r"})
+    r1 = git_(r, "rev-parse", "HEAD").strip()
+    git_(r, "checkout", "-q", "-b", "m", l1)
+    git_(r, "merge", "-q", "--no-edit", r1)
+    merged = git_(r, "rev-parse", "HEAD").strip()
+    git_(r, "checkout", "-q", "l")
+    commit_(r, {"l2.txt": "l"})
+    l2 = git_(r, "rev-parse", "HEAD").strip()
+    git_(r, "checkout", "-q", "rr")
+    commit_(r, {"r2.txt": "r"})
+    r2 = git_(r, "rev-parse", "HEAD").strip()
+    git_(r, "update-ref", "refs/remotes/origin/main", r2)
+    git_(r, "update-ref", "refs/heads/main", l2)
+    assert runstate.base_of(repo, merged, "main", []) == r1  # the remote's
+
+
+def test_base_of_with_one_ref_the_target_itself_and_no_shared_history(tmp_path):
+    r, (c1, c2, c3) = _base_repo(tmp_path)
+    repo = git.open_repo(r)
+    git_(r, "update-ref", "refs/heads/main", c3)
+    notes: list[str] = []
+    assert runstate.base_of(repo, c2, "main", notes) == c2 and notes == []  # only local
+    git_(r, "checkout", "-q", "main")  # on the target branch: the base is HEAD
+    assert runstate.base_of(repo, c3, "main", notes) == c3 and notes == []
+    orphan = git_(r, "commit-tree", "-m", "x", git.empty_tree(repo)).strip()
+    git_(r, "update-ref", "refs/heads/main", orphan)
+    git_(r, "update-ref", "refs/remotes/origin/main", orphan)
+    assert runstate.base_of(repo, c2, "main", notes) is None
+    assert notes == ["main shares no history with the commit; base not recorded"]
+
+
+def test_target_source_in_a_record(tmp_path):
+    rec = replace(make(target="main", target_source="inferred"))
+    assert rec.target_source == "inferred"
+    text = results.dumps(rec)
+    raw = json.loads(text)
+    assert list(raw)[list(raw).index("target") + 1] == "target_source"  # canonical order
+    assert results.loads(text.encode()) == rec
+    assert "target_source" not in json.loads(results.dumps(make(target="main")))
+    # a 0.2.0 rewrite sorts the unknown key among the extras: it still reads typed
+    raw = {k: v for k, v in raw.items() if k != "target_source"} | {"target_source": "inferred"}
+    assert results.loads(json.dumps(raw).encode()) == rec and not rec.extra
+    for bad, fragment in [
+        ({"target_source": "guess"}, "one of flag"),
+        ({"target": None, "target_source": "flag"}, "without a target"),
+    ]:
+        with pytest.raises(RecordError, match=fragment):
+            results.loads(json.dumps({**json.loads(text), **bad}).encode())
+    with pytest.raises(UsageError):
+        make(target="main", target_source="nope")
+    with pytest.raises(UsageError):
+        make(target_source="flag")  # no target
+    v1 = json.loads(results.dumps(make(version=1)))
+    v1["target_source"] = "flag"
+    with pytest.raises(RecordError):
+        results.loads(json.dumps(v1).encode())
+
+
+# --- the over-budget change (DD9) ---------------------------------------------------------------
+def over_change(**kw):
+    args = dict(
+        hash=None, bytes=0, files=0, fill=None, manifest=None, truncated=0, cut=2,
+        stored="over_budget",
+    )  # fmt: skip
+    return full_change(**{**args, **kw})
+
+
+def test_an_over_budget_change_round_trips_with_stored_last(tmp_path):
+    rec = with_change(over_change())
+    text = results.dumps(rec)
+    ch = json.loads(text)["change"]
+    assert list(ch)[-1] == "stored" and ch["stored"] == "over_budget" and ch["hash"] is None
+    assert "manifest" not in ch and "fill" not in ch  # null, as 0.2.0 writes a hashless change
+    p = tmp_path / "r.json"
+    p.write_text(text)
+    back = results.read(p)
+    assert back == rec and back.change.stored == "over_budget" and results.dumps(back) == text
+    # a change that is stored has no `stored` key at all
+    assert "stored" not in results.change_to_json(full_change())
+
+
+@pytest.mark.parametrize(
+    "kw, fragment",
+    [
+        ({"stored": "full"}, "`stored`"),
+        ({"stored": ""}, "`stored`"),
+        ({"stored": 1}, "`stored`"),
+        ({"hash": DH}, "over_budget"),
+        ({"manifest": MH}, "over_budget"),
+        ({"fill": "tiers-shares/1"}, "over_budget"),
+        ({"bytes": 1}, "bytes|over_budget"),
+        ({"files": 1}, "no bytes or files"),
+        ({"truncated": 1}, "over_budget"),
+        ({"cut": 0}, "over_budget"),
+        ({"truncated": None}, "`stored` needs"),
+        ({"fingerprint": None}, "`stored` needs"),
+    ],
+)
+def test_the_over_budget_shape_is_validated_strictly(tmp_path, kw, fragment):
+    with pytest.raises(RecordError, match=fragment):
+        results.dumps(with_change(over_change(**kw)))
+    good = json.loads(results.dumps(with_change(over_change())))
+    for k, v in kw.items():
+        good["change"][k] = v
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps(good))
+    with pytest.raises(RecordError, match=fragment):
+        results.read(p)
+
+
+def test_stored_needs_the_counts():
+    bare = results.Change(None, 0, 0, 0, 1, "head", stored="over_budget")
+    with pytest.raises(RecordError, match="stored"):
+        results.dumps(with_change(bare))
+
+
+@pytest.mark.parametrize(
+    "args, want",
+    [
+        (dict(repeat=True, has_stored=True, used=10**9, size=10**9, partial=False), True),
+        (dict(repeat=False, has_stored=False, used=10**9, size=10**9, partial=False), True),
+        (dict(repeat=False, has_stored=True, used=10**9, size=10**9, partial=True), True),
+        (dict(repeat=False, has_stored=True, used=100, size=60, partial=False), True),
+        (dict(repeat=False, has_stored=True, used=100, size=61, partial=False), False),
+        (dict(repeat=False, has_stored=True, used=0, size=161, partial=False), False),
+    ],
+)
+def test_decide_storage_rules(monkeypatch, args, want):
+    monkeypatch.setattr(results, "KEY_CHANGE_BUDGET", 160)
+    assert results._decide_storage(**args) is want
+
+
+def test_the_key_budget_is_160_kb():
+    assert results.KEY_CHANGE_BUDGET == 160 * 1024
+
+
+# --- the trace (DD10) -------------------------------------------------------------------------
+def _manifest(*entries, unlisted=0, diff="a" * 64):
+    from doodlebug import change
+
+    return change.manifest_bytes(entries, diff, unlisted_extra=unlisted).decode()
+
+
+def _entry(path, kind="source", recency="committed", kept="whole", status="M"):
+    from doodlebug.change import Entry
+
+    return Entry(path, status, kind, recency, 1, 1, kept, 3 if kept == "truncated" else None)
+
+
+def test_the_trace_cap_is_1024_bytes():
+    assert results.MAX_TRACE == 1024
+
+
+def test_a_trace_lists_paths_in_fill_order_whatever_the_status():
+    m = _manifest(
+        _entry("z/doc.md", "other", "committed", "cut"),
+        _entry("t/test_a.py", "test", "uncommitted"),
+        _entry("src/b.py", "source", "committed"),
+        _entry("src/a.py", "source", "committed", "truncated"),
+        _entry("src/c.py", "source", "uncommitted", "cut"),
+    )
+    t = results.build_trace(m, 4)
+    assert t.paths == ("src/c.py", "src/a.py", "src/b.py", "t/test_a.py", "z/doc.md")
+    assert (t.total, t.unlisted, t.withheld) == (5, 0, 4)
+
+
+def test_a_trace_stops_at_the_first_path_that_does_not_fit():
+    big = [_entry(f"src/{i:03d}_" + "x" * 90 + ".py") for i in range(20)]
+    t = results.build_trace(_manifest(*big, _entry("zz.py")), 0)
+    used = sum(len(p.encode()) + 1 for p in t.paths)
+    assert used <= results.MAX_TRACE and len(t.paths) < 20
+    assert t.total == 21 and t.unlisted == 21 - len(t.paths)
+    # exactly full still fits; one byte more does not
+    exact = "p" * (results.MAX_TRACE - 1)
+    assert results.build_trace(_manifest(_entry(exact)), 0).paths == (exact,)
+    assert results.build_trace(_manifest(_entry(exact + "p")), 0).paths == ()
+    # a later short path is not taken past the first that does not fit
+    t = results.build_trace(_manifest(_entry("a" * 1000), _entry("b" * 100), _entry("c")), 0)
+    assert t.paths == ("a" * 1000,) and t.unlisted == 2
+
+
+def test_a_first_path_that_is_too_long_gives_an_empty_trace():
+    t = results.build_trace(_manifest(_entry("p" * 2000)), 2)
+    assert t == results.Trace((), 1, 1, 2)
+    results.validate(replace(make(), trace=t))
+
+
+def test_a_trace_counts_the_manifests_unlisted():
+    t = results.build_trace(_manifest(_entry("a.py"), _entry("b.py"), unlisted=7), 1)
+    assert (t.paths, t.total, t.unlisted) == (("a.py", "b.py"), 9, 7)
+
+
+def test_a_manifest_that_fails_the_parser_gives_no_trace():
+    secret = "AKIA" + "ABCDEFGHIJKLMNOP"
+    assert results.build_trace(_manifest(_entry("src/" + secret + ".py")), 0) is None
+    assert results.build_trace(_manifest(_entry(".env")), 0) is None
+    assert results.build_trace("{not json", 0) is None
+    assert results.build_trace("[]", 0) is None
+    assert results.build_trace(_manifest(_entry("a.py")), 0, diff_hash="b" * 64) is None
+    assert results.build_trace(_manifest(_entry("a.py")) + " ", 0) is None  # not canonical
+    assert results.build_trace(_manifest(_entry("a.py")), 0, diff_hash="a" * 64) is not None
+
+
+def test_path_ok_is_public_and_keeps_its_old_name():
+    assert runstate.path_ok("src/a.py") and not runstate.path_ok(".env")
+    assert runstate._path_ok is runstate.path_ok
+
+
+def _traced(**kw):
+    t = results.Trace(**{"paths": ("a.py", "b.py"), "total": 3, "unlisted": 1, "withheld": 0, **kw})
+    return replace(make(), trace=t)
+
+
+def test_a_trace_round_trips_and_sits_after_change(tmp_path):
+    rec = _traced()
+    text = results.dumps(rec)
+    assert list(json.loads(text))[-2:] == ["change", "trace"]
+    assert list(json.loads(text)["trace"]) == ["paths", "total", "unlisted", "withheld"]
+    assert results.loads(text.encode()) == rec
+    path = tmp_path / "r.json"
+    results.write(rec, path)
+    assert results.read(path).trace == rec.trace
+    assert results.dumps(results.read(path)) == text
+
+
+@pytest.mark.parametrize(
+    "kw, msg",
+    [
+        ({"paths": ("a.py", "a.py"), "total": 2, "unlisted": 0}, "unique"),
+        ({"paths": ("",), "total": 1, "unlisted": 0}, "non-empty"),
+        ({"paths": (1,), "total": 1, "unlisted": 0}, "non-empty"),
+        ({"paths": ("x" * 301,), "total": 1, "unlisted": 0}, "longer than"),
+        ({"paths": tuple(f"{i:03d}" + "y" * 96 for i in range(11)), "total": 11,
+          "unlisted": 0}, "bytes"),
+        ({"unlisted": 2}, "unlisted"),
+        ({"total": -1, "unlisted": -3}, "total"),
+        ({"total": True}, "total"),
+        ({"withheld": -1}, "withheld"),
+        ({"withheld": 1.5}, "withheld"),
+        ({"unlisted": "1"}, "unlisted"),
+    ],
+)  # fmt: skip
+def test_the_trace_is_validated_structurally(kw, msg):
+    with pytest.raises(RecordError, match=msg):
+        results.validate(_traced(**kw))
+
+
+def test_a_trace_beside_a_stored_manifest_or_in_version_1_is_refused(tmp_path):
+    stored = results.Change(
+        "a" * 64, 1, 1, 0, 0, "head", fingerprint="1" * 40, fill="tiers-shares/1",
+        manifest="b" * 64, truncated=0, withheld_by={"name": 0, "size": 0, "secret": 0},
+        withheld_kinds={"source": 0, "test": 0, "other": 0},
+    )  # fmt: skip
+    with pytest.raises(RecordError, match="stored manifest"):
+        results.validate(replace(_traced(), change=stored))
+    with pytest.raises(RecordError, match="version 1"):
+        results.validate(replace(_traced(), version=1))
+    raw = json.loads(results.dumps(_traced()))
+    raw["schema"] = "doodlebug.record/1"
+    for k in ("state", "change", "target_source"):
+        raw.pop(k, None)
+    with pytest.raises(RecordError, match="version 1"):
+        results.from_json(raw)
+    # hand-edited files: a bad key, a bad type
+    raw = json.loads(results.dumps(_traced()))
+    raw["trace"] = []
+    with pytest.raises(RecordError):
+        results.from_json(raw)
+
+
+def test_an_unknown_trace_key_is_kept_and_rewritten():
+    raw = json.loads(results.dumps(_traced()))
+    raw["trace"]["zz"] = [1]
+    raw["trace"]["aa"] = 2
+    rec = results.from_json(raw)
+    assert rec.trace.extra == {"zz": [1], "aa": 2}
+    out = json.loads(results.dumps(rec))["trace"]
+    assert list(out)[-2:] == ["aa", "zz"] and out["zz"] == [1]
+    assert results.from_json(json.loads(results.dumps(rec))) == rec
+
+
+def test_a_small_run_of_a_big_tier_keeps_the_list_form():
+    tier = frozenset(f"t{i:03d}.py" for i in range(90))
+    files = sorted(tier)[:3]
+    ran = add(make(), [ex(f, "passed", file=f) for f in files], universe={"all": tier}).record
+    a = ran.attempts[0].ran
+    assert a.tier is None and a.tier_except is None and a.ids == tuple(files)
+    big = sorted(tier)[:60]  # 30 exceptions against 60 ids: the near form
+    b = add(make(), [ex(f, "passed", file=f) for f in big], universe={"all": tier}).record
+    assert b.attempts[0].ran.tier_except is not None
+
+
+def test_a_path_that_fails_path_ok_is_not_refused_on_read():
+    # privacy is enforced when a trace is written; a tightened deny list must not orphan records
+    rec = _traced(paths=(".env", "b.py"))
+    assert results.from_json(json.loads(results.dumps(rec))).trace.paths == (".env", "b.py")

@@ -9,13 +9,15 @@ hashed raw (no clean filter, textconv or external diff ever runs; a symlink is i
 the fingerprint is an equality key only: it can differ across machines and it is not comparable
 with discovery's blob ids.
 
-The change is the diff of that tree against the merge base (or HEAD), cut to 64 KB. Nothing private
-goes into it: a deny list by name, a size limit, and a scan of every line of a file's section for
+The change is the diff of that tree against the merge base (or HEAD), filled into 64 KB by
+``change.fill`` and listed by a manifest. Nothing private goes into it: a deny list by name, a
+secret-shaped path, a size limit on the blobs, and a scan of every line of a file's whole diff for
 secrets withhold the whole file, and a withheld file is counted but never named.
 
-This module imports only ``git``, ``config`` and ``discover`` (no ``results``, no ``mapping``, no
-engine, pipeline, cache or model code). The state file (``doodlebug.runstate/1``) is untrusted when
-read back.
+This module imports only ``git``, ``change``, ``config``, ``discover`` and ``errors`` (no
+``results``, no ``mapping``, no engine, pipeline, cache or model code). The state file
+(``doodlebug.runstate/2``, which carries the manifest beside the diff) is untrusted when read
+back.
 """
 
 from __future__ import annotations
@@ -36,17 +38,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from doodlebug import git
+from doodlebug import change, git
 from doodlebug.config import Config
 from doodlebug.discover import discover
 from doodlebug.errors import GitError, UsageError
 
-SCHEMA = "doodlebug.runstate/1"
+SCHEMA = "doodlebug.runstate/2"
 CAPTURED = ("begin", "record", "commit")
 AGAINST = ("base", "head")
 
 MAX_STATE_BYTES = 8 * 1024 * 1024  # a state file is refused past this, on write and on read
-MAX_DIFF = 64 * 1024  # the stored diff, and the largest section or blob it may hold
+MAX_DIFF = 64 * 1024  # the stored diff (the total; a section may be any size up to the scan limit)
+MAX_SCAN = 1024 * 1024  # a file with a blob over this is withheld (reason `size`)
+SCAN_BUDGET = 16 * 1024 * 1024  # patch text read and scanned in all; past it files are cut
+CHUNK_SCAN = 4 * 1024 * 1024  # both blob sizes of the files in one `diff-tree -p` call
 BIG_FILE = 8 * 1024 * 1024  # a candidate over this is fingerprinted without being stored
 MAX_DIFF_FILES = 20000  # above this many eligible files no diff is stored
 CHUNK_PATHS = 500  # paths in one `diff-tree -p` call
@@ -149,6 +154,13 @@ def is_artifact(path: str) -> bool:
     return any(fnmatch.fnmatchcase(parts[-1], pat) for pat in ARTIFACT_NAMES)
 
 
+_REASONS = ("name", "size", "secret")
+
+
+def _zeros(keys: Iterable[str]) -> dict[str, int]:
+    return {k: 0 for k in keys}
+
+
 # --- the state --------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class RunState:
@@ -170,6 +182,13 @@ class RunState:
     repo_id: str
     seconds: float
     notes: tuple[str, ...] = field(default_factory=tuple)
+    manifest: str | None = None
+    manifest_hash: str | None = None
+    truncated: int = 0
+    withheld_by: Mapping[str, int] = field(default_factory=lambda: _zeros(_REASONS))
+    withheld_kinds: Mapping[str, int] = field(default_factory=lambda: _zeros(change.KINDS))
+    fill: str | None = None
+    target_source: str | None = None  # "flag" (--target) when `target` is set; else None
 
 
 def _now_text(now: Callable[[], datetime] | None) -> str:
@@ -435,9 +454,17 @@ class _Diff:
     files: int
     withheld: int
     cut: int
+    truncated: int = 0
+    withheld_by: Mapping[str, int] = field(default_factory=lambda: _zeros(_REASONS))
+    withheld_kinds: Mapping[str, int] = field(default_factory=lambda: _zeros(change.KINDS))
+    manifest: str | None = None
+    manifest_hash: str | None = None
+    fill: str | None = None
 
 
 _NO_DIFF = _Diff(None, None, 0, 0, 0, 0)
+
+
 _UNQUOTE = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
 
 
@@ -512,29 +539,54 @@ def _u8(s: str) -> int:
     return len(s.encode("utf-8", "replace"))
 
 
-def _finish(units: list[tuple[str, str]], test_paths: frozenset[str], withheld: int) -> _Diff:
-    """Order (code before tests, each by path), apply the cap at file boundaries."""
-    by_path: dict[str, list[str]] = {}
-    for path, section in units:
-        by_path.setdefault(path, []).append(section)
-    ordered = sorted(by_path, key=lambda p: (p in test_paths, p))
-    kept: list[str] = []
-    used = 0
-    cut = 0
-    full = False
-    for path in ordered:
-        text = "".join(by_path[path])
-        if full or used + _u8(text) > MAX_DIFF:
-            full = True
-            cut += 1
-            continue
-        kept.append(text)
-        used += _u8(text)
-    text = "".join(kept)
-    if not text:
-        return _Diff(None, None, 0, 0, withheld, cut)
-    raw = text.encode("utf-8")
-    return _Diff(text, hashlib.sha256(raw).hexdigest(), len(raw), len(kept), withheld, cut)
+def _raw_list(
+    run: Callable[..., bytes], a: str, b: str, spec: list[str]
+) -> list[tuple[str, str, str, str, str, str]]:
+    """``diff-tree --raw`` from tree ``a`` to tree ``b`` as (old mode, new mode, old sha, new sha,
+    status, path), with the results directory left out."""
+    raw = run(
+        "diff-tree",
+        "-r",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        a,
+        b,
+        *(["--", *spec] if spec else []),
+    ).split(b"\0")
+    out = []
+    for meta, path in zip(raw[0::2], raw[1::2], strict=False):
+        f = meta.lstrip(b":").decode("ascii", "replace").split(" ")
+        if len(f) >= 5:
+            out.append((f[0], f[1], f[2], f[3], f[4][:1], git._text(path)))
+    return out
+
+
+def _numstat(
+    run: Callable[..., bytes], ref: str, tree: str, entries: list
+) -> dict[str, tuple[int | None, int | None]]:
+    """Added and removed line counts of ``entries`` (None for a binary file), without any patch."""
+    out: dict[str, tuple[int | None, int | None]] = {}
+    for chunk in _chunks(entries, max_paths=MAX_DIFF_FILES):
+        data = run(
+            "diff-tree",
+            "-r",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            ref,
+            tree,
+            "--",
+            *(f":(top,literal){e[5]}" for e in chunk),
+        )
+        for rec in git._text(data).split("\0"):
+            f = rec.lstrip("\n").split("\t", 2)
+            if len(f) == 3:
+                a, r = f[0], f[1]
+                ok = a.isdigit() and r.isdigit()
+                out[f[2]] = (int(a), int(r)) if ok else (None, None)
+    return out
 
 
 def _build_diff(
@@ -546,33 +598,37 @@ def _build_diff(
     results_rel: str | None,
     test_paths: frozenset[str],
     artifacts: frozenset[str],
-    commit_mode: bool,
+    filter_artifacts: bool,
     notes: list[str],
+    head_tree: str | None = None,
+    recency: str = "uncommitted",
+    max_scan: int = MAX_SCAN,
+    scan_budget: int = SCAN_BUDGET,
+    per_file: int = change.PER_FILE,
+    test_reserve: float = change.TEST_RESERVE,
+    cap: int = MAX_DIFF,
 ) -> _Diff:
-    """The patch from ``ref`` to ``tree``, with every withholding rule applied."""
+    """The change from ``ref`` to ``tree``: every withholding rule, then ``change.fill``.
+
+    ``filter_artifacts`` leaves added run artifacts out (whenever ``ref`` is a base's tree).
+    Every file is ``recency`` (``uncommitted`` for a run against HEAD, ``committed`` for a
+    commit) unless ``head_tree`` is given: then a file also in the HEAD-to-``tree`` list is
+    ``uncommitted`` and the others ``committed``."""
+    cap = min(cap, MAX_DIFF)
     spec = [f":(exclude,top,literal){results_rel}"] if results_rel else []
-    raw = run(
-        "diff-tree",
-        "-r",
-        "--raw",
-        "-z",
-        "--no-renames",
-        "--no-abbrev",
-        ref,
-        tree,
-        *(["--", *spec] if spec else []),
-    ).split(b"\0")
-    entries = []  # (old mode, new mode, old sha, new sha, status, path)
-    for meta, path in zip(raw[0::2], raw[1::2], strict=False):
-        f = meta.lstrip(b":").decode("ascii", "replace").split(" ")
-        if len(f) >= 5:
-            entries.append((f[0], f[1], f[2], f[3], f[4][:1], git._text(path)))
-    if commit_mode:  # a committed run artifact is not part of the change either
+    entries = _raw_list(run, ref, tree, spec)
+    if filter_artifacts:  # a committed run artifact is not part of the change either
         entries = [
             e for e in entries if not (e[4] == "A" and (is_artifact(e[5]) or e[5] in artifacts))
         ]
     if not entries:
         return _NO_DIFF
+    moved: set[str] | None = None  # None: every file is `recency`
+    if head_tree is not None and ref != head_tree:
+        # a clean tree (``tree == head_tree``) moved nothing since HEAD: every file is committed
+        moved = (
+            set() if tree == head_tree else {e[5] for e in _raw_list(run, head_tree, tree, spec)}
+        )
 
     zeros = {"0" * len(e[3]) for e in entries}
     wanted = sorted(
@@ -593,30 +649,55 @@ def _build_diff(
             elif parts:
                 size[parts[0]] = None  # missing: a large file kept out of the temporary store
 
-    withheld = 0
+    by = _zeros(_REASONS)
+    kinds = _zeros(change.KINDS)
     eligible: list[tuple] = []
+    kind_of: dict[str, str] = {}
+    weight: dict[str, int] = {}
+
+    def withhold(path: str, reason: str) -> None:
+        by[reason] += 1
+        kinds[change.kind_of(path, test_paths)] += 1
+
     for e in entries:
         path = e[5]
         try:
             path.encode("utf-8")
         except UnicodeEncodeError:
-            withheld += 1  # a path that is not text cannot be matched in the patch
+            withhold(path, "name")  # a path that is not text cannot be matched in the patch
             continue
-        if denied(path):
-            withheld += 1
+        if denied(path) or has_secret(path):
+            withhold(path, "name")
             continue
         sizes = [size.get(sha, 0) for mode, sha in ((e[0], e[2]), (e[1], e[3])) if sha not in zeros]
-        if any(s is None or s > MAX_DIFF for s in sizes):
-            withheld += 1
+        if any(s is None for s in sizes) or any(s is not None and s > max_scan for s in sizes):
+            withhold(path, "size")
             continue
+        kind_of[path] = change.kind_of(path, test_paths)
+        weight[path] = sum(s or 0 for s in sizes)
         eligible.append(e)
+    withheld = sum(by.values())
+
+    def result(**kw: Any) -> _Diff:
+        return replace(_NO_DIFF, withheld=withheld, withheld_by=by, withheld_kinds=kinds, **kw)
+
     if len(eligible) > MAX_DIFF_FILES:
         notes.append(f"the change touches more than {MAX_DIFF_FILES} files: no diff is stored")
-        return replace(_NO_DIFF, withheld=withheld)
+        return result()
 
-    units: list[tuple[str, str]] = []
-    expected: Counter = Counter()
-    for chunk in _chunks(eligible):
+    def rec_of(path: str) -> str:
+        return recency if moved is None else ("uncommitted" if path in moved else "committed")
+
+    eligible.sort(key=lambda e: (change.tier_of(kind_of[e[5]], rec_of(e[5])), e[5]))
+    units: list[change.Unit] = []
+    scanned = 0
+    cut_entries: list[tuple] = []  # past the scan budget: never read, never stored
+    over = False
+    for chunk in _chunks(eligible, lambda e: weight[e[5]], CHUNK_SCAN):
+        if over or scanned >= scan_budget:
+            over = True
+            cut_entries.extend(chunk)
+            continue
         exp = Counter({e[5]: 2 if e[4] == "T" else 1 for e in chunk})
         patch = run(
             "diff-tree",
@@ -636,54 +717,107 @@ def _build_diff(
         secs = _sections(patch)
         if secs is None or Counter(p for p, _ in secs) != exp:
             notes.append("the patch did not match the list of changed files: no diff is stored")
-            return replace(_NO_DIFF, withheld=withheld)
-        units.extend(secs)
-        expected.update(exp)
+            return result()
+        grouped: dict[str, list[str]] = {}
+        for path, section in secs:
+            grouped.setdefault(path, []).append(section)
+        for e in chunk:  # fill order, not git's path order
+            path = e[5]
+            if over:
+                cut_entries.append(e)
+                continue
+            text = "".join(grouped[path])
+            if scanned + _u8(text) > scan_budget:
+                over = True
+                cut_entries.append(e)
+                continue
+            scanned += _u8(text)
+            if has_secret(text):
+                by["secret"] += 1
+                kinds[kind_of[path]] += 1
+                continue
+            units.append(change.Unit(path, e[4], kind_of[path], rec_of(path), tuple(grouped[path])))
+    withheld = sum(by.values())
+    if cut_entries:
+        notes.append(
+            f"the scan budget cut {len(cut_entries)} file(s): named in the manifest, no content"
+        )
+    cut_info: list[change.Entry] = []
+    if cut_entries:
+        stats = _numstat(run, ref, tree, cut_entries)
+        for e in cut_entries:
+            added, removed = stats.get(e[5], (None, None))
+            cut_info.append(
+                change.Entry(e[5], e[4], kind_of[e[5]], rec_of(e[5]), added, removed, "cut")
+            )
+    filled = change.fill(units, cap=cap, per_file=per_file, test_reserve=test_reserve)
+    cut = filled.cut + len(cut_info)
+    if filled.text is None or filled.hash is None:
+        return result(cut=cut)
+    listing = [*filled.entries, *cut_info]
+    mbytes = change.manifest_bytes(listing, filled.hash)
+    listed = {e["path"] for e in json.loads(mbytes)["entries"]}
+    assert all(e.path in listed for e in filled.entries if e.kept != "cut"), "a kept file unlisted"
+    return result(
+        text=filled.text,
+        hash=filled.hash,
+        bytes=filled.bytes,
+        files=filled.files,
+        cut=cut,
+        truncated=filled.truncated,
+        manifest=mbytes.decode("ascii"),
+        manifest_hash=hashlib.sha256(mbytes).hexdigest(),
+        fill=change.FILL,
+    )
 
-    kept: list[tuple[str, str]] = []
-    bad: set[str] = set()
-    for path, section in units:
-        if _u8(section) > MAX_DIFF or has_secret(section):
-            bad.add(path)
-    for path, section in units:
-        if path not in bad:
-            kept.append((path, section))
-    withheld += len(bad)
-    return _finish(kept, test_paths, withheld)
 
-
-def _chunks(entries: list) -> Iterable[list]:
+def _chunks(
+    entries: list,
+    weight: Callable[[tuple], int] | None = None,
+    max_weight: int | None = None,
+    max_paths: int | None = None,
+) -> Iterable[list]:
+    """Consecutive entries in groups of at most CHUNK_PATHS paths and CHUNK_ARGS bytes of
+    arguments, and (with ``weight``) ``max_weight`` of blob bytes; one entry is always a chunk."""
     chunk: list = []
     size = 0
+    heavy = 0
     for e in entries:
         n = len(e[5].encode("utf-8", "replace")) + 24
-        if chunk and (len(chunk) >= CHUNK_PATHS or size + n > CHUNK_ARGS):
+        w = weight(e) if weight else 0
+        if chunk and (
+            len(chunk) >= (CHUNK_PATHS if max_paths is None else max_paths)
+            or size + n > CHUNK_ARGS
+            or (max_weight is not None and heavy + w > max_weight)
+        ):
             yield chunk
-            chunk, size = [], 0
+            chunk, size, heavy = [], 0, 0
         chunk.append(e)
         size += n
+        heavy += w
     if chunk:
         yield chunk
 
 
-def recheck_diff(text: str, test_paths: frozenset[str]) -> tuple[str | None, int, str | None]:
+def recheck_diff(
+    text: str, test_paths: frozenset[str]
+) -> tuple[str | None, dict[str, str], str | None]:
     """Apply the withholding rules again to a stored diff's text (a state file is untrusted):
-    ``(new text, files withheld now, None)``, or ``(None, 0, the reason)`` for a diff that does not
-    parse or is over the cap."""
+    ``(new text, {dropped path: "name" or "secret"}, None)``, or ``(None, {}, the reason)`` for a
+    diff that does not parse or is over the cap. Only the kept text is rechecked (by name, by path
+    secret and by content secret), not section sizes."""
     secs = _sections(text)
     if secs is None:
-        return None, 0, "its diff does not parse"
+        return None, {}, "its diff does not parse"
     if _u8(text) > MAX_DIFF:
-        return None, 0, "its diff is over the size cap"
-    kept = []
-    bad = set()
+        return None, {}, "its diff is over the size cap"
+    bad: dict[str, str] = {}
     for path, section in secs:
-        if denied(path) or _u8(section) > MAX_DIFF or has_secret(section):
-            bad.add(path)
-    for path, section in secs:
-        if path not in bad:
-            kept.append((path, section))
-    return "".join(s for _, s in kept), len(bad), None
+        if denied(path) or has_secret(path):
+            bad[path] = "name"
+        elif has_secret(section):
+            bad.setdefault(path, "secret")
+    return "".join(sec for path, sec in secs if path not in bad), bad, None
 
 
 # --- capture ----------------------------------------------------------------------------------
@@ -703,27 +837,59 @@ def _test_paths(tests: Mapping[str, Mapping[str, Any]]) -> frozenset[str]:
     return frozenset(p for t in tests.values() for p in t["members"])
 
 
+def resolve_target(
+    repo: git.Repo, config: Config, flag: str | None
+) -> tuple[str | None, str | None, str | None]:
+    """Which branch a change is measured from: ``(target, source, note)``, the first that applies
+    of ``--target`` (``flag``), ``[results] target`` (``config``), the branch ``origin/HEAD``
+    points to (``inferred``), else ``(None, None, None)``. The note says which applied."""
+    if flag is not None:
+        return flag, "flag", f"the target is {flag} (from --target)"
+    if config.results_target is not None:
+        name = config.results_target
+        return name, "config", f"the target is {name} (from [results] target)"
+    inferred = git.origin_head(repo)
+    if inferred is not None:
+        return inferred, "inferred", f"the target is {inferred} (from origin/HEAD)"
+    return None, None, None
+
+
 def base_of(repo: git.Repo, commit: str, target: str | None, notes: list[str]) -> str | None:
-    """The merge base of ``commit`` and the target branch, or None with a note saying why."""
+    """The merge base of ``commit`` and the target branch, or None with a note saying why.
+
+    The merge base is taken with the remote's and the local branch, where each exists; of two
+    different bases the one that descends from the other wins, else (diverged) the remote's."""
     if target is None:
         return None
     if git.is_shallow(repo):
         notes.append("history is shallow; base not recorded (fetch with fetch-depth: 0)")
         return None
+    bases: list[str | None] = []
     for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
         try:
             tip = git.resolve_commit(repo, ref)
         except (GitError, UsageError):
             continue
         try:
-            base = git.merge_base(repo, commit, tip)
+            bases.append(git.merge_base(repo, commit, tip))
         except GitError:
-            base = None
-        if base is None:
-            notes.append(f"{target} shares no history with the commit; base not recorded")
-        return base
-    notes.append("the target branch is not available locally; base not recorded")
-    return None
+            bases.append(None)
+    if not bases:
+        notes.append("the target branch is not available locally; base not recorded")
+        return None
+    found = [b for b in bases if b]
+    if not found:
+        notes.append(f"{target} shares no history with the commit; base not recorded")
+        return None
+    if len(found) == 1 or found[0] == found[1]:
+        return found[0]
+    remote, local = found
+    try:
+        if git.is_ancestor(repo, remote, local):
+            return local
+    except GitError:
+        pass
+    return remote  # the remote's base descends from the local one, or they have diverged
 
 
 def capture(
@@ -732,11 +898,17 @@ def capture(
     *,
     results_rel: str | None,
     target: str | None = None,
+    target_source: str | None = None,
     diff: bool = True,
     now: Callable[[], datetime] | None = None,
     timeout: float = 60,
     captured: str = "record",
     artifacts: Iterable[str] = (),
+    max_scan: int = MAX_SCAN,
+    scan_budget: int = SCAN_BUDGET,
+    per_file: int = change.PER_FILE,
+    test_reserve: float = change.TEST_RESERVE,
+    cap: int = MAX_DIFF,
 ) -> RunState:
     """Fingerprint the working tree as it is, and the change from the base (or HEAD) to it.
 
@@ -777,8 +949,14 @@ def capture(
                 results_rel=rel,
                 test_paths=_test_paths(tests),
                 artifacts=arts,
-                commit_mode=False,
+                filter_artifacts=base is not None,
                 notes=notes,
+                head_tree=head_tree if base else None,
+                max_scan=max_scan,
+                scan_budget=scan_budget,
+                per_file=per_file,
+                test_reserve=test_reserve,
+                cap=cap,
             )
         rid = repo_id(repo)
     finally:
@@ -798,6 +976,13 @@ def capture(
         files=stored.files,
         withheld=stored.withheld,
         cut=stored.cut,
+        manifest=stored.manifest,
+        manifest_hash=stored.manifest_hash,
+        truncated=stored.truncated,
+        withheld_by=stored.withheld_by,
+        withheld_kinds=stored.withheld_kinds,
+        fill=stored.fill,
+        target_source=(target_source or "flag") if target else None,
         created=_now_text(now),
         repo_id=rid,
         seconds=round(time.monotonic() - started, 3),
@@ -811,11 +996,17 @@ def for_commit(
     commit: str,
     *,
     target: str | None = None,
+    target_source: str | None = None,
     diff: bool = True,
     now: Callable[[], datetime] | None = None,
     timeout: float = 60,
     results_rel: str | None = None,
     artifacts: Iterable[str] = (),
+    max_scan: int = MAX_SCAN,
+    scan_budget: int = SCAN_BUDGET,
+    per_file: int = change.PER_FILE,
+    test_reserve: float = change.TEST_RESERVE,
+    cap: int = MAX_DIFF,
 ) -> RunState:
     """The state of a commit with no working tree (CI): its tree is the fingerprint, and the
     change is ``base..commit`` under the same rules."""
@@ -843,8 +1034,14 @@ def for_commit(
             results_rel=_norm_rel(results_rel) if results_rel else None,
             test_paths=_test_paths(tests),
             artifacts=frozenset(_norm_rel(a) for a in artifacts),
-            commit_mode=True,
+            filter_artifacts=True,
             notes=notes,
+            recency="committed",
+            max_scan=max_scan,
+            scan_budget=scan_budget,
+            per_file=per_file,
+            test_reserve=test_reserve,
+            cap=cap,
         )
     return RunState(
         commit=commit_id,
@@ -861,6 +1058,13 @@ def for_commit(
         files=stored.files,
         withheld=stored.withheld,
         cut=stored.cut,
+        manifest=stored.manifest,
+        manifest_hash=stored.manifest_hash,
+        truncated=stored.truncated,
+        withheld_by=stored.withheld_by,
+        withheld_kinds=stored.withheld_kinds,
+        fill=stored.fill,
+        target_source=(target_source or "flag") if target else None,
         created=_now_text(now),
         repo_id=repo_id(repo),
         seconds=round(time.monotonic() - started, 3),
@@ -947,7 +1151,14 @@ def to_json(state: RunState) -> dict:
             "files": state.files,
             "withheld": state.withheld,
             "cut": state.cut,
+            "manifest": state.manifest,
+            "manifest_hash": state.manifest_hash,
+            "truncated": state.truncated,
+            "withheld_by": dict(state.withheld_by),
+            "withheld_kinds": dict(state.withheld_kinds),
+            "fill": state.fill,
         },
+        "target_source": state.target_source,
         "seconds": state.seconds,
         "notes": list(state.notes),
     }
@@ -976,9 +1187,29 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CREATED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 _TOP = {
     "schema", "repo_id", "created", "captured", "commit", "base", "target", "against",
-    "fingerprint", "dirty", "tests", "change", "seconds", "notes",
+    "fingerprint", "dirty", "tests", "change", "seconds", "notes", "target_source",
 }  # fmt: skip
-_CHANGE = {"diff", "hash", "bytes", "files", "withheld", "cut"}
+_CHANGE = {
+    "diff", "hash", "bytes", "files", "withheld", "cut",
+    "manifest", "manifest_hash", "truncated", "withheld_by", "withheld_kinds", "fill",
+}  # fmt: skip
+_TARGET_SOURCES = ("flag", "config", "inferred")
+
+
+def path_ok(path: str) -> bool:
+    """Whether a path may be recorded: not deny-listed, no secret shape."""
+    return not denied(path) and not has_secret(path)
+
+
+_path_ok = path_ok
+
+
+def _counts(v: object, keys: tuple[str, ...], total: int, what: str) -> dict[str, int]:
+    _need(isinstance(v, dict) and set(v) == set(keys), f"bad `{what}`")
+    assert isinstance(v, dict)
+    out = {k: _int(v[k], what) for k in keys}
+    _need(sum(out.values()) == total, f"`{what}` does not sum to `withheld`")
+    return out
 
 
 def _need(cond: bool, what: str) -> None:
@@ -1032,6 +1263,11 @@ def from_json(raw: object) -> RunState:
     _need(type(raw["dirty"]) is bool, "bad `dirty`")
     target = raw["target"]
     _need(target is None or (isinstance(target, str) and 0 < len(target) <= 200), "bad `target`")
+    source = raw["target_source"]
+    if target is None:
+        _need(source is None, "`target_source` is set without a `target`")
+    else:
+        _need(source in _TARGET_SOURCES, "bad `target_source`")
     _need(raw["against"] == ("base" if base else "head"), "`against` does not match `base`")
     seconds = raw["seconds"]
     _need(type(seconds) in (int, float) and 0 <= seconds < 1e7, "bad `seconds`")
@@ -1055,13 +1291,21 @@ def from_json(raw: object) -> RunState:
             "expensive": entry["expensive"],
             "members": [_rel_path(m, "a member") for m in members],
         }
-    change = raw["change"]
-    _need(isinstance(change, dict) and set(change) == _CHANGE, "bad `change`")
-    diff, dhash = change["diff"], change["hash"]
-    nbytes, files = _int(change["bytes"], "bytes"), _int(change["files"], "files")
-    withheld, cut = _int(change["withheld"], "withheld"), _int(change["cut"], "cut")
+    ch = raw["change"]
+    _need(isinstance(ch, dict) and set(ch) == _CHANGE, "bad `change`")
+    diff, dhash = ch["diff"], ch["hash"]
+    nbytes, files = _int(ch["bytes"], "bytes"), _int(ch["files"], "files")
+    withheld, cut = _int(ch["withheld"], "withheld"), _int(ch["cut"], "cut")
+    truncated = _int(ch["truncated"], "truncated")
+    by = _counts(ch["withheld_by"], _REASONS, withheld, "withheld_by")
+    kinds = _counts(ch["withheld_kinds"], change.KINDS, withheld, "withheld_kinds")
+    manifest, mhash, fill = ch["manifest"], ch["manifest_hash"], ch["fill"]
     if diff is None:
         _need(dhash is None and nbytes == 0 and files == 0, "an empty change has a hash or counts")
+        _need(
+            manifest is None and mhash is None and fill is None and truncated == 0,
+            "an empty change has a manifest",
+        )
     else:
         _need(isinstance(diff, str) and bool(diff), "bad `diff`")
         try:
@@ -1078,6 +1322,31 @@ def from_json(raw: object) -> RunState:
         _need(secs is not None, "the diff does not parse")
         assert secs is not None
         _need(files == len({p for p, _ in secs}), "`files` does not match the diff")
+        _need(fill == change.FILL, "bad `fill`")
+        _need(isinstance(manifest, str) and isinstance(mhash, str), "a diff without its manifest")
+        assert isinstance(manifest, str) and isinstance(mhash, str)
+        try:
+            mdata = manifest.encode("ascii")
+        except UnicodeEncodeError:
+            raise StateError("the manifest is not ASCII") from None
+        _need(len(mdata) <= change.MAX_MANIFEST, "the manifest is over the size cap")
+        _need(hashlib.sha256(mdata).hexdigest() == mhash, "the manifest does not match its hash")
+        try:
+            parsed = change.parse_manifest(mdata, dhash, _path_ok)
+        except change.ManifestError as exc:
+            raise StateError(f"the manifest is refused: {exc}") from None
+        why = change.check_against_diff(parsed, secs)
+        _need(why is None, f"the manifest does not match the diff: {why}")
+        listed = [e for e in parsed.entries if e.kept != "cut"]
+        _need(files == len(listed), "`files` does not match the manifest")
+        _need(
+            truncated == sum(e.kept == "truncated" for e in listed),
+            "`truncated` does not match the manifest",
+        )
+        _need(
+            len(parsed.entries) + parsed.unlisted == files + cut,
+            "the manifest's counts do not match `files` and `cut`",
+        )
     return RunState(
         commit=commit,
         base=base,
@@ -1097,6 +1366,13 @@ def from_json(raw: object) -> RunState:
         repo_id=raw["repo_id"],
         seconds=float(seconds),
         notes=tuple(notes),
+        manifest=manifest,
+        manifest_hash=mhash,
+        truncated=truncated,
+        withheld_by=by,
+        withheld_kinds=kinds,
+        fill=fill,
+        target_source=source,
     )
 
 
@@ -1169,6 +1445,59 @@ def write_state(path: Path | str, state: RunState, *, forbid: Iterable[Path | st
     return final
 
 
+def _drop_files(state: RunState, text: str, dropped: Mapping[str, str]) -> RunState | None:
+    """The state without the files a recheck newly withheld: their sections, their manifest
+    entries and the counts. None when the manifest does not parse or does not match the diff."""
+    if state.manifest is None:
+        return None
+    try:
+        old = change.parse_manifest(state.manifest.encode("ascii"), state.diff_hash, lambda p: True)
+    except (change.ManifestError, UnicodeEncodeError):
+        return None
+    kind_of = {e.path: e.kind for e in old.entries}
+    if any(p not in kind_of for p in dropped):
+        return None
+    by = dict(state.withheld_by)
+    kinds = dict(state.withheld_kinds)
+    for path, reason in dropped.items():
+        by[reason] += 1
+        kinds[kind_of[path]] += 1
+    left = [e for e in old.entries if e.path not in dropped]
+    withheld = state.withheld + len(dropped)
+    kept = [e for e in left if e.kept != "cut"]
+    if not text:  # nothing is left kept: no diff and no manifest
+        return replace(
+            state,
+            diff=None,
+            diff_hash=None,
+            bytes=0,
+            files=0,
+            truncated=0,
+            withheld=withheld,
+            withheld_by=by,
+            withheld_kinds=kinds,
+            manifest=None,
+            manifest_hash=None,
+            fill=None,
+        )
+    raw = text.encode("utf-8")
+    h = hashlib.sha256(raw).hexdigest()
+    mbytes = change.manifest_bytes(left, h, unlisted_extra=old.unlisted)
+    return replace(
+        state,
+        diff=text,
+        diff_hash=h,
+        bytes=len(raw),
+        files=len(kept),
+        truncated=sum(e.kept == "truncated" for e in kept),
+        withheld=withheld,
+        withheld_by=by,
+        withheld_kinds=kinds,
+        manifest=mbytes.decode("ascii"),
+        manifest_hash=hashlib.sha256(mbytes).hexdigest(),
+    )
+
+
 def check_state(
     repo: git.Repo, state: RunState, now: Callable[[], datetime] | None = None
 ) -> tuple[RunState | None, list[str]]:
@@ -1196,40 +1525,23 @@ def check_state(
             return None, [f"the state's {what} is not in this repository"]
     notes: list[str] = []
     if state.diff is not None:
-        text, newly, why = recheck_diff(state.diff, _test_paths(state.tests))
+        text, dropped, why = recheck_diff(state.diff, _test_paths(state.tests))
         if why:
             return None, [f"the state file is not trusted: {why}"]
-        if newly:
+        if dropped:
+            state = _drop_files(state, text or "", dropped)
+            if state is None:
+                return None, ["the state file is not trusted: its manifest does not match its diff"]
             notes.append("a file kept at begin was withheld at record")
-            raw = (text or "").encode("utf-8")
-            secs = _sections(text or "") or []
-            state = replace(
-                state,
-                diff=text or None,
-                diff_hash=hashlib.sha256(raw).hexdigest() if text else None,
-                bytes=len(raw),
-                files=len({p for p, _ in secs}),
-                withheld=state.withheld + newly,
-            )
     return state, notes
 
 
 # --- the stored change ------------------------------------------------------------------------
-def store_change(results_dir: Path | str, state: RunState) -> str | None:
-    """Write ``<results_dir>/changes/<hash>.diff`` atomically (once: an identical file stays).
-    Returns the hash, or None when the state holds no diff."""
-    if state.diff is None or state.diff_hash is None:
-        return None
-    data = state.diff.encode("utf-8")
-    if hashlib.sha256(data).hexdigest() != state.diff_hash:
-        raise UsageError("the change does not match its hash")
-    directory = Path(results_dir) / "changes"
-    target = directory / f"{state.diff_hash}.diff"
-    text, why = read_change(results_dir, state.diff_hash)
-    if why is None:
-        return state.diff_hash
+def _write_once(directory: Path, name: str, data: bytes) -> None:
+    """Write ``directory/name`` atomically, mode 0644."""
     directory.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=target.name + ".", suffix=".tmp")
+    target = directory / name
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -1241,15 +1553,39 @@ def store_change(results_dir: Path | str, state: RunState) -> str | None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    return state.diff_hash
 
 
-def read_change(results_dir: Path | str, h: str) -> tuple[str | None, str | None]:
-    """``(text, None)``, or ``(None, reason)`` with reason ``absent``, ``corrupt`` (the bytes do
-    not hash to the name) or ``unreadable`` (not a regular file, or cannot be read)."""
+def store_change(results_dir: Path | str, state: RunState) -> tuple[str, str] | None:
+    """Write ``<results_dir>/changes/<diff_hash>.diff`` and then ``<manifest_hash>.json``, each
+    atomically and once (an identical file stays). Returns ``(diff_hash, manifest_hash)``, or None
+    when the state holds no diff. A diff without its manifest is a ``UsageError``: a change stores
+    both or neither."""
+    if state.diff is None or state.diff_hash is None:
+        return None
+    if state.manifest is None or state.manifest_hash is None:
+        raise UsageError("the change has a diff but no manifest")
+    data = state.diff.encode("utf-8")
+    if hashlib.sha256(data).hexdigest() != state.diff_hash:
+        raise UsageError("the change does not match its hash")
+    mdata = state.manifest.encode("ascii")
+    if hashlib.sha256(mdata).hexdigest() != state.manifest_hash:
+        raise UsageError("the manifest does not match its hash")
+    directory = Path(results_dir) / "changes"
+    if read_change(results_dir, state.diff_hash)[1] is not None:
+        _write_once(directory, f"{state.diff_hash}.diff", data)
+    if _read_stored(results_dir, state.manifest_hash, "json", change.MAX_MANIFEST)[1] is not None:
+        _write_once(directory, f"{state.manifest_hash}.json", mdata)
+    return state.diff_hash, state.manifest_hash
+
+
+def _read_stored(
+    results_dir: Path | str, h: str, suffix: str, limit: int
+) -> tuple[bytes | None, str | None]:
+    """The bytes of ``changes/<h>.<suffix>`` (at most ``limit``), or ``(None, reason)`` with
+    reason ``absent``, ``corrupt`` (too large, or not hashing to the name) or ``unreadable``."""
     if not isinstance(h, str) or not _SHA256.fullmatch(h):
         return None, "absent"
-    path = Path(results_dir) / "changes" / f"{h}.diff"
+    path = Path(results_dir) / "changes" / f"{h}.{suffix}"
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -1260,14 +1596,37 @@ def read_change(results_dir: Path | str, h: str) -> tuple[str | None, str | None
         with os.fdopen(fd, "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return None, "unreadable"
-            data = fh.read(MAX_DIFF + 1)
+            data = fh.read(limit + 1)
     except OSError:
         return None, "unreadable"
-    if len(data) > MAX_DIFF or hashlib.sha256(data).hexdigest() != h:
+    if len(data) > limit or hashlib.sha256(data).hexdigest() != h:
         return None, "corrupt"
+    return data, None
+
+
+def read_change(results_dir: Path | str, h: str) -> tuple[str | None, str | None]:
+    """``(text, None)``, or ``(None, reason)`` with reason ``absent``, ``corrupt`` (the bytes do
+    not hash to the name) or ``unreadable`` (not a regular file, or cannot be read)."""
+    data, why = _read_stored(results_dir, h, "diff", MAX_DIFF)
+    if data is None:
+        return None, why
     try:
         return data.decode("utf-8"), None
     except UnicodeDecodeError:
+        return None, "corrupt"
+
+
+def read_manifest(
+    results_dir: Path | str, h: str, diff_hash: str
+) -> tuple[change.Manifest | None, str | None]:
+    """``(Manifest, None)``, or ``(None, reason)`` with the reasons of ``read_change``. A manifest
+    that fails the strict parser, or names a diff other than ``diff_hash``, is ``corrupt``."""
+    data, why = _read_stored(results_dir, h, "json", change.MAX_MANIFEST)
+    if data is None:
+        return None, why
+    try:
+        return change.parse_manifest(data, diff_hash, _path_ok), None
+    except change.ManifestError:
         return None, "corrupt"
 
 
@@ -1284,6 +1643,7 @@ __all__ = [
     "has_secret",
     "new_test_check",
     "read_change",
+    "read_manifest",
     "read_state",
     "refingerprint",
     "repo_id",

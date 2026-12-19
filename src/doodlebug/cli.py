@@ -288,12 +288,18 @@ def _begin(args: argparse.Namespace) -> dict:
     directory = results.results_dir(repo, cfg, args.out)
     forbid = [repo.root, directory]
     runstate.check_out_path(args.out_state, forbid)
+    target, source, target_note = runstate.resolve_target(repo, cfg, args.target)
+    notes.append(
+        target_note
+        or "no target: no --target, [results] target or origin/HEAD; the change is against HEAD"
+    )
     with _terminate_cleanly():
         state = runstate.capture(
             repo,
             cfg,
             results_rel=results.rel_in_repo(repo, directory),
-            target=args.target,
+            target=target,
+            target_source=source,
             diff=cfg.results_diff,
             captured="begin",
             artifacts=_artifacts(repo, args.junit),
@@ -311,6 +317,10 @@ def _begin(args: argparse.Namespace) -> dict:
             "files": state.files,
             "withheld": state.withheld,
             "cut": state.cut,
+            "truncated": state.truncated,
+            "withheld_by": dict(state.withheld_by),
+            "withheld_kinds": dict(state.withheld_kinds),
+            "manifest_bytes": len(state.manifest.encode("ascii")) if state.manifest else 0,
         },
         "seconds": state.seconds,
         "notes": [*notes, *state.notes],

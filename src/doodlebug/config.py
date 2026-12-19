@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from doodlebug.errors import ConfigError, UsageError
-from doodlebug.git import Repo
+from doodlebug.git import Repo, branch_name_problem
 
 CONFIG_NAME = "doodlebug.toml"
 DEFAULT_BUDGET = 20
@@ -63,6 +63,7 @@ class Config:
     auto_index: bool = False  # [index] auto: `dbug query` may start a background build
     results_dir: str | None = None  # [results] dir: where records go, relative to the root
     results_diff: bool = True  # [results] diff: store the change a run tested
+    results_target: str | None = None  # [results] target: the branch a change is measured from
 
 
 def parse_budget(value: object) -> Budget:
@@ -202,16 +203,23 @@ def parse(text: str, path: Path | None = None) -> Config:
 
     results_dir = None
     results_diff = True
+    results_target = None
     if "results" in data:
         results = data["results"]
         if not isinstance(results, dict):
             raise ConfigError("`results` must be a table")
-        _check_keys(results, {"dir", "diff"}, "[results]")
+        _check_keys(results, {"dir", "diff", "target"}, "[results]")
         if "dir" in results:
             results_dir = _results_dir_syntax(results["dir"])
         results_diff = results.get("diff", True)
         if not isinstance(results_diff, bool):
             raise ConfigError("[results] `diff` must be true or false")
+        if "target" in results:
+            results_target = results["target"]
+            if not isinstance(results_target, str):
+                raise ConfigError("[results] `target` must be a string")
+            if problem := branch_name_problem(results_target):
+                raise ConfigError(f"[results] `target`: {problem}")
 
     return Config(
         tuple(entries),
@@ -225,6 +233,7 @@ def parse(text: str, path: Path | None = None) -> Config:
         auto,
         results_dir=results_dir,
         results_diff=results_diff,
+        results_target=results_target,
     )
 
 

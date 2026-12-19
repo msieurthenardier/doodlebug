@@ -317,9 +317,9 @@ diff (pass the same paths to `begin --junit`).
 
 `dbug begin --out-state FILE [--target BRANCH] [--out DIR] [--junit PATH]...` captures the tested
 state **before** the run, which can take half an hour while the tree changes, and writes **only**
-the state file (`doodlebug.runstate/1`): the fingerprint, the commit and base, the discovered test
-set (each test's `expensive` flag and member paths), and the change as a diff text with the
-privacy rules below already applied. `dbug record --state FILE` then maps at the begin-time test
+the state file (`doodlebug.runstate/2`): the fingerprint, the commit and base, the discovered test
+set (each test's `expensive` flag and member paths), and the change as a diff text and its
+manifest, with the privacy rules below already applied. `dbug record --state FILE` then maps at the begin-time test
 set (a test file deleted during the run still maps), compares the fingerprint again, and stores
 the diff. It prints `{path, fingerprint, dirty, captured, against, tests, change: {bytes, files,
 withheld, cut}, seconds, notes}`.
@@ -351,7 +351,81 @@ state than the record's first"). A version 1 file takes neither.
 errored result, the record gets no `change` block and nothing is written to `changes/` (its state
 and fingerprint are still recorded; flake checks use fingerprints, not diffs). If an existing record
 with no `change` later receives a failing attempt, that attempt's change is stored then; a record
-that has a `change` keeps it. This keeps the directory to the diffs that explain a failure.
+that has a `change` keeps it (a change written by 0.2.0 is never upgraded). This keeps the
+directory to the diffs that explain a failure.
+
+**The `change` block's fields.** The six keys `hash`, `bytes`, `files`, `withheld`, `cut` and
+`against` are as 0.2.0 wrote them, with `cut` now meaning files with no content kept and
+`withheld` the total. From 0.3.0 the change also holds these optional, typed and strictly
+validated fields (all absent in a change 0.2.0 wrote):
+
+- `fingerprint`: the tree id of the state this diff was taken from. When a record's first
+  attempt passes and a later one fails, the record's `state` describes the first attempt and the
+  `change` (and its `fingerprint`) the failing one; when two attempts fail, the change stays the
+  first one's.
+- `truncated`: the files kept as a prefix; `withheld_by`: the withheld files by reason, exactly
+  `name`, `size` and `secret`; `withheld_kinds`: by kind, exactly `source`, `test` and `other`.
+  Each of the two sums to `withheld`. These four are present together or not at all.
+- `fill`: `tiers-shares/1`, naming the fill rules, and `manifest`: the sha256 of the manifest
+  file. Both are null exactly when `hash` is null (everything was withheld or cut), and a change
+  with no `fill` was written by 0.2.0's path-order fill.
+- `stored`: `"over_budget"`, only when the key's budget kept the change out (below), else absent.
+
+**The key budget.** What one key (a branch, PR or commit) stores in `changes/` is bounded by
+`KEY_CHANGE_BUDGET`, 160 KB, a module default and not a config key (a new `[results]` key would
+break 0.2.0). A key's stored bytes are its distinct diffs and manifests, each counted once by file
+size, over the records whose `key` field is the key (so a branch `foo` never counts `foo-bar`). A
+failing run's new change is stored when any of these holds: the same diff and manifest pair is
+already stored (a repeat costs nothing); the key has no stored change yet (the first slot, even if
+it alone exceeds the budget); the key's records could not all be read (the 5000-file and 256 MB
+limits, with a note); or the key's bytes plus the change's stay within the budget. Otherwise the
+record keeps a `change` with `stored: "over_budget"` and nothing is written to `changes/`: `hash`
+(and `fill` and `manifest`) null, `bytes`, `files` and `truncated` 0, `cut` every non-withheld file,
+`withheld`, `withheld_by`, `withheld_kinds`, `fingerprint` and `against` as usual, and a note names
+the key and its usage. The budget is **soft**: nothing locks, so recorders racing on one key can
+each overshoot by about a diff. It is counted per results directory, so `--out` is its own budget.
+Whether a change is stored depends only on the order of runs and the bytes stored, never on which
+tests failed. 0.2.0 reads this shape as a change with no hash, with `stored` an extra that its
+`tag` keeps.
+
+**The trace, and what survives a squash.** A record that stores no change carries a `trace`, a
+capped view of the manifest the state already holds, written after `change`:
+`{"paths": [...], "total": n, "unlisted": n, "withheld": n}`.
+
+- *Content.* `paths` are the changed files' paths in the fill order (kind, recency, then path:
+  uncommitted source first), taken while their bytes (each path plus one) fit `MAX_TRACE`, 1 KB,
+  stopping at the first that does not fit (so `paths` may be empty). `total` is the manifest's
+  entries plus its own `unlisted`, `unlisted` is `total` less the listed paths, and `withheld` is
+  the change's count of files kept out.
+- *Privacy.* The manifest is parsed again with the path rules when the trace is written, so a path
+  that is deny-listed or secret-shaped never enters a trace, even from an unchecked state. A green
+  record therefore now **publishes the changed files' names** (not their content); `[results]
+  diff = false` turns that off, and no trace is written then.
+- *When.* A trace is written for a new record with a built manifest and no stored one: a green run,
+  or a failing run over the key budget (the paths name files whose content was not stored). When a
+  later attempt gives the record its `change`, the trace is rebuilt from that attempt's state, and
+  dropped when that change is stored or the state has no manifest (everything withheld, or no
+  diff). A record never holds a stored manifest and a trace. None is written when no diff was
+  built: `diff = false`, more than 20,000 eligible files, a patch that did not match, a capture
+  without a diff.
+- *Unknown keys.* A key inside `trace` that this version does not know is kept and written back
+  after the known ones, sorted, as everywhere else; it is never a reason to refuse a record.
+- *Validation* is structural only (unique strings, at most 300 characters each, within the byte
+  cap, `unlisted` equal to `total` less the paths, counts of 0 or more; version 1 takes none).
+  Privacy is enforced when the trace is written: refusing a record on read because a path fails
+  today's deny list would lose its tests, attempts and flakes and would not remove what is already
+  committed.
+- *A squash.* `commit` and `key.branch` are labels and may not resolve once the branch is squashed
+  and deleted. What survives is `base` (on the target) plus the stored change, or, with less
+  detail, the trace. A record is anchored only when it has a `base`. Not anchored: `base: null`,
+  from `against: head`, a `--commit` run with no base, or a shallow clone; its trace lists the
+  paths from HEAD and ties to nothing after a squash. A green record now gets `base` whenever a
+  target resolves.
+- *0.2.0* keeps a trace as an unknown key when it rewrites a record (`tag`), so after it adds an
+  attempt that sets the `change` the trace may describe an older state.
+
+0.2.0 reads such a record: it keeps the new keys as unknown keys and writes them back after
+`against`, sorted, so a `dbug tag` by an older tool does not lose them.
 
 **The fingerprint** is a git tree id of the working tree: tracked files as they are on disk,
 staged-only changes, deleted files, and untracked files that are not ignored. Left out: ignored
@@ -381,21 +455,82 @@ object while checking it; no file in `.git` is created, removed or changed.
 - `captured` says when: `begin`, `record` (after the run), or `commit` (no working tree: the
   commit's tree, not dirty).
 
+**The target** is where the change is measured from. One library function (`resolve_target`)
+decides it, and `begin`, `record` and doodlebug's own test hook all call it. The first that applies
+wins:
+
+1. `--target BRANCH`;
+2. `[results] target = "BRANCH"` in `doodlebug.toml` (checked like the record's `target`: a branch
+   name of at most 200 characters, no control characters, `..`, `:`, `^` or `~`);
+3. the branch `origin/HEAD` points to (`git symbolic-ref refs/remotes/origin/HEAD`, read-only; a
+   clone has it, a repository made with `git init` has not);
+4. none: the change is against HEAD, as before.
+
+A note says which applied ("the target is main (from origin/HEAD)"), and the record's top-level
+`target_source` (`flag`, `config` or `inferred`) keeps it. With a state file, the state decides: its
+target and source stand, and only an explicit `--target` that differs refuses it; a config or
+inferred target never does. A `begin` that resolved no target, followed by a `record --state` after
+the config gained one, records `target: null` against HEAD, not a base the run never had. Without
+a state, `record` resolves the target itself, so a `--commit X` record with no `--target` now gets a
+config or inferred target and a base, where before it had none and an empty change.
+doodlebug's own repository is an example of one with no `origin/HEAD` (nor a config target), so its
+development records diff against HEAD until its config sets `target`. In CI a shallow or detached
+checkout may lack `origin/HEAD`: set `[results] target` or keep passing `--target`.
+
+**The base** is the merge base of the commit with `origin/<target>` and with local `<target>`,
+where each exists, and the nearer of the two wins: of two different bases, the one that descends
+from the other, else (they diverged) the remote's. On the target branch itself the base is HEAD,
+so the change is the uncommitted work. A shallow history, a target that is not available locally
+and one that shares no history each give no base, with a note.
+
 **The change** is the diff of the state against the merge base with `--target` (`against:
 "base"`), or against the state's commit's own tree when there is no target or no merge base
 (`"head"`: the uncommitted work). It is stored as `<results dir>/changes/<sha256>.diff`, named by
 the hash of its content, so the same change across runs is one file, and `change.hash` names it.
-Text only (a binary file is git's one-line "Binary files differ"); at most 64 KB, **code files
-before test files** (a test is any member path in the discovered set), each group by path, cut at
-a file boundary, `cut` counting the files dropped. `files` counts the files included, `bytes`
-the size, and `[results] diff = false` turns it off (`change` is null, nothing is written). A
-diff that no record names is never deleted; one that is missing is "absent", one whose bytes
-do not hash to its name is "corrupt".
+Beside it is `<results dir>/changes/<sha256>.json`, the **manifest**, named by the hash of its own
+bytes (`change.manifest`). A change stores both files or neither, each written atomically and
+only once. `[results] diff = false` turns the change off (`change` is null, nothing is written).
+A file that no record names is never deleted; one that is missing is "absent", and one whose bytes
+do not hash to its name, or that does not parse, is "corrupt".
+
+The diff is text only (a binary file is git's one-line "Binary files differ"), at most 64 KB, and
+depends only on the tested state, never on which tests failed. It is a valid patch: every file
+kept whole or truncated applies (`git apply --check`).
+
+- **Kind and recency.** Each file has a kind: `test` (a discovered test path), `source` (an
+  extension on a built-in list of code, markup, style, template, SQL and shell files) or `other`
+  (prose, data, config). It has a recency: `uncommitted` (it differs between HEAD and the tested
+  state) or `committed` (it differs only between the base and HEAD). A run against HEAD has only
+  uncommitted files; a `--commit` run only committed ones.
+- **The tier order.** The 64 KB is filled tier by tier: uncommitted source, committed source,
+  uncommitted tests, committed tests, then other (uncommitted, then committed). About 20% of the
+  cap is reserved for the two test tiers, and what they leave unused goes back to source, then to
+  other.
+- **Equal shares and the per-file limit.** Within a tier every file is offered the same share of
+  what is left, at most 8 KB; a file smaller than its share is kept whole, and the rest flows on.
+- **Truncation.** A file over its share keeps a prefix of its section, cut only where the result
+  is still a valid patch (after a context line, with the hunk header's counts rewritten; a new
+  file after any line). A deleted file, or a section with no hunks, is kept whole or cut, never
+  truncated. A type change is one unit.
+- **`cut` and `files`.** `files` counts the paths with any content in the diff, `bytes` the size,
+  and `cut` the files with **no** content kept (their minimum did not fit, or the scan budget ran
+  out); they are named in the manifest. `truncated` counts the files kept as a prefix.
+- **The manifest** (schema `doodlebug.manifest/1`, at most 128 KB and 5000 entries) holds `diff`
+  (its diff's hash, checked on reading, so a record cannot pair a manifest with another diff),
+  `fill` (`tiers-shares/1`), `entries` sorted by path and `unlisted`. Each entry is `path`,
+  `status` (`A`, `M`, `D` or `T`), `kind`, `recency`, `added` and `removed` line counts (null for
+  a binary file) and `kept` (`whole`, `truncated` or `cut`, with `kept_lines` for a truncated
+  one). It lists every file that was not withheld, so `files + cut` is the number of non-withheld
+  files; past its cap, `unlisted` counts the files left off, with no names.
+- **The scan budget.** Patch text is read and scanned up to a budget (16 MB) in fill order; a file
+  past it is cut, named in the manifest only after its path passes the rules below, and its
+  content is never stored unscanned.
 
 **Nothing private goes into a stored diff.** These rules apply to every changed file (tracked,
 modified, renamed, deleted, untracked); a file that trips one is **withheld whole**, counted in
-`change.withheld`, and its path appears nowhere in the diff, the `change` block or the state's
-change (test ids in `ran`, the entries and the state's test map still name test files, as every
+`change.withheld` (by reason in `withheld_by`: `name`, `size`, `secret`; by kind in
+`withheld_kinds`: `source`, `test`, `other`), and its path appears nowhere in the diff, the
+manifest, the `change` block or the state's change (test ids in `ran`, the entries and the state's test map still name test files, as every
 record does):
 
 - by name, case-insensitively, on the basename or as a directory: `.env*`, `*.pem`, `*.key`,
@@ -404,8 +539,12 @@ record does):
   `.git-credentials`, `*.tfvars`, `terraform.tfstate*`, `*.tfstate`, `.pypirc`, `.dockercfg`,
   `.vault-token`, `*.p8`, `*.gpg`, `*.asc`, `*.ovpn`, `kubeconfig`, anything under `.ssh/`, `.aws/` or
   `.gnupg/`;
-- by size: the larger of the old and the new blob over 64 KB, or one file's section over 64 KB;
-- by content: **any line** of the file's section (added, removed or context) that matches a
+- by size: the larger of the old and the new blob over 1 MB, or a blob missing from the scratch
+  store (over 8 MB). A large file with a small change is therefore kept and truncated, not
+  withheld;
+- by path: a path that itself matches a secret pattern, since paths now appear in the manifest;
+- by content: **any line** of the file's whole section (added, removed or context, before any
+  truncation) that matches a
   secret pattern (`runstate.SECRET_PATTERNS`): private-key headers, `AKIA`/`ASIA` keys, GitHub
   tokens (`ghp_` and the like, `github_pat_`), `glpat-`, Google `AIza` keys, `sk_live_`/`rk_live_`,
   `sk-` keys, Slack `xox[abpr]-` tokens, JWTs, credentials in a URL, `Authorization: Bearer`,
@@ -455,7 +594,21 @@ always describe the whole list, and `skipped` holds the ids whose every executio
 the ids with a deselected case (they share the 50000 budget, and a cut `partial` makes `complete`
 null). Both are optional on read and written always.
 When the ids are exactly one whole tier (`all`, `expensive` or `cheap`, in that order of
-precedence), `tier` names it and `ids` is empty. Each version 2 attempt also holds the
+precedence), `tier` names it and `ids` is empty.
+When the ids are a subset of a tier that left out at most `MAX_EXCEPT` (100) of its tests, and
+fewer than the ids that ran (so the near form is smaller than the list), the attempt stores the near form, `tier_except: {tier, ids}`, written after `partial`: the run was
+that tier minus those sorted, unique ids. The tier with the fewest exceptions wins (ties in the
+order `all`, `expensive`, `cheap`), an exact tier still wins over it, and a run of ids that no
+tier holds (or one that left out more than 100, or as many as ran) keeps the list. In the near form `tier` is null,
+`ids` is empty and `truncated` equals `count`, which is for 0.2.0: it reads "this many ran, the
+names not kept" and derives no passes from it, so the near form is never a false flake there
+(`count` and `hash` still describe every id that ran). 0.3.0 reads it exactly: the tier passed,
+minus the exceptions, and `skipped` and `partial` as for a tier. The exception ids count toward
+the 50000 budget when a record is written (and when flakes are derived), but a reader does not
+refuse a record for them: `MAX_EXCEPT` bounds them per attempt, so a 0.2.0 session that adds
+attempts to such a record cannot make it unreadable. A 0.2.0 rewrite of the record keeps
+`tier_except` among its sorted extra keys, so its key order can differ from 0.3.0's canonical
+order; nothing compares those bytes. Each version 2 attempt also holds the
 `fingerprint` of the state it ran on and `changed` (the tree changed between begin and record);
 flake derivation (`dbug status`, below) groups evidence by these. A version 1 file has none of them
 and no `ran`. `state` and
@@ -499,6 +652,7 @@ Failure messages and output are never recorded.
   "commit": "1f3a5c7e9b0d2f4a6c8e0b1d3f5a7c9e1b3d5f70",
   "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "target": "main",
+  "target_source": "inferred",
   "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "created": "2026-01-02T03:04:05Z",
   "attempts": [
@@ -593,7 +747,21 @@ Failure messages and output are never recorded.
     "files": 3,
     "withheld": 1,
     "cut": 0,
-    "against": "base"
+    "against": "base",
+    "fingerprint": "dddddddddddddddddddddddddddddddddddddddd",
+    "fill": "tiers-shares/1",
+    "manifest": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "truncated": 1,
+    "withheld_by": {
+      "name": 1,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "source": 0,
+      "test": 0,
+      "other": 1
+    }
   }
 }
 ```
@@ -621,7 +789,8 @@ every level, after the known ones in sorted order. `doodlebug.query/1`'s H2 rend
 
 `dbug init` creates `.doodlebug/results/` with a README (the directory is always that path; it
 does not read `[results] dir`). `[results] dir` in `doodlebug.toml` names another directory,
-relative to the repository root and inside it; `[results] diff = false` stores no diffs. Stored
+relative to the repository root and inside it; `[results] diff = false` stores no diffs;
+`[results] target = "main"` names the branch changes are measured from (see "The target"). Stored
 diffs go in `changes/` below it, named by their hash. The records are committed in the pull request's
 branch and land with its merge. In doodlebug's own repository `.doodlebug/` is gitignored; a
 project that commits records must not ignore its results directory. The CI recipe, with the
@@ -668,7 +837,8 @@ cannot be used (outside the repository, inside `.git`, a bare repository) is a n
   attempt's results (a retry), or a failure in one attempt and a pass in another with the **same
   stored fingerprint**, neither attempt `changed`. A pass is a `passed` result, or the id having run
   (listed in `ran.ids` and not skipped, or covered by `ran.tier` when its `expensive` flag is
-  known) with no failing result for that id in that attempt. A **ran** pass counts only when the
+  known; a `tier_except` covers its tier minus the exceptions) with no failing result for that id
+  in that attempt. A **ran** pass counts only when the
   attempt's `ran.complete` is true (every file listed ran whole: the pytest hook sets it, `dbug
   record --complete` states it, otherwise it is null), the id is not in `ran.partial` (a file with
   a deselected or unselected case) and the attempt lost no ids to truncation; so a rerun with `-k`
@@ -677,7 +847,14 @@ cannot be used (outside the repository, inside `.git`, a bare repository) is a n
   evidence. This needs no `flaky` tag.
 - `changes`: `files` and `bytes` of the `*.diff` files, `missing` and `corrupt` (edited, or not a
   regular file) among the diffs the records name (each checked once), and `unreferenced` diff
-  files (null when records were skipped). `files` and `bytes` of the whole directory follow.
+  files (null when records were skipped). `manifests` holds the same five counts for the `*.json`
+  files in `changes/` (`corrupt` also covers a manifest that names a different diff than its
+  record's), and `withheld_by` and `withheld_kinds` total the withheld files over the **distinct**
+  changes (two records of one state, by `fingerprint` and `against`, count once). `withheld_unknown`
+  counts the withheld files of changes without those fields (written by 0.2.0), per record. The
+  `files` and `bytes` of the whole directory include the manifests. `over_budget` has `records`
+  (the records read whose change has `stored: "over_budget"`), `keys` (the distinct keys, as
+  objects sorted by their canonical JSON, at most 20) and `more` (the keys beyond those).
 
 Reading is bounded: at most 5000 record files and 256 MB, newest names first (run ids begin with a
 timestamp); the rest is counted in `skipped_files` and the flake and usable counts are noted as

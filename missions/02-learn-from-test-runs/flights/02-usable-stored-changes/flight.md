@@ -1,6 +1,6 @@
 # Flight: Usable stored changes
 
-**Status**: ready
+**Status**: in-flight
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -134,13 +134,13 @@ Planning prose and data are always last, whatever their recency.
 tiers 3 and 4, and source fills only the rest. Whatever tests leave unused goes back to source,
 then to other. The owner chose this on 2026-12-18. A real agent's change includes its test
 edits, and those carry identifiers that link to other tests. The reserve depends only on file
-kinds, never on which tests failed (DD1). Leg 1's replay reports how the reserve was used.
+kinds, never on which tests failed (DD1). The `state-file-v2` replay reports how the reserve was used.
 
 Within a tier:
 - **Equal shares.** Every file is offered the same share of what is left: the level at which
   `sum(min(section size, level, PER_FILE))` equals the remaining budget. A file smaller than its
   share is kept whole. The rest is offered to the next tier.
-- **The per-file limit** (`PER_FILE`) starts at about 8 KB. Leg 1 settles it by the replay
+- **The per-file limit** (`PER_FILE`) starts at about 8 KB. The `state-file-v2` replay settles it by
   measurement.
 - **Truncation.** A file over its share keeps a **prefix of its section**. The cut is decided
   by a small state machine over the hunk's lines, because a prefix cut at an arbitrary line does
@@ -180,7 +180,7 @@ Within a tier:
   A file whose minimum does not fit its share, or is over `PER_FILE`, is **cut**: it gets no
   content and appears in the manifest. When a file is cut for this reason, its unused share
   flows back into the tier, and the cut does **not** stop later tiers from filling. Only a
-  source file cut for lack of budget does that. Leg 1's replay reports how many files are cut
+  source file cut for lack of budget does that. The `state-file-v2` replay reports how many files are cut
   because their first hunk cannot be divided.
 - **What a truncated file records.** Its manifest entry says how many lines of its section were
   kept, so Measure can tell how much survived.
@@ -204,7 +204,7 @@ Within a tier:
 - **New rule:**
   - A file whose diff is over the per-file limit is **truncated** (DD2), not withheld.
   - A file is still withheld for size (reason `size`) when:
-    - **either blob is over `MAX_SCAN`, about 1 MB.** Leg 1 fixes the value. This bounds the
+    - **either blob is over `MAX_SCAN`, about 1 MB.** The `withhold-and-fill` leg fixes the value. This bounds the
       text that is decoded, held in memory and scanned. Without it, a 7 MB data file would
       produce a 7 MB section that every secret pattern runs over.
     - **its blob is missing from the temporary store.** Blobs over `BIG_FILE` (8 MB) are never
@@ -216,7 +216,7 @@ Within a tier:
   - The per-section `MAX_DIFF` clause is dropped from all three places that enforce it:
     `_build_diff`, `recheck_diff` and the state-file reader. The **total** stays at most 64 KB
     everywhere.
-  - **A cumulative scan budget** (`SCAN_BUDGET`, about 16–32 MB; Leg 1 fixes it) bounds the
+  - **A cumulative scan budget** (`SCAN_BUDGET`, about 16–32 MB; the `withhold-and-fill` leg fixes it) bounds the
     total patch text that is read and scanned. Eligible files are scanned in fill order, tier
     by tier, then by path.
     - **Past the budget,** a file is **cut**: it is named in the manifest only after its path
@@ -254,7 +254,7 @@ Within a tier:
   Truncated entries also hold the number of lines kept (DD2).
 - **Bound to its diff.** The manifest holds its diff's hash, and reading it checks that hash, so
   a record cannot pair a manifest with a different diff.
-- **Cap.** Leg 1 sets a cap on entries and bytes. The budget is at most 128 KB for the-one's
+- **Cap.** The `fill-and-truncate` leg sets a cap on entries and bytes. The budget is at most 128 KB for the-one's
   branch, measured.
   - Past the cap, a count of the files not listed (`unlisted`) is kept, with no names.
   - The counts always satisfy `files + cut` = non-withheld files, and `manifest entries +
@@ -436,7 +436,7 @@ apart.
   the five diffs and drops the near-duplicates, about half the bytes. A budget that kept four of
   the five would save only about 11% (design review, cycle 3).
 - **The rule.** Each key has a change budget, `KEY_CHANGE_BUDGET`. It is about 160 KB, a module
-  default; Leg 4 fixes it from the replay.
+  default; the `lean-changes` leg fixes it from the replay.
   - **The first slot.** A key with no stored change yet stores the next failing run's change.
     That is a rule, not arithmetic: one diff plus its manifest can exceed a low budget.
   - **A change with nothing to store** (every file withheld, `hash: null`) stores nothing and
@@ -512,7 +512,7 @@ apart.
     - files withheld by name, size or content never appear in it;
     - a file that `check_state` newly withholds is already gone from the manifest.
   - **What it holds:** the manifest's paths in DD2's fill order (kind, recency, then path),
-    capped at `MAX_TRACE` (about 1 KB of paths; Leg 4 fixes it), and three counts: `total`
+    capped at `MAX_TRACE` (about 1 KB of paths; the `lean-changes` leg fixes it), and three counts: `total`
     (the manifest's entries plus its `unlisted`), `unlisted` (paths past the trace's cap) and
     `withheld` (from the change's counts).
   - **When it is written:** on a record with a built manifest but no stored manifest. That is a
@@ -548,7 +548,7 @@ apart.
     sortie 31 take 428 KB of its 479 KB, almost all of it `ran.ids`.
 - **The rule.** When an attempt's ids are a subset of a tier, missing at most `MAX_EXCEPT` of
   its ids, the attempt stores a new optional field, `ran.tier_except: {tier, ids}`.
-  - `MAX_EXCEPT` is a count, about 100, at most `MAX_RAN`. Leg 3 fixes it.
+  - `MAX_EXCEPT` is a count, about 100, at most `MAX_RAN`. The `lean-ran` leg fixes it.
   - `count` and `hash` still describe the whole list, as now.
   - An exact tier still wins. Otherwise the tier with the fewest exceptions wins, with ties
     broken in `TIERS` order. `_build_ran` gains the subset test; today it tests only exact
@@ -593,7 +593,7 @@ apart.
   its `--version` format, or the fields above.
 - **The config is on the query path.** `config.load` parses `[results]` and rejects unknown keys
   (`config.py:205-214`), so DD5's `[results] target` is on it too. An invalid `target` would
-  make the picker quietly return "none". Leg 2 adds a test: a query under a config with a valid
+  make the picker quietly return "none". The `default-target` leg adds a test: a query under a config with a valid
   `[results] target` answers normally.
 
   A leg that needs to change any of this diverts.
@@ -614,7 +614,7 @@ apart.
     The cold time is recorded for reference.
 
 ### Prerequisites
-- [ ] Commit `08912b1` (Mission 02's Flight 2 insertion and renumbering) reaches `main`. PR #4
+- [x] Commit `08912b1` (Mission 02's Flight 2 insertion and renumbering) reaches `main`. PR #4
   was squash-merged before that commit, so it exists only on `flight/01-debrief`. PR #5 carries
   it, as `077cc08`, together with this spec. The flight branch is cut from a `main` that has
   it.
@@ -626,13 +626,15 @@ apart.
 - [ ] The plain clone holds sortie 31's records. It is at `8cec1e34` today, without `6bc4ddb8`.
   A `git fetch origin main` in the clone brings `main` at or after `6bc4ddb8`, whose
   `.doodlebug/results/` holds them. The replays read them at `6bc4ddb8`, so they are
-  reproducible. "Offline" means after this fetch. Needed by Legs 3 and 4.
+  reproducible. "Offline" means after this fetch. Needed by the `lean-ran` and `lean-changes`
+  legs.
 - [ ] The-one's owner is available to review and merge the DD7 PR after the release.
 
 ### Pre-Flight Checklist
 - [x] All open questions resolved
 - [x] Design decisions documented
-- [ ] Prerequisites verified (`08912b1` on `main`; the owner's availability for the PR)
+- [ ] Prerequisites verified (`08912b1` on `main` via PR #5, done 2026-12-19; the clone fetch
+  before the lean legs; the owner's availability for the PR)
 - [x] Validation approach defined
 - [x] Legs defined
 
@@ -658,7 +660,7 @@ apart.
     - It has the same import rules (`git`, `config`, `discover`, `errors` only), and nothing
       outside `runstate` and `results` imports it.
     - `CLAUDE.md` gains its seam line.
-    - The per-file limit and the caps are function parameters with module defaults, so Leg 1's
+    - The per-file limit and the caps are function parameters with module defaults, so the replay's
       measurement needs no code change.
 - **`results.py`:**
   - `Change` and its JSON gain DD4's optional fields and DD6's fingerprint, validated strictly
@@ -684,10 +686,10 @@ apart.
   - The README, where it mentions stored changes.
 
 ### Checkpoints
-- [ ] The fill, truncation and manifest are covered by pure tests. A truncated diff passes `git
+- [x] The fill, truncation and manifest are covered by pure tests. A truncated diff passes `git
   apply --check` against its reference tree.
-- [ ] Withheld counts are split by reason and kind, and a large blob with a small diff is kept.
-- [ ] **Fitness on real output, before release.** In a fresh plain clone of the-one, run the
+- [x] Withheld counts are split by reason and kind, and a large blob with a small diff is kept.
+- [x] **Fitness on real output, before release.** In a fresh plain clone of the-one, run the
   development build's `dbug begin` at `0e4dfa06` with `--target main`, with `--out-state` and
   `--out` outside the clone. Then list the stored diff's files and read the manifest. Expected:
   - at least one `source` file kept whole or truncated;
@@ -698,13 +700,13 @@ apart.
     because its first hunk cannot be divided does not count against this;
   - the measured `PER_FILE` setting, the begin time and the manifest size recorded in the
     flight log.
-- [ ] The target resolves in the order `--target`, then the config, then `origin/HEAD`. The
+- [x] The target resolves in the order `--target`, then the config, then `origin/HEAD`. The
   nearer base is used. An explicit `--target` alone can refuse a state.
-- [ ] **Lean `ran` on real data** (Leg 3). Every sortie 31 record at `6bc4ddb8` is re-encoded
+- [x] **Lean `ran` on real data** (the `lean-ran` leg). Every sortie 31 record at `6bc4ddb8` is re-encoded
   with DD11, and its old and new byte counts are listed. Expected: each of the 557-, 559- and
   560-file unit runs uses `tier_except`, and every green unit-run record is under 2.5 KB without
   a trace.
-- [ ] **Lean changes on real data** (Leg 4). Sortie 31's failing records are replayed in order
+- [x] **Lean changes on real data** (the `lean-changes` leg). Sortie 31's failing records are replayed in order
   under DD9. The report lists which changes would be stored, which would keep only a trace, and
   the bytes saved, and with a trace added, green records are under 4 KB.
   - Expected: about two of the five changes stored and about half the diff bytes saved. A
@@ -756,18 +758,39 @@ apart.
 
 Each leg updates the docs for what it changes.
 
-- [ ] `fill-and-manifest` (high risk). Delivers DD1–DD4, DD6 and DD8:
-  - kinds and recency;
-  - the withholding rule based on each file's diff, with counts by reason and by kind;
-  - the equal-share fill with truncation;
-  - the manifest sidecar;
-  - `runstate/2`;
-  - the record's new `change` fields and `change.fingerprint`;
-  - the status counts;
-  - the inverted tests.
+Split on 2026-12-19, at the start of the flight, from one leg, `fill-and-manifest`, into three,
+and the second of those split again into two at its design review (see the flight log). The
+four together deliver DD1–DD4, DD6 and DD8.
 
-  It ends with the real-output replay at `0e4dfa06` (first fitness checkpoint).
-- [ ] `default-target` (medium risk). Delivers DD5:
+- [x] `fill-and-truncate` (high risk). A new pure module, `change.py`:
+  - kinds;
+  - the tier order with the test reserve;
+  - equal shares;
+  - the truncation state machine and its minimum;
+  - the manifest model, with its serialisation, cap and parsing.
+
+  The module has pure tests and batched `git apply --check` tests. Nothing calls it yet.
+- [x] `withhold-and-fill` (high risk). `runstate` uses the module:
+  - DD3's withholding: `MAX_SCAN`, missing blobs, `SCAN_BUDGET`, secret-shaped paths, and
+    counts by reason and kind;
+  - recency, from one extra `diff-tree` list, with the run-artifact filter in `capture`;
+  - the fill replacing `_finish`;
+  - the manifest in `RunState`;
+  - the inverted tests.
+- [x] `state-file-v2` (high risk):
+  - `runstate/2` (with `target_source`), the strict reader, and `check_state`'s recheck;
+  - `begin`'s summary.
+
+  It ends with the real-output replay at `0e4dfa06` (the first fitness checkpoint).
+  `withhold-and-fill` and `state-file-v2` were split from one planned leg, `state-v2`, at its
+  design review.
+- [x] `records-and-status` (high risk). The manifest reaches the results directory:
+  - `store_change` writes both files, and a manifest reader;
+  - the typed `change` fields and DD6's `fingerprint`, validated strictly and still read by
+    0.2.0;
+  - the status counts;
+  - the docs (`docs/interface.md`, `CLAUDE.md`, the scaffold README, the README).
+- [x] `default-target` (medium risk). Delivers DD5:
   - `[results] target`;
   - `origin/HEAD` inference;
   - the nearer merge base;
@@ -776,7 +799,7 @@ Each leg updates the docs for what it changes.
   - the docs and the CI recipe.
 
   doodlebug's own `target = "main"` is **not** part of this leg (see the release step).
-- [ ] `lean-ran` (low risk). Delivers DD11:
+- [x] `lean-ran` (low risk). Delivers DD11:
   - `ran.tier_except`, with the conservative form for 0.2.0 readers;
   - the 0.3.0 branches in `_build_ran`, `_validate_ran`, `_Facts.add`, `_tier_pass`, the note
     and the id budgets;
@@ -784,7 +807,9 @@ Each leg updates the docs for what it changes.
 
   It depends on no other leg and may be flown earlier if that helps. It ends with the lean-`ran`
   replay.
-- [ ] `lean-changes` (medium risk). Delivers DD9 and DD10. It comes after `fill-and-manifest`,
+- [x] `lean-changes` (medium risk). **Split at design review into `key-budget` (DD9: the
+  budget, `stored` and status) and `trace` (DD10, and the replay). See the flight log.**
+  Delivers DD9 and DD10. It comes after `records-and-status`,
   which supplies the manifest the trace is cut from, and after `default-target`, which makes
   `base` present:
   - the key change budget, matched on `key`, soft;
@@ -797,7 +822,7 @@ Each leg updates the docs for what it changes.
 
   It ends with the lean-changes replay.
 - *Release:* a Flight Director step with the owner, not a leg:
-  1. the flight review of Legs 1–4;
+  1. the flight review of the six legs above;
   2. the query interface check with the development build (DD12);
   3. the PR merged;
   4. 0.3.0 tagged;

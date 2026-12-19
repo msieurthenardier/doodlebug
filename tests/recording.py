@@ -123,10 +123,13 @@ class Recorder:
             self.repo = git.open_repo(self.root)
             self.config = config_mod.load(self.root / config_mod.CONFIG_NAME)
             directory = results.results_dir(self.repo, self.config, None)
+            target, source, _ = runstate.resolve_target(self.repo, self.config, None)
             self.state = runstate.capture(
                 self.repo,
                 self.config,
                 results_rel=results.rel_in_repo(self.repo, directory),
+                target=target,
+                target_source=source,
                 diff=self.config.results_diff,
                 captured="begin",
             )

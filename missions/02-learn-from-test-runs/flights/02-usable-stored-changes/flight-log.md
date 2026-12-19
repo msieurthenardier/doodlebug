@@ -347,6 +347,36 @@ Leg 1 is in design.
   - **Remaining:** the owner's review and merge of PR #6, the `v0.3.0` tag, `uv tool install`
     and the check again, then `target = "main"`.
 
+- **The release is done** (each step on the owner's word):
+  1. **PR #6** was marked ready, then merged by the owner as `57201bf`.
+  2. **`v0.3.0`** was tagged on `57201bf` (annotated, like `v0.2.0`) and pushed. `main` reports
+     `__version__ = "0.3.0"`.
+  3. **`uv tool install --force "doodlebug[semantic,mcp] @ git+…@v0.3.0"`:** the receipt reads
+     `rev=v0.3.0`, and `dbug --version` prints `doodlebug 0.3.0`.
+  4. **The DD12 check again, with the installed tool.** It ran with the same environment, argv
+     and clone as before.
+     - The call exits 0, in 2.76 s, with an empty stderr. The schema is `doodlebug.query/1`.
+       `fused`, and `without_vectors` is 0.
+     - 261 tests are ranked, in the same order as 0.2.0's answer, and every row has `id.path`
+       and `rank`.
+     - The 50 passage objects all have `start_line` and `end_line`; 211 passages are null, as
+       in 0.2.0.
+
+     **It passes.**
+  5. **`target = "main"`** was added to doodlebug's own `doodlebug.toml` on the branch
+     `flight/02-release` (`0430509`, a Developer).
+     - The next development run's record (`branch-flight-02-release-…-db8043d4.json`) has
+       `target: main`, `target_source: config` and `base: 57201bf`.
+     - `dbug begin` gives `against: base`, with the note "the target is main (from [results]
+       target)".
+     - The full fast suite passes.
+- **Remaining for the flight:**
+  - **`the-one-target-and-check`.** The DD7 PR to the-one, which its owner merges, then the
+    red-first run under the-one's safety rules.
+  - **The optional HAT.**
+  - **Then the debrief.** It also fixes DD2's wording on the minimum, and on one extra
+    recency call.
+
 ---
 
 ## Reconnaissance Report

@@ -714,9 +714,9 @@ apart.
   - This replay approximates. The old diffs have no manifests, and the uncommitted states are
     not in git, so it uses diff sizes and an estimated manifest size. It says so.
   - The figures go in the flight log.
-- [ ] **The query interface is unchanged** (DD12). The check described there passes in the
+- [x] **The query interface is unchanged** (DD12). The check described there passes in the
   plain clone, with the development build before the tag and the installed tool after it.
-- [ ] Flight review done, PR merged, 0.3.0 tagged and installed. doodlebug's own
+- [x] Flight review done, PR merged, 0.3.0 tagged and installed. doodlebug's own
   `target = "main"` is then committed, and the next development run's record says `against:
   base`.
 - [ ] the-one's DD7 PR is merged by its owner, after 0.3.0 is installed.

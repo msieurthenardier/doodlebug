@@ -161,3 +161,55 @@ follows the-one's debrief lesson: "probe the tool's real output".
   - telling a schema change from "not installed" in the picker's fallback.
 - **Next:** one Architect review of DD9–DD12 against the code, then the owner's approval to set
   `ready` again.
+
+### 2026-12-19: design review, cycle 3 (the amendments)
+An Architect (Sonnet) reviewed DD9–DD12 against the code. It recomputed the sortie 31 figures
+from the-one's git objects, read-only, and they all held. Verdict: **approve with changes**. The
+Flight Director checked both high findings in the code before folding everything in:
+- **High, DD9:** an over-budget change that kept `bytes` and `files` with a null hash fails
+  `_validate_change` (`results.py:826`), in 0.2.0 too. The new shape is:
+  - `hash` and `manifest` null;
+  - `bytes` and `files` 0;
+  - `cut` equal to every non-withheld file;
+  - `stored: "over_budget"`, a closed set.
+- **High, DD10:** a trace built from path lists alone could name a file withheld for its size or
+  content, and it ignored `[results] diff = false`. **Redesigned:** the trace is now a capped
+  view of the manifest, made at record time. It inherits the manifest's privacy and its
+  `check_state` rechecks. It needs no new state-file field and no git call. It is absent
+  whenever no diff was built, and it is dropped when a later attempt's change is stored.
+- **Medium, DD9:**
+  - **The sizing.** 256 KB would have kept 4 of the 5 diffs and saved only about 11%. The
+    goal is now about two changes per key, about 160 KB, and the checkpoint reports the bytes
+    saved.
+  - **The first slot** is now a rule, not arithmetic. A first failure with everything withheld
+    does not use it.
+  - **Counting.** Records are matched on their `key` field, not on file names. Each diff and
+    manifest pair counts once, a missing file counts 0, and the budget is soft under
+    concurrent recorders.
+- **Medium, DD11:** 0.3.0 needs its own branches in `_build_ran` (a subset rule),
+  `_validate_ran`, `_Facts.add`, `_tier_pass`, `add_attempt`'s note and `MAX_RAN_TOTAL`.
+  `MAX_EXCEPT` is now a count. Runs of 557, 559 and 560 files were measured, not 557 alone.
+  The review confirmed that 0.2.0 reads the form conservatively.
+- **Medium, the numbers:** a 2 KB trace would have put green records over the checkpoint's
+  4 KB. `MAX_TRACE` is now about 1 KB.
+- **Medium, the legs:** `lean-records` was too large, and the reason given for its order was
+  wrong. It is split into `lean-ran` (DD11, independent) and `lean-changes` (DD9 and DD10,
+  after Legs 1 and 2).
+- **Medium, a prerequisite:** the plain clone is at `8cec1e34` and has no sortie 31 records.
+  `git fetch origin main` is added, and the replays read the records at `6bc4ddb8`.
+- **Low:**
+  - **Anchoring.** The objective no longer says "every record is anchored": records with no
+    base say `base: null`, and the docs say so. DD5's known limit is noted: a local `main`
+    ahead of the remote.
+  - **DD12's check** is concrete: the picker's environment, `.venv/bin/dbug`, a fixed query,
+    the fields the picker reads, and 60 s on a warm index. Also a test that a query under a
+    config with `[results] target` still answers.
+  - **Status:** a total plus a capped list of keys.
+- **Questions the Flight Director answered within the design** (the owner may overrule):
+  - over-budget counts go in `cut`;
+  - no trace beside a stored manifest;
+  - a trace without a base is kept, and is labelled as not anchored;
+  - `MAX_EXCEPT` is a count;
+  - the replays read `main` at `6bc4ddb8`.
+- **Next:** cycle 3 is the amendments' first cycle. A further cycle runs only if the owner asks.
+  Then the owner's approval sets `ready`.

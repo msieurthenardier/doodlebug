@@ -239,7 +239,7 @@ labelled as such.
   - the-one's runner records through a PR in the-one.
   - A HAT checks that records reach main in both projects.
   - Recording starts as early as possible, so data builds up while the later flights are built.
-- [ ] Flight 2: **Usable stored changes.** From the Flight 1 debrief: none of the 4 diffs the-one
+- [x] Flight 2: **Usable stored changes.** From the Flight 1 debrief: none of the 4 diffs the-one
   stored holds a source or test file.
   - The stored diff fills with what a training query needs: source near the failing tests first,
     then tests, then other files, smallest first; a file that does not fit is skipped, not the end.

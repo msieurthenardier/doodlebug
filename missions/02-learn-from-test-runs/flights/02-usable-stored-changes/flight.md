@@ -1,6 +1,6 @@
 # Flight: Usable stored changes
 
-**Status**: in-flight
+**Status**: completed
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -106,9 +106,11 @@ Each file also gets a **recency**:
 A run diffed against HEAD has only uncommitted files. A CI `--commit` run's files are always
 `committed`, and it needs no extra git call. Measure may rely on both facts.
 
-In `capture`, recency comes from two `diff-tree -r --raw -z --no-renames` calls, base to HEAD
-and HEAD to the state. Both carry the same results-directory exclusion, inside the existing
-scratch environment.
+In `capture`, recency costs **one** extra `diff-tree -r --raw -z --no-renames` call, HEAD to
+the state, beside the main base-to-state list. A file in both is `uncommitted`, and a file only
+in the main list is `committed`. A clean tree needs no extra call. The extra call carries the
+same pathspecs (the results directory and `[results] exclude`), inside the existing scratch
+environment. *(Corrected at the debrief: it said two calls.)*
 
 The run-artifact filter applies to the **main** base-to-state list whenever a base exists, in
 `capture` as well as in commit mode. That covers added files that are run artifacts:
@@ -174,7 +176,8 @@ Within a tier:
   first hunk:
   - for a modification, up to the first context line after the first change, or the whole hunk
     when no context line follows. A hunk shaped `ctx×3, +×500, ctx×3` cannot be cut inside its
-    change run, so its minimum is the whole hunk;
+    change run, so its minimum is `ctx×3, +×500` and the first trailing context line, two lines
+    short of the whole hunk. *(Corrected at the debrief: the rule, as Leg 1 implemented it.)*;
   - for a new file, its first line.
 
   A file whose minimum does not fit its share, or is over `PER_FILE`, is **cut**: it gets no
@@ -894,7 +897,7 @@ four together deliver DD1–DD4, DD6 and DD8.
 - [x] `wider-context` (high risk; added mid-flight at the HAT, DD14): after Leg 11 lands, since
   it edits the same code. Then one flight review and commit for Legs 11 and 12, the 0.4.0
   release, and the-one's PR.
-- [ ] `hat-stored-diffs` *(optional; the owner opted in)*:
+- [x] `hat-stored-diffs` *(optional; the owner opted in)*:
   - The owner opens the stored diffs from the clone's red-first run, and later from real
     the-one work, and judges whether each holds what a training query needs. Fixes happen
     along the way.

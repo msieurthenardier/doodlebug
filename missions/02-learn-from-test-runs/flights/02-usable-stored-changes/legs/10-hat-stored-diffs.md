@@ -1,6 +1,6 @@
 # Leg: hat-stored-diffs
 
-**Status**: in-flight
+**Status**: completed
 **Flight**: [Usable stored changes](../flight.md)
 
 ## Objective
@@ -38,7 +38,7 @@ the owner judges.
   and why (kind and recency). The withheld files are counted, but never named.
 - [x] **H4, the judgment.** The owner says whether these diffs are fit for a training query, and
   names anything that would make them more useful: candidates for the debrief or a squawk.
-- [ ] **H5 (may be waived):** a stored diff from real the-one work after PR #448 merges.
+- [x] **H5 (waived by the owner, 2026-12-19):** a stored diff from real the-one work after PR #448 merges.
 
 ## Outcome (2026-12-19)
 - **H1–H4 accepted by the owner** on the final replay set:
@@ -51,7 +51,8 @@ the owner judges.
 - **The HAT drove two features** into the flight:
   - DD13 `exclude` (Leg 11), from H2's eval pages;
   - DD14 wider context (Leg 12), from H1's "super sparse".
-- **H5 is pending.** It needs a diff from real the-one work after the 0.4.0 release and
+- **H5 was waived** by the owner at the debrief, with the replays as the evidence. The first real 0.4.0 diff from the-one's next flight is a follow-up.
+- *(Was: H5 is pending.)* It needs a diff from real the-one work after the 0.4.0 release and
   the-one's `exclude` PR. The owner is holding the-one's next flight until an iteration is
   judged usable, which it now is. H5 is to be waived or run at the debrief.
 

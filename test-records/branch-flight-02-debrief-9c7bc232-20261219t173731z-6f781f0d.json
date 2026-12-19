@@ -1,0 +1,69 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.4.0",
+  "key": {
+    "branch": "flight/02-debrief"
+  },
+  "run": {
+    "id": "20261219t173731z-6f781f0d",
+    "url": null,
+    "label": null,
+    "selection": []
+  },
+  "commit": "568bb0df063bd1df81d44c992eca3186295e7423",
+  "tree": "b6ef9c9400a6676f841ea659744028e751376420",
+  "target": "main",
+  "target_source": "config",
+  "base": "568bb0df063bd1df81d44c992eca3186295e7423",
+  "created": "2026-12-19T17:37:31Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 872,
+        "passed": 872,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 19,
+        "hash": "531786a0389ef25f72c705c2679d90a73807ec1bc3b8e205248914efce1de68e",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "ed6e40e67ffd31e6d956de31fb252fcc96659d74",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "ed6e40e67ffd31e6d956de31fb252fcc96659d74",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/10-hat-stored-diffs.md"
+    ],
+    "total": 3,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

@@ -1,0 +1,123 @@
+# Flight Log: Usable stored changes
+
+**Flight**: [Usable stored changes](flight.md)
+
+## Summary
+Planning. No leg has started.
+
+---
+
+## Reconnaissance Report
+
+Written 2026-12-18 during flight planning. The source is the [Flight 1
+debrief](../01-record-every-run/flight-debrief.md): Recommendation 1, its Technical findings,
+Recommendation 3, and Documentation. Every item was checked against `main` at `08912b1`, and
+against the four diffs stored in a plain clone of the-one at `8cec1e34`.
+
+| Item | Classification | Evidence | Recommendation |
+|---|---|---|---|
+| R1. Classify paths as source, test or other | confirmed-live | `runstate._finish` (`runstate.py:519`) sorts by `(p in test_paths, p)`. Every non-test path counts as "code". | In scope |
+| R2. Fill order: source near the failing tests, then tests, then other, smallest first | confirmed-live | Same sort key: path order, with uppercase first (`CLAUDE.md` leads the red-first diff `f318bbd6`). **Constraint found:** the diff is built at `begin` (`capture`, `runstate.py:772`), before any test runs. `record` only rechecks it (`check_state`, `runstate.py:1199`). "Near the failing tests" needs a selection at record time. | In scope; how is a design decision |
+| R3. Skip and continue instead of the one-way `full` latch | confirmed-live | `runstate.py:524-528`: `if full or used + … > MAX_DIFF: full = True`. | In scope |
+| R4. A per-file limit well below 64 KB | confirmed-live | `MAX_DIFF` (`runstate.py:49`) is both the total cap and the per-section limit (`runstate.py:609`, `:646`). A section over it is **withheld**, not cut. In `f318bbd6`, `evals/baselines/m41-subagents.json` (57 KB) takes most of the cap. | In scope |
+| R5. A manifest of cut files (path, status, lines added and removed) | confirmed-live | `results.Change` (`results.py:196-206`) and the state's change block (`_CHANGE`, `runstate.py:981`) hold counts only. | In scope; add as optional fields |
+| R6. Withheld counts per reason and per kind, never per path | confirmed-live | `withheld` is one integer, incremented at four places in `_build_diff` (`runstate.py:603`, `:606`, `:610`, `:651`). | In scope |
+| R7. A default target, so local runs diff against the merge base | confirmed-live | the-one's hook calls `dbug begin` with no `--target` (`scripts/run-tests.sh:624` in the clone). doodlebug's own hook calls `capture` with no target (`tests/recording.py:126`). `[results]` accepts only `dir` and `diff` (`config.py:209`). All 4 the-one diffs say `against: head`. **Nuance:** the red-first run `f318bbd6` ran at `e060aa96`, which was then the tip of `main`. A base would not have changed that diff: all 147 of its files (2 kept, 14 withheld, 131 cut) were uncommitted. A base matters for the three later runs at `0e4dfa06`. | In scope; mechanism is a design decision |
+| R8. Document `cut` and the order in `docs/interface.md` | confirmed-live | `docs/interface.md:388-391` says "code files before test files … each group by path, cut at a file boundary". It does not say that everything after the first overflow is dropped, or that "code" means every non-test path. | In scope (rewritten for the new behaviour) |
+| R9. Which state a training query uses when a later attempt fails (Recommendation 3) | confirmed-live | `results.py:1757-1763`: the record's `state` comes from the first attempt. `change` comes from the first **failing** attempt's state. Each attempt keeps its own `fingerprint`, but `change` does not say which one it came from. | Decision: pin it here, or leave it to Measure |
+| R10. A leftover scratch path in doodlebug's own stored diff (squawk 0006) | needs-human-recheck | `test-records/changes/` holds 1 diff. It cannot be edited, because the file name is its hash. | Recommend retiring as won't-fix |
+| R11. Suite time: a marker for the git-building `test_runstate.py` cases (Recommendation 5) | confirmed-live | `test_runstate.py` takes 13.6 s of the 61 s suite (Flight 1 debrief, N = 1). This flight adds tests to that file. | Consider: decide during the interview |
+
+**Other facts found:**
+- the-one's flight branch `0e4dfa06`, measured against its merge base, changes 158 files with
+  20,598 added lines:
+  - by top directory: 50 under `evals/`, 41 under `the_one/`, 40 under `tests/`;
+  - by extension: 79 `.py`, 36 `.html`, 20 `.md`, 8 `.json`.
+
+  A whole-branch diff is far over 64 KB, so the fill order decides what survives.
+- The clone has `origin/HEAD -> origin/main`, so `origin/HEAD` can tell `dbug` the default
+  branch.
+- Both stored commits (`e060aa96`, `0e4dfa06`) and the branch `origin/flight/01-the-engine`
+  are still in the clone. A replay of `dbug begin` at `0e4dfa06` can therefore show what the new
+  rules keep from the committed part of the change. The uncommitted part cannot be replayed.
+
+---
+
+## Leg Progress
+
+---
+
+## Decisions
+
+---
+
+## Deviations
+
+---
+
+## Anomalies
+
+---
+
+## Session Notes
+
+### 2026-12-18: design review, cycle 1
+An Architect (Sonnet) reviewed the spec against the code. Verdict: **approve with changes**.
+All findings were folded into `flight.md`:
+- **High, DD2:** a prefix cut at any line boundary does not always apply. The Architect checked
+  this with git. The rule is now a hunk state machine:
+  - a modification is cut only after a context line or at a hunk boundary;
+  - deletions, and sections with no hunks, are kept whole or cut;
+  - type changes are decided per section;
+  - no-newline markers stay with their line;
+  - lines are split on `\n` only;
+  - the guarantee covers UTF-8 content only.
+- **High, DD3:** section size was otherwise unbounded below 8 MB. `MAX_SCAN` (about 1 MB) is
+  added, and the size and missing-blob conditions are tested separately. The per-section
+  `MAX_DIFF` clause is dropped in all three places that enforce it.
+- **Medium, DD4:**
+  - the strict readers (`_TOP`, `_CHANGE`) gain the new keys;
+  - the new fields are validated when present;
+  - the manifest is bound to its diff's hash and has its own cap;
+  - `check_state` keeps the manifest and the counts consistent;
+  - an upgrade table is added.
+- **Medium, DD5:**
+  - one `resolve_target` for the four callers;
+  - only an explicit `--target` can refuse a state;
+  - a `git.is_ancestor` helper;
+  - `target_source` recorded.
+- **Medium, DD7 and DD5:** the installed 0.2.0 tool would refuse doodlebug's own `target` key
+  too, so that line moves to the release step. Also, doodlebug's repository has no
+  `origin/HEAD` (checked).
+- **Medium, DD2:** the run-artifact filter now applies to committed branch work in `capture`.
+- **Low:** the test budget is a soft median; DD6 gains a fail-then-fail case; status totals
+  include sidecars.
+- **Adopted suggestions:** a new module for the fill and manifest; the limits as parameters.
+
+### 2026-12-18: design review, cycle 2 (the last)
+An Architect (Sonnet) checked the cycle-1 fixes. All were reflected consistently. Verdict:
+**approve with changes**. The Flight Director folded in the new findings. No third cycle was
+run: two is the limit, and the one open question went to the owner.
+- **High, DD5:** with a state file, `target` and `target_source` come from the state, never
+  from a fresh resolution. Otherwise a record could say `target=main, base=null`.
+- **High, DD2:** a type change is one unit. The deletion section is kept whole when any of the
+  new section is kept, and otherwise both are cut.
+- **Medium, DD2:** the minimum is the smallest legal prefix, so a hunk that cannot be divided is
+  kept whole or cut. The fitness checkpoint allows for such a cut. The replay counts how often
+  it happens.
+- **Medium, DD3:** a cumulative scan budget (`SCAN_BUDGET`). Content past it is cut and never
+  stored unscanned.
+- **Medium, DD5:** the nearer-base rule compares merge bases. When the two have diverged, the
+  remote's is preferred. When one is missing, the other is used.
+- **Medium, DD2:** do tests get no budget when source fills the cap? The owner chose to reserve
+  about 20% of the cap for tests, with any unused part going back to source.
+- **Low:**
+  - the run-artifact filter applies to the main list whenever a base exists;
+  - the count relations are defined;
+  - the new fields are typed and validated;
+  - `--commit` runs are always `committed`.
+
+### 2026-12-18: spec approved
+- The owner approved the spec. Status `ready`.
+- Two prerequisites stay open before the first leg: `08912b1` reaching `main`, and the-one's
+  owner being available to merge the DD7 PR after the release.

@@ -319,6 +319,34 @@ Leg 1 is in design.
   - **The flight stays `in-flight`.** The Release step, `the-one-target-and-check` and the
     optional HAT remain. They need the owner.
 
+- **The release step begins** (the owner said yes to the bump and the check).
+  - **2.1, the version bump to 0.3.0:** one Developer, commit `61ce3c8`. It changes
+    `__init__.py` and the README's version line and its two install pins (`v0.3.0`, valid once
+    tagged). The 0.2.0 compatibility text is deliberately left as it is.
+  - **2.2, the DD12 query check with the development build:** run by the Flight Director in
+    doodlebug's own clone `workspaces/rec/the-one` (at `8cec1e34`), which it only reads.
+    - **The setup:** `.venv/bin/dbug`, with `HF_HUB_OFFLINE=1`, `DOODLEBUG_AUTO_INDEX=0` and
+      `DOODLEBUG_CONFIG` unset. The picker's argv was used: `query --repo R --config
+      R/doodlebug.toml --budget 100% --shape a --refresh-budget 20 -- "subagent manager tool
+      registration and run limits"`.
+    - **The index was warm.** `dbug index` embedded nothing and took 2.8 s, so the cold time is
+      not measurable without clearing the shared cache, and was not taken.
+    - **Results:**
+      - `--version` prints `doodlebug 0.3.0`;
+      - the call exits 0, in 3.04 s, with an empty stderr;
+      - the schema is `doodlebug.query/1`;
+      - `query.mode` is `fused`, and `index.without_vectors` is 0;
+      - 261 tests are ranked, and every row has `id.path` and `rank`.
+    - **The passages.** 211 rows past the budget have `passage: null`. The installed 0.2.0's
+      answer to the same call is identical: the same 261 paths in the same order, the same row
+      and top-level keys, and the same 211 null passages. The picker reads a passage only when
+      it is an object (`picker.py:204`).
+
+    **The DD12 check passes** for the development build. It is repeated with the installed tool
+    after the tag.
+  - **Remaining:** the owner's review and merge of PR #6, the `v0.3.0` tag, `uv tool install`
+    and the check again, then `target = "main"`.
+
 ---
 
 ## Reconnaissance Report

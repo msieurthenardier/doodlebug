@@ -347,6 +347,305 @@ Leg 1 is in design.
   - **Remaining:** the owner's review and merge of PR #6, the `v0.3.0` tag, `uv tool install`
     and the check again, then `target = "main"`.
 
+- **The release is done** (each step on the owner's word):
+  1. **PR #6** was marked ready, then merged by the owner as `57201bf`.
+  2. **`v0.3.0`** was tagged on `57201bf` (annotated, like `v0.2.0`) and pushed. `main` reports
+     `__version__ = "0.3.0"`.
+  3. **`uv tool install --force "doodlebug[semantic,mcp] @ git+…@v0.3.0"`:** the receipt reads
+     `rev=v0.3.0`, and `dbug --version` prints `doodlebug 0.3.0`.
+  4. **The DD12 check again, with the installed tool.** It ran with the same environment, argv
+     and clone as before.
+     - The call exits 0, in 2.76 s, with an empty stderr. The schema is `doodlebug.query/1`.
+       `fused`, and `without_vectors` is 0.
+     - 261 tests are ranked, in the same order as 0.2.0's answer, and every row has `id.path`
+       and `rank`.
+     - The 50 passage objects all have `start_line` and `end_line`; 211 passages are null, as
+       in 0.2.0.
+
+     **It passes.**
+  5. **`target = "main"`** was added to doodlebug's own `doodlebug.toml` on the branch
+     `flight/02-release` (`0430509`, a Developer).
+     - The next development run's record (`branch-flight-02-release-…-db8043d4.json`) has
+       `target: main`, `target_source: config` and `base: 57201bf`.
+     - `dbug begin` gives `against: base`, with the note "the target is main (from [results]
+       target)".
+     - The full fast suite passes.
+- **Remaining for the flight:**
+  - **`the-one-target-and-check`.** The DD7 PR to the-one, which its owner merges, then the
+    red-first run under the-one's safety rules.
+  - **The optional HAT.**
+  - **Then the debrief.** It also fixes DD2's wording on the minimum, and on one extra
+    recency call.
+
+- **The debrief is paused for the two remaining legs.** The owner asked for the debrief, then
+  chose "fly both first" (`the-one-target-and-check`, then the HAT). The interview question is
+  to be revisited at the debrief. PR #7 stays open, so the remaining legs and the debrief land
+  in it.
+- **The owner deleted every branch of the-one except `main`.** The 12 records whose commit is not
+  on `main` (11 at `0e4dfa06`, 1 green at `994fbe9c`), and the 3 diffs only they reference, can
+  no longer be rebuilt. The Flight Director recommended removing them in DD7's PR, so they are
+  folded into `the-one-target-and-check`. The other 41 records and 6 diffs are anchored on
+  `main`, and stay.
+- **Leg 9 `the-one-target-and-check`: high risk.** It covers a consumer's repository and its
+  safety rules, a PR to another repository, and a run of the consumer's test runner. It gets a
+  Developer design review.
+  - **One addition to DD7's scope:** the-one's `CLAUDE.md:147` "v0.2.0+" becomes v0.3.0+,
+    because 0.2.0 refuses a config with `[results] target`. The hooks and the picker are
+    unchanged, as DD7 says.
+  - **No `make gate`:** it is the-one's closing step for its own work, and costs about an hour of
+    host load. The PR says what was run, and that the owner may gate it before merging.
+
+- **Leg 9 design review, cycle 1** (Developer, Sonnet): **approve with changes**. It found no
+  rule violation, confirmed the 12 records and 3 diffs, and confirmed the `git apply --check`
+  recipe (a temporary index only).
+  - **Corrections folded in:**
+    - the manifest lists only `doodlebug.toml`, `CLAUDE.md`, the source and the test. The
+      results directory is excluded by `_build_diff`, and that is now asserted;
+    - AC4's three tests are a smoke check, not coverage of the real config, which the query
+      check, `dbug status` and the red-first run cover;
+    - `TEST_TIMEOUT=1800`, and a once-only rerun for squawk 0519's nested-runner timeout;
+    - the base follows `origin/main` after the fetch;
+    - the attribution uses the-one's `Co-Authored-By:` casing;
+    - no pre-commit hook is installed: ruff is run directly, and `pre-commit` is not.
+
+  No second cycle. Leg 9 is `ready`.
+
+- **Leg 9 `the-one-target-and-check` landed** (`[LAND:leg]`). AC1–AC12 pass.
+  - **The PR:** the-one PR #448 (`doodlebug/target-main`, one commit, 17 files, +6 and −3,239).
+    The Flight Director checked its diff with `gh pr diff`: the `doodlebug.toml` `[results]
+    target`, the `CLAUDE.md:147` line, and the 12 records and 3 diffs removed, nothing else. It is
+    not merged; the-one's owner merges it.
+  - **The red-first run** (`scratch/red-first`, never pushed; the remote has only `main` and the
+    PR branch) meets the second fitness checkpoint:
+    - `against: base`, with base `6bc4ddb8`;
+    - `target_source: config`;
+    - 4 files: one source, one test, two other;
+    - nothing from `.doodlebug/results/`;
+    - `git apply --check` exits 0.
+  - **Accepted deviation:** the-one's commit trailer names Claude Sonnet 5.5, the Developer's own
+    model, not the leg's "Opus 5.5". It is correct for the session that wrote the commit.
+- **Leg 10 `hat-stored-diffs`, an interactive HAT.** There is no autonomous crew: the Flight
+  Director guides the owner one step at a time. Besides the red-first diff, which is tiny, the
+  owner judges the real 64 KB, 141-entry `0e4dfa06` diff that 0.3.0 captured. Both are copied
+  read-only to the scratchpad's `hat/` folder. H5, a diff from real the-one work after PR #448
+  merges, may be waived by the owner.
+
+- **The owner asked that the-one's PR #448 state only today's facts, with no 0.2.0
+  reference.** A Developer added commit `29b28d33` (a normal push, so the PR has 2 commits):
+  - `CLAUDE.md` now says "(doodlebug v0.3.0+)";
+  - `doodlebug.toml`'s comment now says "Needs doodlebug 0.3.0 or later.";
+  - the PR body was rewritten to match.
+
+  The Flight Director confirmed that the added lines and the body have no 0.2.0 mention. The
+  clone is back on `scratch/red-first`, with the HAT's files intact.
+  - **For the debrief:** the leg had designed the 0.2.0 wording in. The lesson is that consumer
+    docs state the current requirement, not doodlebug's version history.
+
+- **The-one's owner merged PR #448** as `8cb86afb` (squashed, both commits). The Flight Director
+  verified it on the-one's `main`:
+  - `doodlebug.toml` has `[results] target = "main"`, with the 0.3.0 comment;
+  - `CLAUDE.md` says "(doodlebug v0.3.0+)", with no mention of 0.2.0;
+  - 41 records and 6 diffs remain, and none of the 15 removed files is present, checked by
+    name.
+
+  DD7's checkpoint and the red-first fitness checkpoint are checked in the spec. The real-work
+  step of the HAT (H5) is now possible, whenever the-one's owner next works.
+
+- **HAT H2, the owner's first look at the `0e4dfa06` page** (a local HTML view of the diff and
+  manifest, built in the scratchpad, never published): the owner asked what "Penhallow Seed
+  Exchange" and "Calder Bridge Post Office" were.
+  - **What they are:** made-up web pages from the-one's sub-agent eval
+    (`evals/subagents/fixtures/web/*.html`).
+  - **The finding: the fill rule spends a quarter of the budget on test data.**
+    - `change.kind_of` calls them `source` because `.html` is in `SOURCE_EXTS`.
+    - So all 35 of them are kept whole, at 15,582 B, 24% of the 64 KB.
+    - Meanwhile `web/api.py` (237 changed lines) keeps 7 lines, and the median truncated source
+      file keeps about 10%.
+  - **Classed a feature, not a HAT fix.** Telling fixtures and data from code needs a design
+    decision: by path (`fixtures/`, `testdata/`), by size, or by a config `[results]` list. It
+    goes to the debrief.
+
+- **Scope change at the HAT: the owner decided "we need to add config to exclude data, none of
+  those evals should be in there."**
+  - **Fix or feature:** the Flight Director calls it a FEATURE: a new config key and new
+    stored-change behaviour. Per the fix-vs-feature gate it gets a scoped design review before
+    implementation.
+  - **Where it goes:** it serves this flight's objective (usable stored changes) directly. It is
+    added as Leg 11 `exclude-paths` with DD13, instead of being deferred. The original leg list
+    is unchanged above it.
+  - **The HAT is paused at H2** until the exclusion is released and the-one names it. H1 (the
+    red-first diff) is not yet judged by the owner.
+  - **Tiered high:** a new config key, the stored-change content, and 0.3.0's refusal of
+    unknown keys (a release-order dependency, as with DD7).
+
+- **HAT H2 and H3, the owner's judgment on the `0e4dfa06` page:** "the rest of it I think
+  looks ok".
+  - The breadth-over-depth fill (DD2) stands as designed. The heavy truncation of `web/api.py`
+    and `web/app.py` was not raised as a problem.
+  - The one change wanted is DD13's exclusion.
+  - H2 is to be re-checked on the replay with `exclude = ["evals/**"]` once Leg 11 lands.
+  - **Leg 11 `exclude-paths`** is written. Its Developer design review is running.
+
+- **Leg 11 design review, cycle 1** (Developer, Sonnet): **approve with changes**.
+  - **Confirmed:**
+    - the exclude pathspecs work alongside the results pathspec in one git call;
+    - the fingerprint is independent, so AC4 holds by construction;
+    - no leak into the trace, the budget or `unlisted`;
+    - `for_commit` is read-only, with base `e060aa96`.
+  - **Folded in:**
+    - **high:** `excluded` was lost on the early returns, so count first and carry it through
+      `_NO_DIFF` and `result()`;
+    - **medium:** the count uses the same artifact filter;
+    - **medium:** every carrier is listed (`_Diff`, `RunState`, the state file's `_CHANGE`
+      acceptance, `Change`, `_over_budget`, the `begin` summary);
+    - **medium:** a green run has no `excluded`, by design;
+    - **low:** the real `_str_list` message, the rename expectation (`--no-renames`), a
+      matches-nothing test, and a control run for AC10.
+  - **Decided:** no new `RunState.notes` entry. The `begin` summary prints the count instead.
+  - The changes are specific and mechanical, so there is no second cycle. Leg 11 is `ready`.
+
+- **Leg 11 implementation started** (Developer, Sonnet), in parallel with the HAT discussion.
+- **HAT H1, the owner on the red-first diff:** "the red-first diff is super sparse."
+  - **What it holds:** 5,604 B of the 64 KB (9%):
+    - the one-line comment, with git's default 3 lines of context;
+    - the 7-line test;
+    - two config and doc hunks.
+  - **Two causes:**
+    - Leg 9 designed the change as a trivial one;
+    - **DD2 stores `-U3` context however much budget is left.** A small change never shows the
+      function it sits in.
+  - **A possible feature:** grow the context into unused budget, for example function context
+    (`-W`) or the whole file for small source files, before cutting anything. The decision is
+    raised to the owner: this flight (another leg before 0.4.0) or the debrief.
+
+- **The owner on the sparse diff: "whatever you recommend, either way."**
+  - **Decision: this flight.** It serves the flight's objective directly, the HAT found it,
+    and the-one upgrades once (0.4.0) rather than twice.
+  - Added as **Leg 12 `wider-context`** with **DD14**: widen whole-kept files into unused room,
+    up to a `WIDEN_TO` target.
+  - **Sequenced after Leg 11**, which is editing `runstate._build_diff`. Leg 12's design review
+    waits for Leg 11 to land, so it reads settled code.
+  - **Flagged for that review:** 0.3.0's `parse_manifest` refuses any `fill` other than
+    `tiers-shares/1`.
+- **The owner asked whether the 64 KB is configurable.** It is not (`runstate.MAX_DIFF`; the
+  flight's Open Questions kept it at 64 KB). Their concern about big changes was answered by
+  breadth-first truncation, the manifest, and DD9/DD10. No change was asked for.
+
+- **The owner is holding the-one's next flight** until doodlebug has an iteration judged
+  usable.
+  - **Consequence for the HAT:** H5 (a diff from real the-one work after the PR) cannot happen
+    within this flight. The usability judgment moves to **replays**: real past the-one changes
+    rebuilt read-only with the development build (`runstate.for_commit` in the plain clone),
+    rendered for the owner.
+  - **Plan:** after Legs 11 and 12, a replay set of 3–4 real changes of different sizes on
+    the-one's `main`, plus the red-first diff, judged **before** the 0.4.0 release. Iterating
+    stays cheap, and the-one stays untouched.
+
+- **Leg 11 `exclude-paths` landed** (`[LAND:leg]`). AC1–AC11 pass, with 865 tests in the full
+  suite.
+  - **The replay of `0e4dfa06`** with `evals/**` excluded: 50 files excluded. `web/api.py` keeps
+    25 lines instead of 7, `web/app.py` 17 instead of 8, and no `evals/` path remains.
+  - **The fast suite took 60.6 s** against 53.5 s at the flight review, one run. Watch it at the
+    flight review.
+  - **Accepted deviations:**
+    - `begin`'s count is in its JSON output, since `begin` prints only JSON;
+    - the `CLAUDE.md` clause carries no version, as the owner directed.
+- **Leg 12 `wider-context` written** as a proposal with explicit review questions:
+  - the wide patch;
+  - exact re-hunking against `git diff -U<n>`;
+  - the fill id and old readers;
+  - `WIDEN_TO` and the levels;
+  - the secret-scan granularity.
+
+  Its Developer design review is running.
+
+- **Leg 12 design review, cycle 1** (Developer, Sonnet): **approve with changes**. Experiments
+  are in the scratchpad's `w/` folder.
+  - **Both highs accepted:**
+    - **one git call per level instead of pure re-hunking.** Git's function-context hunk tails
+      and `diff=` drivers cannot be reproduced exactly in pure code, and the per-level form is
+      smaller and exact;
+    - **keep `tiers-shares/1`.** A new id fails 0.3.0's `_validate_change`, `check_state` and
+      `parse_manifest`.
+  - **Mediums accepted:**
+    - a secret stops a file at its last passing level (DD14 amended);
+    - a `widen_to` keyword, with the exact-diff tests listed;
+    - the DD9 cost documented (red-first measured at 331 B for the file at `-U3`, 12,682 B for
+      the whole file, so about 18 KB in all).
+  - **Decided:** per-level counts are reported in the replays and `begin` JSON only, never
+    stored.
+  - **For the flight review:** the reviewer notes that `_build_diff`'s patch call runs with
+    `attrs=True`, while `CLAUDE.md` says runstate reads no attributes. Textconv and external
+    diff stay off by flag. Leg 12's AC9 corrects any wording, and the flight review checks it.
+  - **No second cycle.** The rewrite adopts the reviewer's own concrete design and ACs, with
+    nothing new beyond them. Leg 12 is `ready`.
+
+- **Leg 12 `wider-context` landed** (`[LAND:leg]`). AC1–AC11 pass, with 875 tests and the fast
+  suite at 63.7 s.
+  - **The replays:**
+    - red-first: 5,604 B to 23,975 B;
+    - `19fa99cb` (small): 12,759 B to 32,748 B;
+    - `0e4dfa06` and three mid-size commits were already at or above 32 KB, so they are
+      unchanged, as designed.
+  - **Accepted deviations:**
+    - the replays patch `base_of` to each commit's first parent, because the commits are on
+      `main`;
+    - `fetch` takes a third `limits` argument.
+- **The Flight Director's check of the replays found a design flaw (mine).**
+  - **What happened:** under the level-by-level rule, the red-first diff spent **19,923 of
+    23,975 B on `CLAUDE.md`**, 50 lines of very long lines. `the_one/time_zones.py` stopped at
+    `-U50` (3,078 B) instead of the whole file.
+  - **The fix:** a rule correction, not a new feature. Widening follows DD2's priority: source
+    to the whole file level by level first, then tests, and `other` is never widened. DD14 is
+    amended.
+  - **Before the owner sees any page,** a fix Developer is spawned with the Leg 12 context.
+
+- **The Leg 12 tier fix is done** (`[HANDOFF:review-needed]`, 876 tests). Red-first is now
+  17,955 B: `time_zones.py` whole at 12,681 B, and `CLAUDE.md` back to `-U3` at 4,390 B.
+  `19fa99cb`: 32,354 B, with sources at level 50 and tests at 10–25. The call bound is 8. The
+  flight-end review covers it with Legs 11 and 12.
+- **The HAT replay set is rendered for the owner** (local HTML in the scratchpad's `hat/`
+  folder, never published). Widened files are marked against a `widen_to=0` control:
+  - red-first;
+  - `19fa99cb` (small, 7 files);
+  - `c3df3d73` (mid, 28 files);
+  - `0e4dfa06` (large, `evals/**` excluded).
+
+- **HAT: the owner accepts the replay set** ("the files seem fine to me"). H1–H4 are checked.
+  - The iteration with `exclude` and the tier-ordered widening is judged **usable**.
+  - `WIDEN_TO` stays at 32 KB; the owner did not ask to raise it.
+  - **Next:**
+    1. the flight-end review of Legs 11 and 12 and the tier fix;
+    2. the commit on `flight/02-release` (PR #7);
+    3. the owner merges;
+    4. 0.4.0 is tagged and installed, and the DD12 check runs;
+    5. the-one's PR adds `exclude = ["evals/**"]`.
+
+    H5 is left for after that.
+
+- **Flight review of Legs 11 and 12 and the tier fix** (Reviewer, Sonnet): **`[HANDOFF:confirmed]`,
+  no blocking issue**. Every AC of both legs is met. It checked:
+  - the safety of `runstate` (the three env variables, no writes, textconv and external diff off
+    by flag);
+  - the secret scan on exactly the stored widened text;
+  - `tiers-shares/1` unchanged;
+  - no cryptography.
+  - **Four non-blocking items, all taken in one fix pass:**
+    - the call-bound wording, which holds per `CHUNK_SCAN` chunk;
+    - `CLAUDE.md`'s wrapping and run-on sentence;
+    - a comment in `widen`;
+    - merging git-building fixtures and the two old-reader subprocess tests, for suite time
+      (the fast suite went from 53.5 s to 63.7 s over Legs 11 and 12).
+
+- **The fix pass was accepted without a second review.** All four items were non-blocking and
+  mechanical:
+  - no behaviour change;
+  - no assertion dropped;
+  - 872 tests, ruff clean;
+  - the fast suite at 60.7 s and 59.4 s, against 63.7 s.
+
+  Legs 9, 11 and 12 are marked `completed` and committed. Leg 10 (the HAT) stays open for H5.
+
 ---
 
 ## Reconnaissance Report
@@ -395,6 +694,9 @@ against the four diffs stored in a plain clone of the-one at `8cec1e34`.
 - `lean-ran`: landed (2026-12-19), not yet reviewed or committed. `ran.tier_except` (DD11): `MAX_EXCEPT = 100`, `TierExcept`, `Ran.tier_except` last field, the near branch in `_build_ran`, `_validate_ran`, `_Facts.add` and `_tier_pass`, the `add_attempt` note, docs. 785 fast tests pass; ruff clean. Replay of sortie 31: 479,387 B to 90,477 B (35 records).
 - `key-budget`: landed (2026-12-19), not yet reviewed or committed. `KEY_CHANGE_BUDGET` (160 KB), `Change.stored`, `_key_change_bytes` (the reader's name-prefix parameter), pure `_decide_storage`, `_store_or_leave` in `record_run`, status `changes.over_budget`, docs. 815 fast tests pass; ruff clean. Manual check: 6th failing run on one key went over budget; installed 0.2.0 reads the directory with `skipped_files: 0`.
 - `trace`: landed (2026-12-19), not yet reviewed or committed. `runstate.path_ok` (alias `_path_ok`), `MAX_TRACE`, `Trace`, `Record.trace`, `build_trace`, `_trace_of` in `record_run`, structural validation, docs and `CLAUDE.md`. 844 fast tests pass; ruff clean. Replay: 2 of 5 distinct diffs stored at 160 KB; 24 of 28 green records under 4 KB with the measured trace.
+- `the-one-target-and-check`: landed (2026-12-19), not yet reviewed or committed. the-one PR #448 (`doodlebug/target-main`, base `6bc4ddb8`) sets `[results] target = "main"`, removes 12 records and 3 diffs, edits one `CLAUDE.md` line; not merged. Red-first run on `scratch/red-first` (never pushed): `against: base`, 4-file manifest, `git apply --check` exit 0.
+- `exclude-paths`: landed (2026-12-19), not yet reviewed or committed. `[results] exclude` (`Config.results_exclude`, scaffold line), applied in `_build_diff` as `:(top,glob,exclude)`; `excluded` counted (one extra `_raw_list`, only with a glob) and carried by `_Diff`, `RunState`, the state file, `results.Change` and the `begin` summary; docs, `CLAUDE.md`, version 0.4.0. 863 fast tests pass; ruff clean. Replay of `0e4dfa06` with `evals/**`: 50 files excluded, `web/api.py` keeps 25 lines (was 7).
+- `wider-context`: landed (2026-12-19), not yet reviewed or committed. `change.widen` (pure, `WIDEN_TO` 32 KB, `WIDEN_LEVELS` 10, 25, 50, whole file), `runstate._build_diff`'s `fetch` (one `diff-tree -p --unified=<n>` per level, secret-scanned per file and level) and a `widen_to` keyword on `capture` and `for_commit`; the fill id stays `tiers-shares/1`; docs and `CLAUDE.md`. 873 fast tests pass; ruff clean. Red-first replay: 5,604 B to 23,975 B, 6 runs per key.
 
 ---
 
@@ -1088,3 +1390,131 @@ Suite: `uv run pytest -m "not slow" -q` all passing; ruff check and format clean
 Reviewer verdicts recorded: Leg 7's anomaly is not a bug. It is the single-line case: multi-line
 95 KB and 40 KB files store truncated content, and single-line files are cut, as designed. Test
 time: 53.5 s on this branch against 49.4 s on `main`, run back to back.
+
+### 2026-12-19: Leg 9 `the-one-target-and-check` implemented
+
+**The PR:** https://github.com/msieurthenardier/the-one/pull/448, branch `doodlebug/target-main`, one commit, base `origin/main` = `6bc4ddb8acd5c280e5f5849e580d491426deaf6e` (had not moved; the 12 records and 3 diffs were as listed). Not merged. The stray untracked record was moved to the scratchpad first. 17 files changed: `doodlebug.toml` (+5, a `[results]` table with a comment), `CLAUDE.md:147` (one line), 12 records and 3 diffs deleted (15 deletions). No remaining record or diff names a removed diff's hash (`377a1018`, `8dbefa00`, `f3849ce5`). Remaining: 41 records.
+
+**AC4, before pushing**
+- Query check (installed `dbug` 0.3.0, `HF_HUB_OFFLINE=1`, `DOODLEBUG_AUTO_INDEX=0`, `DOODLEBUG_CONFIG` unset, the picker's argv with `--refresh-budget 20`, fixed query): exit 0, `doodlebug.query/1`, 261 tests ranked, first `tests/browser/test_flow_studio_knowledge_inventory.py` rank 1 (lines 520-550), `query.mode` `fused`, `without_vectors` 0, 2.8 s (warm).
+- `dbug status`: 41 records, `skipped_files: 0`, 6 diffs, `missing`/`corrupt`/`unreferenced` 0.
+- Smoke: `PYTHON=.venv/bin/python THE_ONE_TEST_NETNS=1 THE_ONE_TEST_HISTORY=0 DOODLEBUG_RECORD=0 TEST_TIMEOUT=1800 scripts/run-tests.sh tests/test_run_tests_doodlebug.py tests/test_test_history_picker.py tests/test_standard_gate.py -x --timeout 300`: 140 passed in 24 s, exit 0, first run (no timeout, no re-run). No record written.
+
+**AC9, the run:** `PYTHON=.venv/bin/python THE_ONE_TEST_NETNS=1 THE_ONE_TEST_HISTORY=0 DOODLEBUG_RUN_LABEL=agent:developer TEST_TIMEOUT=600 scripts/run-tests.sh tests/test_zz_red_first_scratch.py -x --timeout 120`. Run once, exit code **1**, 1 failed in 0.57 s, no browser lane. `begin` said "the target is main (from [results] target)"; `record` wrote `written: true`, 1 case, 1 failed, notes empty.
+
+**AC10, the evidence** (record `.doodlebug/results/branch-scratch-red-first-a137b1b3-20261219t143926z-417b0604.json`)
+- `target: main`, `target_source: config`, `base: 6bc4ddb8...` (equals `git merge-base HEAD origin/main`), key `{"branch": "scratch/red-first"}`, commit `1cbdeb7a`, `trace` null, `stored` null.
+- One test entry, id `tests/test_zz_red_first_scratch.py`, outcome `failed`.
+- `change`: `against: base`, hash `16fa1ec1...acc35`, manifest `03f60b60...3a049`, bytes 5604, files 4, withheld 0, cut 0, truncated 0, fill `tiers-shares/1`.
+- Diff: 5,604 B, files `the_one/time_zones.py`, `tests/test_zz_red_first_scratch.py`, `CLAUDE.md`, `doodlebug.toml`. Nothing under `.doodlebug/results/`.
+- Manifest: 633 B, `unlisted` 0, entries: `the_one/time_zones.py` source, committed (M, +1/-0, whole); `tests/test_zz_red_first_scratch.py` test, uncommitted (A, +7, whole); `doodlebug.toml` other, committed (+5); `CLAUDE.md` other, committed (+1/-1).
+- `git apply --check --cached` against a temporary index (`read-tree 6bc4ddb8`): exit 0. Clone's own index untouched.
+- `dbug status` (0.3.0): 42 records, `skipped_files: 0`, manifests 1 file / 633 B, nothing missing, corrupt or unreferenced.
+- Scratch commit `1cbdeb7a` ("time_zones: comment the reload interval"): one comment line above `_RELOAD_INTERVAL_S`; ruff check and format clean first. Not pushed; `git ls-remote` shows no scratch branch.
+
+**State left:** the clone is on `scratch/red-first`, with the uncommitted test, the new record, diff and manifest in place (the untracked record moved aside is in the scratchpad).
+
+**Deviations**
+- The attribution trailer on the-one's commit is `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`, not the leg's "Claude Opus 5.5", because this session's attribution line names Sonnet 5.5. The commit was amended and force-pushed to the (not yet PR'd) branch to correct it; the pushed branch holds one commit.
+- The PR's CLAUDE.md count: 17 files changed (15 deletions plus two edits), as the leg expected.
+
+**Anomalies:** none. The query returned all 261 tests (budget 100%), as the picker's argv asks.
+
+### 2026-12-19: Leg 11 `exclude-paths` implemented
+
+**What changed:** `config.py` (`results_exclude`, read by `_str_list`), `scaffold.py` (a commented `# exclude = ["fixtures/**"]` line, also in the README's config example), `runstate.py` (`_build_diff` takes `exclude`; the same spec, results directory plus `:(top,glob,exclude){g}`, goes to every listing call; `excluded` is counted by one extra listing over the positive globs with the same artifact filter, before the empty return and passed through `result()`; `RunState.excluded`, `to_json` writes it only above 0, `check_state` accepts it as an `_int`, `read_state` reads it), `results.py` (`Change.excluded`, last field, in `_CHANGE_OPTIONAL`, validated, set by `_change_of` and `_over_budget`), `cli.py` (`begin` adds `change.excluded` and a note "N files left out by [results] exclude" to its own output only, nothing in `RunState.notes`), `docs/interface.md`, one clause in `CLAUDE.md`, `__version__` and README pins `0.4.0` (`uv sync --reinstall-package doodlebug` run, installed metadata 0.4.0).
+
+**Tests added:** config parse and three invalid forms; `_build_diff` effect (crowded fixtures, kept lines grow, none in diff or manifest, fingerprint and `tests` equal); unset, empty and no-match are byte-identical with `excluded` absent; a test file excluded stays discovered; everything excluded still counts; results directory not counted; `for_commit` plus a rename across the boundary (the kept side is a plain `A`); green run (trace and record carry no `excluded` or fixture path) and failing run (`Change.excluded == 2`, no fixture content in any stored file); state file round trip and refusal of -1, 1.5, "3", true, null; `begin` summary; `Change` round trip, validation, `_change_of` and `_over_budget`; `dbug init --print`; the real 0.2.0 (`a423751`) and 0.3.0 (`v0.3.0`) code read a record with `excluded` with `skipped_files: 0` and keep it through a `tag` rewrite (`_archive(tmp_path, rev, name)` refactor; the tag script is parametrized by version).
+
+**AC10, the replay** (Python, from `/tmp`, `runstate.for_commit(0e4dfa06, target="main", target_source="config", results_rel=".doodlebug/results")`, config parsed from `git show 0e4dfa06:doodlebug.toml`; base `e060aa96`; states at `/tmp/claude-1000/s/473987944388/scratchpad/hat/0e4dfa06-control.json` and `.../0e4dfa06-excl.json`; script `.../scratchpad/replay.py`):
+
+| | control (`()`) | `exclude = ["evals/**"]` |
+|---|---|---|
+| excluded | 0 | 50 |
+| files | 102 | 68 |
+| truncated | 52 | 50 |
+| cut | 39 | 23 |
+| withheld | 4 | 4 |
+| bytes | 64,479 | 65,457 |
+| `web/api.py` kept lines (of 20 added, 217 removed in the manifest) | 7 | 25 |
+| `web/app.py` kept lines | 8 | 17 |
+| `evals/` paths in the diff | 40 | 0 |
+| `evals/` paths in the manifest | 50 | 0 |
+
+The exclusion run's manifest `unlisted` is 0. (The "+20/-217" shape of `api.py` is the manifest's added/removed; the earlier "237 changed lines" is the sum.) The text `evals/` still occurs inside the excluded run's diff and state JSON as file content (for example code that mentions the directory); no path is under it.
+
+Clone read-only check (`/home/cprch/projects/doodlebug/workspaces/rec/the-one`): `git status --porcelain` (4 lines), HEAD `1cbdeb7a`, branch `scratch/red-first`, and `find .git -newer <marker>` (`.git` and `.git/index`) are identical before and after the two runs. The baseline `git status` itself refreshed the index timestamp, so the marker was set before it; the replay added nothing.
+
+**AC11:** `uv run pytest` passes in full (865 executions, 2 slow), ruff check and format clean. Fast suite (`-m "not slow"`, 863 tests): 60.6 s wall, against 53.5 s at the flight review (a single run, with the new tests and 8 more test-record writes included; not run back to back with `main`).
+
+**Deviations**
+- `CLAUDE.md`'s clause carries no version, per the owner's instruction at the HAT to state facts as they are; the "config needs 0.4.0" sentence is in `docs/interface.md` only (AC8 asks for it there).
+- `begin`'s count appears in the command's JSON output (`change.excluded` and a note), not as a separate human line, because `begin` prints JSON only.
+
+**Anomalies**
+- My first fixture crowd used a modified file whose single hunk has no context line, so the fill cut it whole (`kept: cut`). Not a bug: the documented "hunk that cannot be divided" rule. The tests use new files.
+- The pytest sessions wrote 9 records and 4 stored changes under `test-records/` (untracked), as designed; they are for the flight commit.
+
+### 2026-12-19: Leg 12 `wider-context` implemented
+
+**What changed:** `change.py` (`WIDEN_TO`, `WHOLE_FILE`, `WIDEN_LEVELS`; `Filled.parts` and `Filled.widened`, never stored; pure `widen(filled, units, fetch, *, target, levels=None)`), `runstate.py` (`_build_diff` takes `widen_to`; its patch call became the local `patch_of(chunk, unified)`, shared by the fill and by `fetch`; `capture` and `for_commit` take `widen_to`), `docs/interface.md` (the widening rule, and the attributes correction), `CLAUDE.md` (one clause and the same correction). `fetch(level, paths, limits)`: `limits` is `target - total + current size` per path, used only to skip the whole-file request for a file whose new blob alone exceeds it.
+
+**Tests added (11 executions):** `test_change.py`: levels in order and the target (and `widen` returns the same object when no room), a file's last fitting level and a short file leaving the candidates, A/D/binary/truncated units never offered and a text with other counts refused. `test_runstate.py` (git-building, 5): exact text equal to `git diff -U<n>` at each of four level sets over one repo (no trailing newline, adjacent changes, a change at each end, a `diff=` driver whose function-context tail is checked); the call count (1 with `widen_to=0`, 2 to 5 otherwise, 1 with only added files); byte-identical when the target is already met or the only file is truncated, and `cap` holds; the secret at 22 lines from the change (file stays at -U10, others go whole-file, no string in diff or manifest, withheld counts equal); `git apply --check --cached` on a temporary index. `test_summary.py`: the real 0.2.0 and 0.3.0 code read a record with a widened stored diff (`skipped_files` 0, manifests not corrupt or missing).
+
+**AC8, existing tests that assert an exact small diff:** none needed a change. The roughly 4 in `test_runstate.py` (`test_a_state_with_a_diff...`-style asserts such as lines 181 to 310, the `diff == ` comparisons at 866 and 914 to 932) and 2 in `test_query.py` use files of under 8 lines, where git's 3 lines of context already reach both ends, so `-U10` and the whole file add nothing (the text did not grow, the file leaves the candidates). None got `widen_to=0` and none was inverted; the tests that need the narrow diff on purpose (byte-identity) pass `widen_to=0` explicitly in the new tests.
+
+**AC10, replays** (`/tmp/claude-1000/s/473987944388/scratchpad/replay12.py`; `exclude = ["evals/**"]` for all; states `-n.json` (`widen_to=0`) and `-w.json` in `/tmp/claude-1000/s/473987944388/scratchpad/hat/`; fill id `tiers-shares/1` in all):
+
+| state | files | bytes before | after | widened, by level | `diff-tree -p` calls before/after | wall before/after | fit in a 160 KB key before/after |
+|---|---|---|---|---|---|---|---|
+| red-first (clone working tree, base 6bc4ddb8) | 4 | 5,604 | 23,975 | 3: one at 10, two at 50 | 1 / 4 | 0.12 s / 0.12 s | 26 / 6 |
+| `0e4dfa06` (68 files, 50 excluded) | 68 | 65,457 | 65,457 | 0 | 2 / 2 | 0.15 / 0.16 s | 2 / 2 |
+| `19fa99cb` small (7 files, base `862017b3`) | 7 | 12,759 | 32,748 | 6: three at 25, three at 50 | 1 / 4 | 0.04 / 0.07 s | 11 / 4 |
+| `c25e7321` mid (25 files) | 23 (1 cut) | 63,002 | 63,002 | 0 | 1 / 1 | 0.05 / 0.05 s | 2 / 2 |
+| `c3df3d73` mid (29 files) | 28 (1 cut) | 45,578 | 45,578 | 0 | 1 / 1 | 0.10 / 0.11 s | 3 / 3 |
+| `7518aefa` mid (19 files) | 18 | 35,943 | 35,943 | 0 | 1 / 1 | 0.06 / 0.05 s | 4 / 4 |
+
+The key-fit counts divide `KEY_CHANGE_BUDGET` (160 KB) by diff plus manifest bytes. Red-first goes from 26 distinct runs to 6, as DD14 said ("about 5 to 8"). The extra calls are at most four (red-first: levels 10, 25, 50, whole). The clone's `git status --porcelain`, HEAD, branch and `find .git -newer <marker>` were identical before and after (marker set before the first git command); `capture` wrote nothing to it.
+
+**AC11:** `uv run pytest` passes in full (875 executions), ruff check and format clean. Fast suite (`-m "not slow"`, 873 executions): 63.7 s wall, against Leg 11's 60.6 s (a single run, with the 11 new tests, several of which build a repo, and 2 more record writes).
+
+**Deviations**
+- The commits chosen for AC10 are on `origin/main` itself, so `for_commit(..., target="main")` would give an empty change (the merge base of a commit already in `main` is the commit). The script patches `runstate.base_of` to return the commit's first parent, which is the base the leg names ("each against its first parent"). Two of the commits were squash merges.
+- The three mid-size commits are all at or above 32 KB before widening (63, 46 and 36 KB), so none widens: by design, widening never touches a change that already reaches `WIDEN_TO`. The small one (`19fa99cb`) does. I did not find a mid-size commit under 32 KB among the first 60.
+- Red-first reaches 23,975 B, above the leg's "about 18 KB": two of its three files stop at level 50, because the whole file of `the_one/time_zones.py` does not fit in what is left of 32 KB.
+- `change.widen` takes `levels=None`, read as `change.WIDEN_LEVELS` at call time, so a test can set the level list; `WHOLE_FILE` names the 1 << 20 level.
+
+**Anomalies**
+- A first count of the extra git calls double-counted (the script patched both `git.run` and `_Scratch.git`, and the latter calls the former); the table is from the corrected script.
+- The tests ran with test records on, so two more records sit under `test-records/` (untracked), as designed, for the flight commit.
+
+### 2026-12-19: Leg 12 fix: widen tier by tier, never `other` (DD14 as amended)
+
+**Finding:** level-by-level over all candidates spent 19,923 of 23,975 B of red-first on 50 lines of `CLAUDE.md` (kind `other`), and `time_zones.py` stopped at level 50.
+
+**What changed:** `change.widen` now has candidates only of kind `source` and `test`; it runs all four levels for the source files (level by level among themselves, `(tier, path)` order), then all four for the test files, sharing one running total and the target. `other` is never a candidate. Target, last-fitting and last-passing levels, the `_parse` check and dropping out on no growth are unchanged. Separate passes per kind keep the tier priority exact, so the call bound is now 8 (4 source, 4 test), not 4. `docs/interface.md` and `CLAUDE.md` state the tier order and that `other` is not widened; AC3 in the leg now reads "at most 8".
+
+**Tests:** new `test_widen_goes_tier_by_tier_and_never_widens_other` (an `other`, a source and a test file: `other` never offered to `fetch` and left at -U3; source asked every level before the test file; room for the source's whole text only leaves the test file at -U3). The existing AC1 pure tests use only source units, so their expectations did not change. `test_widening_costs_at_most_four_extra_calls...` was renamed `...eight...` and its bound is `1 + 8`.
+
+**Replay** (same script, `hat/<name>-w.json` overwritten; clone `git status`, HEAD, branch and `find .git -newer` identical before and after):
+
+| state | bytes before | after | per file (kind, level) | diff-tree calls before/after | fit in 160 KB before/after |
+|---|---|---|---|---|---|
+| red-first | 5,604 | 17,955 | `time_zones.py` 12,681 (source, whole file); test file 430 (A, never widened); `CLAUDE.md` 4,390 and `doodlebug.toml` 451 (other, -U3) | 1 / 5 | 26 / 8 |
+| `19fa99cb` | 12,759 | 32,354 | three js sources at 50 (4,856, 5,020, 7,984); tests at 25 (2,891), 10 (3,122), 25 (2,456) | 1 / 8 | 11 / 4 |
+| `0e4dfa06`, `c25e7321`, `c3df3d73`, `7518aefa` | unchanged (65,457; 63,002; 45,578; 35,943) | same | none widened (already at or over 32 KB) | as before | as before |
+
+In `19fa99cb` the three sources stop at level 50 because the whole file does not fit under 32 KB; the tests get what is left. Red-first now reaches the whole `time_zones.py`, but its `CLAUDE.md` stays at 4,390 B (it was 19,923 B at level 50).
+
+Also: `test_old_code_reads_a_record_with_a_widened_stored_diff` used `w.txt` (kind `other`, now never widened); it uses `src/w.py` instead. Full `uv run pytest` (876 executions), ruff check and format are clean.
+
+### 2026-12-19: Flight review fix pass (legs 11, 12)
+
+Four non-blocking issues from the confirmed flight review, all fixed; no behaviour changed.
+
+1. The call bound is worded as at most 8 `diff-tree -p` calls per `CHUNK_SCAN` chunk of files, in practice 8, in `docs/interface.md`; the test is renamed `test_widening_costs_at_most_eight_calls_per_chunk_and_none_when_full`.
+2. `CLAUDE.md`'s runstate and stored-change text is re-wrapped to 100 columns, the attributes clause says only the `diff-tree` patch call reads them, and the stored-change run-on is split into sentences with every fact kept.
+3. `change.widen` has a comment at the equal-size `continue`: a wider text of the same size means the context already reaches both ends.
+4. DD8 test cost, no assertion dropped: `test_exclude_everything_still_says_how_many` and `test_exclude_does_not_count_the_results_directory` became `test_exclude_everything_still_says_how_many_and_skips_the_results_directory` (one repo); `test_exclude_a_test_file_leaves_the_change_not_discovery` was folded into `test_exclude_unset_empty_or_matching_nothing_changes_nothing`; `test_old_code_reads_excluded_and_keeps_it_through_a_tag` and `test_old_code_reads_a_record_with_a_widened_stored_diff` became `test_old_code_reads_excluded_and_a_widened_stored_diff_and_keeps_excluded_through_a_tag` (one record, one `git archive` per rev). `test_exclude_leaves_paths_out_of_the_diff_manifest_and_budget` stays separate: its crowded repo is the budget scenario, and the empty-diff case needs a repo with nothing else in it.
+
+`uv run pytest -m "not slow" -q` took 60.7 s and 59.4 s (63.7 s before). Full `uv run pytest`, `ruff check` and `ruff format --check` pass.

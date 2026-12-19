@@ -90,6 +90,7 @@ _TAIL = f"""
 # dir = ".doodlebug/results"    # where `dbug record` writes records, relative to the root
 # diff = true                   # false: store no diff of the change a run tested
 # target = "main"               # the branch a change is measured from (else origin/HEAD)
+# exclude = ["fixtures/**"]     # globs kept out of stored changes (counted, never named)
 """
 
 

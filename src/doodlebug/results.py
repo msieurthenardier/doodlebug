@@ -236,6 +236,7 @@ class Change:
     withheld_by: Mapping[str, int] | None = None  # name, size, secret
     withheld_kinds: Mapping[str, int] | None = None  # source, test, other
     stored: str | None = None  # "over_budget": the key's budget kept the change out (DD9)
+    excluded: int | None = None  # files `[results] exclude` left out (written only above 0)
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -711,6 +712,7 @@ _CHANGE_OPTIONAL = (
     "withheld_by",
     "withheld_kinds",
     "stored",
+    "excluded",
 )
 
 
@@ -991,6 +993,8 @@ def _validate_change(c: object) -> None:
 def _validate_change_fields(c: Change) -> None:
     """The optional fields of a 0.3.0 change: the four counts and the fingerprint are all present
     or all absent, and the manifest and fill are present exactly when they are and a diff is."""
+    if c.excluded is not None and not (_is_int(c.excluded) and c.excluded >= 0):
+        raise RecordError("change `excluded` must be an integer of 0 or more")
     group = (c.truncated, c.withheld_by, c.withheld_kinds, c.fingerprint)
     present = [v is not None for v in group]
     if c.stored is not None:
@@ -2188,6 +2192,7 @@ def _over_budget(state: runstate.RunState) -> Change:
         withheld_by=dict(state.withheld_by),
         withheld_kinds=dict(state.withheld_kinds),
         stored="over_budget",
+        excluded=state.excluded or None,
     )
 
 
@@ -2205,6 +2210,7 @@ def _change_of(state: runstate.RunState) -> Change:
         truncated=state.truncated,
         withheld_by=dict(state.withheld_by),
         withheld_kinds=dict(state.withheld_kinds),
+        excluded=state.excluded or None,
     )
 
 

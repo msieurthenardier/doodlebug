@@ -305,6 +305,11 @@ def _begin(args: argparse.Namespace) -> dict:
             artifacts=_artifacts(repo, args.junit),
         )
     path = runstate.write_state(args.out_state, state, forbid=forbid)
+    left_out = (
+        [f"{state.excluded} file{'s' * (state.excluded != 1)} left out by [results] exclude"]
+        if state.excluded > 0
+        else []
+    )
     return {
         "path": str(path),
         "fingerprint": state.fingerprint,
@@ -321,9 +326,10 @@ def _begin(args: argparse.Namespace) -> dict:
             "withheld_by": dict(state.withheld_by),
             "withheld_kinds": dict(state.withheld_kinds),
             "manifest_bytes": len(state.manifest.encode("ascii")) if state.manifest else 0,
+            **({"excluded": state.excluded} if state.excluded > 0 else {}),
         },
         "seconds": state.seconds,
-        "notes": [*notes, *state.notes],
+        "notes": [*notes, *state.notes, *left_out],
     }
 
 

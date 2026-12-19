@@ -1702,3 +1702,289 @@ def test_a_state_decides_the_target_whatever_the_config_says_later(proj, tmp_pat
     code, d = cli_run(capsys, "record", j, "--state", st2, "--target", "main", "--key", "pr:2",
                       "--run-id", "1", "--repo", proj)  # fmt: skip
     assert results.read(d["path"]).target_source == "config"
+
+
+# --- [results] exclude (DD13) -------------------------------------------------------------------
+def _crowded(r, n=12):
+    """Source that needs the room, and a fixture directory of files that would fill it."""
+    write(
+        r,
+        {
+            "src/big_a.py": "x = 1\n" + "".join(f"y{i} = {i}\n" for i in range(1500)),
+            "src/big_b.py": "o = 1\n" + "".join(f"z{i} = {i}\n" for i in range(1500)),
+            "tests/test_a.py": "def test_a():\n    assert 0\n",
+            **{f"fixtures/page{i:02d}.html": "<p>x</p>\n" * 2500 for i in range(n)},
+        },
+    )
+
+
+def _cfg_ex(r, *globs):
+    return replace(cfg_of(r), results_exclude=tuple(globs))
+
+
+def _paths(s):
+    return [p for p, _ in runstate._sections(s.diff)] if s.diff else []
+
+
+def _kept_lines(s, path):
+    out = 0
+    for p, section in runstate._sections(s.diff):
+        if p == path:
+            out += sum(1 for ln in section.splitlines() if ln.startswith("+") and ln[1:2] != "+")
+    return out
+
+
+def test_exclude_leaves_paths_out_of_the_diff_manifest_and_budget(proj):
+    _crowded(proj)
+    repo = open_(proj)
+    plain = runstate.capture(repo, cfg_of(proj), results_rel=REL)
+    ex = runstate.capture(repo, _cfg_ex(proj, "fixtures/**"), results_rel=REL)
+    assert any(p.startswith("fixtures/") for p in _paths(plain)) and plain.excluded == 0
+    assert not any(p.startswith("fixtures/") for p in _paths(ex))
+    assert ex.excluded == 12  # untracked files under an excluded path are counted too
+    assert "fixtures/" not in json.dumps(json.loads(ex.manifest)) and "page0" not in ex.manifest
+    assert ex.withheld == 0 and ex.cut == 0
+    assert _kept_lines(ex, "src/big_a.py") > _kept_lines(plain, "src/big_a.py")  # the freed budget
+    assert ex.fingerprint == plain.fingerprint  # the state is the same
+    assert ex.tests == plain.tests  # and so is discovery
+
+
+def test_exclude_unset_empty_or_matching_nothing_changes_nothing(proj):
+    _crowded(proj, 3)
+    repo = open_(proj)
+    plain = runstate.capture(repo, cfg_of(proj), results_rel=REL)
+    for globs in ((), ("nothing/**",)):
+        s = runstate.capture(repo, _cfg_ex(proj, *globs), results_rel=REL)
+        assert (s.diff, s.diff_hash, s.manifest, s.fingerprint, s.tests) == (
+            plain.diff, plain.diff_hash, plain.manifest, plain.fingerprint, plain.tests
+        )  # fmt: skip
+        assert s.excluded == 0 and "excluded" not in runstate.to_json(s)["change"]
+    s = runstate.capture(repo, _cfg_ex(proj, "tests/**"), results_rel=REL)  # a test file
+    assert "tests/test_a.py" not in _paths(s) and s.excluded == 1
+    assert "tests/test_a.py" in s.tests  # leaves the change, not discovery
+
+
+def test_exclude_everything_still_says_how_many_and_skips_the_results_directory(proj):
+    write(proj, {"fixtures/a.html": "a\n", "fixtures/b.html": "b\n", f"{REL}/r.json": "{}\n"})
+    s = runstate.capture(open_(proj), _cfg_ex(proj, "**/*.json", "fixtures/**"), results_rel=REL)
+    assert (s.diff, s.files) == (None, 0)
+    assert s.excluded == 2  # the results directory is not counted
+    assert runstate.to_json(s)["change"]["excluded"] == 2
+
+
+def test_exclude_on_a_commit_and_across_a_rename(tmp_path):
+    r = make_repo(tmp_path, "ci")
+    commit_(r, {"fixtures/moved.html": "m\n" * 5, "fixtures/stay.html": "s\n"})
+    git_(r, "checkout", "-q", "-b", "feat")
+    git_(r, "mv", "fixtures/moved.html", "src/moved.html")
+    commit_(r, {"fixtures/new.html": "n\n", "src/new.py": "n = 1\n"})
+    repo = open_(r)
+    plain = runstate.for_commit(repo, cfg_of(r), "HEAD", target="main")
+    ex = runstate.for_commit(repo, _cfg_ex(r, "fixtures/**"), "HEAD", target="main")
+    assert sorted(_paths(plain)) == [
+        "fixtures/moved.html",
+        "fixtures/new.html",
+        "src/moved.html",
+        "src/new.py",
+    ]
+    assert sorted(_paths(ex)) == ["src/moved.html", "src/new.py"]  # the kept side, added only
+    assert ex.excluded == 2 and plain.excluded == 0
+    assert ex.fingerprint == plain.fingerprint
+    # the added side is a plain addition, with no rename header
+    assert "rename" not in ex.diff and "new file mode" in ex.diff
+
+
+def test_records_carry_excluded_on_a_failure_and_a_green_trace_names_none(
+    proj, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv("CI", raising=False)
+    _crowded(proj, 2)
+    (proj / "doodlebug.toml").write_text(CFG + '[results]\nexclude = ["fixtures/**"]\n')
+    out = tmp_path / "out"
+    argv = ["--key", "pr:1", "--repo", proj, "--out", out]
+    green = junit_file(tmp_path, failing=(), passing=("tests/test_a.py",))
+    code, d = cli_run(capsys, "record", green, *argv, "--run-id", "1")
+    rec = results.read(d["path"])
+    assert code == 0 and rec.change is None  # a green run stores no change, so no `excluded`
+    assert rec.trace is not None and not any("fixtures" in p for p in rec.trace.paths)
+    assert (
+        "fixtures" not in Path(d["path"]).read_text()
+        and "excluded" not in Path(d["path"]).read_text()
+    )
+    code, d = cli_run(capsys, "record", junit_file(tmp_path, name="f.xml"), *argv, "--run-id", "2")
+    rec = results.read(d["path"])
+    assert rec.change is not None and rec.change.excluded == 2
+    assert "fixtures" not in Path(d["path"]).read_text()
+    assert not any("fixtures/page" in p.read_text() for p in (out / "changes").iterdir())
+
+
+def test_state_file_carries_excluded_and_refuses_a_bad_one(proj, tmp_path):
+    _crowded(proj, 3)
+    s = runstate.capture(open_(proj), _cfg_ex(proj, "fixtures/**"), results_rel=REL)
+    path = runstate.write_state(tmp_path / "s.json", s)
+    back, why = runstate.read_state(path)
+    assert why is None and back == s and back.excluded == 3
+    for bad in (-1, 1.5, "3", True, None):
+        doc = _doc(path)
+        doc["change"]["excluded"] = bad
+        _write_doc(tmp_path / "b.json", doc)
+        got, why = runstate.read_state(tmp_path / "b.json")
+        assert got is None and "excluded" in why
+    doc = _doc(path)
+    del doc["change"]["excluded"]  # absent is zero
+    _write_doc(tmp_path / "c.json", doc)
+    assert runstate.read_state(tmp_path / "c.json")[0].excluded == 0
+
+
+def test_begin_reports_the_count_only_above_zero(proj, tmp_path, capsys):
+    _crowded(proj, 3)
+    code, d, _ = begin(capsys, proj, tmp_path)
+    assert code == 0 and "excluded" not in d["change"]
+    assert not any("left out by" in n for n in d["notes"])
+    (proj / "doodlebug.toml").write_text(CFG + '[results]\nexclude = ["fixtures/**"]\n')
+    code, d, st = begin(capsys, proj, tmp_path, name="s2.json")
+    assert d["change"]["excluded"] == 3 and "3 files left out by [results] exclude" in d["notes"]
+    assert runstate.read_state(st)[0].notes == ()  # nothing added to the state's own notes
+
+
+# --- wider context (DD14) -----------------------------------------------------------------------
+def _wide_repo(tmp_path):
+    r = make_repo(tmp_path, "wide")
+    git_(r, "config", "diff.fn.xfuncname", r"^(def .*)$")
+    commit_(
+        r,
+        {
+            "src/nonl.py": "".join(f"n{i}\n" for i in range(60)) + "last",
+            "src/adj.py": "".join(f"a{i}\n" for i in range(100)),
+            "src/ends.py": "".join(f"e{i}\n" for i in range(100)),
+            "src/drv.py": "".join(f"def f{i}():\n    pass\n" for i in range(50)),
+            ".gitattributes": "src/drv.py diff=fn\n",
+        },
+    )
+
+    def edit(rel, fn):
+        lines = (r / rel).read_text().split("\n")
+        fn(lines)
+        (r / rel).write_text("\n".join(lines))
+
+    edit("src/nonl.py", lambda ls: (ls.__setitem__(30, "N30"), ls.__setitem__(60, "LAST")))
+    edit("src/adj.py", lambda ls: (ls.__setitem__(40, "A40"), ls.__setitem__(52, "A52")))
+    edit("src/ends.py", lambda ls: (ls.__setitem__(0, "E0"), ls.__setitem__(99, "E99")))
+    edit("src/drv.py", lambda ls: ls.__setitem__(81, "    done"))
+    return r
+
+
+def _file_sections(s):
+    return dict(runstate._sections(s.diff))
+
+
+def _plain_diff(r, path, n):
+    return git_(r, "diff", "HEAD", f"-U{n}", "--no-ext-diff", "--no-textconv", "--", path)
+
+
+def test_widened_text_is_what_git_writes_at_each_level(tmp_path, monkeypatch):
+    r = _wide_repo(tmp_path)
+    repo = open_(r)
+    for levels, n in (
+        ((10,), 10),
+        ((10, 25), 25),
+        ((10, 25, 50), 50),
+        (change.WIDEN_LEVELS, change.WHOLE_FILE),
+    ):
+        monkeypatch.setattr(change, "WIDEN_LEVELS", levels)
+        s = runstate.capture(repo, cfg_of(r), results_rel=REL)
+        got = _file_sections(s)
+        assert sorted(got) == ["src/adj.py", "src/drv.py", "src/ends.py", "src/nonl.py"]
+        for path, text in got.items():
+            assert text == _plain_diff(r, path, n), (path, n)
+        if n == 10:  # git's own function-context tail, read through the attribute
+            assert "@@ def f" in got["src/drv.py"]
+        man = json.loads(s.manifest)
+        assert s.truncated == 0 and s.cut == 0 and man["fill"] == change.FILL
+        assert all(e["kept"] == "whole" for e in man["entries"])
+
+
+def test_widening_costs_at_most_eight_calls_per_chunk_and_none_when_full(tmp_path, monkeypatch):
+    r = _wide_repo(tmp_path)
+    repo = open_(r)
+    calls: list = []
+    real = runstate._Scratch.git
+
+    def counting(self, *args, **kw):
+        if args[:2] == ("diff-tree", "-p"):
+            calls.append(args)
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(runstate._Scratch, "git", counting)
+    runstate.capture(repo, cfg_of(r), results_rel=REL, widen_to=0)
+    assert len(calls) == 1  # DD8: nothing extra when the target is already met
+    calls.clear()
+    runstate.capture(repo, cfg_of(r), results_rel=REL)
+    assert 2 <= len(calls) <= 1 + 8  # source then test, up to four levels each (one chunk here)
+    calls.clear()  # nothing is a candidate: only added files
+    r2 = make_repo(tmp_path, "newonly")
+    write(r2, {"src/only_new.py": "n = 1\n"})
+    runstate.capture(open_(r2), cfg_of(r2), results_rel=REL)
+    assert len(calls) == 1
+
+
+def test_a_full_or_unwidenable_change_is_byte_identical_and_a_cap_holds(tmp_path):
+    r = _wide_repo(tmp_path)
+    repo = open_(r)
+    none = runstate.capture(repo, cfg_of(r), results_rel=REL, widen_to=0)
+    wide = runstate.capture(repo, cfg_of(r), results_rel=REL)
+    assert wide.bytes > none.bytes and wide.manifest != none.manifest  # the manifest names the hash
+    assert json.loads(wide.manifest)["entries"] == json.loads(none.manifest)["entries"]
+    full = runstate.capture(repo, cfg_of(r), results_rel=REL, widen_to=none.bytes)
+    assert (full.diff, full.diff_hash, full.manifest) == (none.diff, none.diff_hash, none.manifest)
+    capped = runstate.capture(repo, cfg_of(r), results_rel=REL, cap=none.bytes + 700)
+    assert none.bytes < capped.bytes <= none.bytes + 700
+    # a change whose only file is truncated stays as it is
+    commit_(r, {"src/big.py": "".join(f"b{i} = {i}\n" for i in range(3000))})
+    write(r, {"src/big.py": "".join(f"b{i} = {i + (i % 7 == 0)}\n" for i in range(3000))})
+    git_(r, "stash", "-q")
+    git_(r, "stash", "pop", "-q")
+    only = {"src/big.py"}
+    for p in ("nonl", "adj", "ends", "drv"):
+        git_(r, "checkout", "-q", "HEAD", "--", f"src/{p}.py")
+    on = runstate.capture(repo, cfg_of(r), results_rel=REL)
+    off = runstate.capture(repo, cfg_of(r), results_rel=REL, widen_to=0)
+    assert set(_file_sections(on)) == only and on.truncated == 1
+    assert (on.diff, on.diff_hash, on.manifest) == (off.diff, off.diff_hash, off.manifest)
+
+
+def test_a_secret_beyond_ten_lines_stops_the_file_at_ten(tmp_path):
+    r = make_repo(tmp_path, "sec")
+    lines = [f"v{i} = {i}" for i in range(60)]
+    lines[8] = f'key = "{AKIA}"'
+    other = [f"w{i} = {i}" for i in range(60)]
+    commit_(r, {"src/s.py": "\n".join(lines) + "\n", "src/o.py": "\n".join(other) + "\n"})
+    lines[30] = "v30 = 'changed'"
+    other[30] = "w30 = 'changed'"
+    write(r, {"src/s.py": "\n".join(lines) + "\n", "src/o.py": "\n".join(other) + "\n"})
+    repo = open_(r)
+    s = runstate.capture(repo, cfg_of(r), results_rel=REL)
+    got = _file_sections(s)
+    assert got["src/s.py"] == _plain_diff(r, "src/s.py", 10)  # the last passing level
+    assert got["src/o.py"] == _plain_diff(r, "src/o.py", change.WHOLE_FILE)  # others keep going
+    assert AKIA not in s.diff and AKIA not in s.manifest
+    plain = runstate.capture(repo, cfg_of(r), results_rel=REL, widen_to=0)
+    assert (s.withheld, s.withheld_by, s.withheld_kinds) == (
+        plain.withheld, plain.withheld_by, plain.withheld_kinds
+    )  # fmt: skip
+
+
+def test_a_widened_diff_applies_to_its_base(tmp_path):
+    import subprocess
+
+    r = _wide_repo(tmp_path)
+    s = runstate.capture(open_(r), cfg_of(r), results_rel=REL)
+    idx = tmp_path / "idx"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_INDEX_FILE"] = str(idx)
+    subprocess.run(["git", "-C", str(r), "read-tree", "HEAD"], env=env, check=True)
+    out = subprocess.run(
+        ["git", "-C", str(r), "apply", "--check", "--cached", "-"],
+        input=s.diff.encode(), env=env, capture_output=True,
+    )  # fmt: skip
+    assert out.returncode == 0, out.stderr

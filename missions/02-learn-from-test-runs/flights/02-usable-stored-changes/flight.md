@@ -613,6 +613,59 @@ apart.
 
     The cold time is recorded for reference.
 
+**DD13: A project can keep paths out of its stored changes.** *(Added mid-flight at the HAT,
+2026-12-19, at the owner's direction.)*
+- **Why.** In the `0e4dfa06` change, the-one's 35 eval fixture pages
+  (`evals/subagents/fixtures/web/*.html`) are `source` by extension. They took 15,582 B (24%) of
+  the 64 KB whole, while `web/api.py` (237 changed lines) kept 7 lines. The owner: "none of those
+  evals should be in there."
+- **The key:** `[results] exclude`, a list of globs in the same syntax as `[[tests]] exclude`
+  (git glob pathspecs from the repository root, `:(top,glob,exclude)`). It is optional, and empty
+  by default.
+- **What it changes:** only the stored change. An excluded path is left out of the diff, the
+  manifest and the trace, before every withholding rule and the fill, exactly as the results
+  directory already is. It never reaches the budget.
+- **What it does not change:**
+  - the fingerprint, so flake evidence still groups by the same state;
+  - test discovery and the query;
+  - the per-key budget (DD9), except that excluded bytes are never counted.
+- **It is counted, never named:** the change records `excluded` (the number of changed files
+  left out by the config), so a reader knows something was left out on purpose.
+- **Where it is read:** wherever the change is built (`begin`, `record`'s fresh capture,
+  `for_commit`, `tests/recording.py`). A state file carries the result, not the list.
+- **Order:** 0.3.0 refuses an unknown `[results]` key, so the-one adds `exclude` only after the
+  next release is installed (DD7's order again).
+- **Out of scope:** `.html` stays `source` in `change.kind_of`. A project that wants its data
+  kept out names it here.
+
+**DD14: Unused room buys wider context.** *(Added mid-flight at the HAT, 2026-12-19; the owner
+left the call to the Flight Director, who put it in this flight so the-one upgrades once.)*
+- **Why.** The red-first diff used 5,604 B of the 64 KB, and the owner called it "super sparse".
+  DD2 stores git's 3 lines of context whatever room is left, so a small change, the common case
+  for one failing test, never shows the code around it.
+- **The rule:** after DD2's fill, if room is left, files kept **whole** are widened in fill
+  order (tier, then path). Each file takes the widest context that still fits, and widening
+  stops at a target total (`WIDEN_TO`, proposed at 32 KB: a diff query uses at most about
+  30 KB, and DD9's per-key budget counts every stored byte).
+- **Kept from DD2:** the tiers, the reserve, the cap, truncation and the cut. Truncated and cut
+  files are never widened, since they mean no room was left.
+- **Kept from DD1 and DD3:** the result depends only on the state. Widened text is
+  secret-scanned like any other. A file whose widened text trips a pattern stays at its last
+  passing level, and nothing more is stored or named. *(Amended at the design review: wider
+  text contains the narrower, so the last passing level is safe.)*
+- **By tier, then by level** *(amended after Leg 12's replays)*: all source files are widened
+  level by level to the whole file before any test file, and `other` files (docs, config,
+  data) are never widened. The red-first replay under a plain level-by-level rule spent 19,923
+  of 23,975 B on 50 lines of the-one's `CLAUDE.md`, while `time_zones.py` never reached the
+  whole file.
+- **By line counts:** levels of 10, 25 and 50 lines, then the whole file. Each level is one git
+  call (`--unified=<n>`), so git's own output is stored exactly. *(Settled at the design review.
+  Pure re-hunking could not reproduce git's function-context hunk tails.)*
+- **The fill id stays `tiers-shares/1`.** It names how files were chosen. A new id would make
+  0.3.0 skip new records, and a wider `whole` patch is invisible to every reader.
+- **The cost under DD9:** a small change's diff grows (red-first: 5.6 KB to about 18 KB), so a
+  key holds about 5–8 distinct widened diffs before `over_budget`.
+
 ### Prerequisites
 - [x] Commit `08912b1` (Mission 02's Flight 2 insertion and renumbering) reaches `main`. PR #4
   was squash-merged before that commit, so it exists only on `flight/01-debrief`. PR #5 carries
@@ -714,13 +767,13 @@ apart.
   - This replay approximates. The old diffs have no manifests, and the uncommitted states are
     not in git, so it uses diff sizes and an estimated manifest size. It says so.
   - The figures go in the flight log.
-- [ ] **The query interface is unchanged** (DD12). The check described there passes in the
+- [x] **The query interface is unchanged** (DD12). The check described there passes in the
   plain clone, with the development build before the tag and the installed tool after it.
-- [ ] Flight review done, PR merged, 0.3.0 tagged and installed. doodlebug's own
+- [x] Flight review done, PR merged, 0.3.0 tagged and installed. doodlebug's own
   `target = "main"` is then committed, and the next development run's record says `against:
   base`.
-- [ ] the-one's DD7 PR is merged by its owner, after 0.3.0 is installed.
-- [ ] **Fitness on a real red-first run.** In the clone, on a scratch branch: committed source,
+- [x] the-one's DD7 PR is merged by its owner, after 0.3.0 is installed.
+- [x] **Fitness on a real red-first run.** In the clone, on a scratch branch: committed source,
   plus an uncommitted new failing test, run through `scripts/run-tests.sh` under the-one's
   safety rules. Expected: the stored diff holds source files, the manifest names the rest, and
   the run's record says `against: base`.
@@ -829,11 +882,18 @@ four together deliver DD1–DD4, DD6 and DD8.
   5. `uv tool install` upgrades this machine, and the DD12 check runs again with the installed
      tool;
   6. then a one-line commit adds `target = "main"` to doodlebug's `doodlebug.toml` (DD5).
-- [ ] `the-one-target-and-check`:
+- [x] `the-one-target-and-check`:
   - DD7's PR in the plain clone, merged by the owner after 0.3.0 is installed;
   - the red-first run in the clone, under the-one's safety rules (`scripts/run-tests.sh` only,
     `THE_ONE_TEST_NETNS=1`, `THE_ONE_TEST_HISTORY=0`, at most 3 lanes), with its stored diff
     and manifest checked (second fitness checkpoint).
+- [x] `exclude-paths` (high risk; added mid-flight at the HAT, DD13): `[results] exclude` in the
+  config, applied wherever a change is built, the `excluded` count, docs and scaffold. Then a
+  flight review and commit, the next release, and the-one's PR adding `exclude`. The HAT's H2
+  is judged again on a replay of `0e4dfa06` with the exclusion.
+- [x] `wider-context` (high risk; added mid-flight at the HAT, DD14): after Leg 11 lands, since
+  it edits the same code. Then one flight review and commit for Legs 11 and 12, the 0.4.0
+  release, and the-one's PR.
 - [ ] `hat-stored-diffs` *(optional; the owner opted in)*:
   - The owner opens the stored diffs from the clone's red-first run, and later from real
     the-one work, and judges whether each holds what a training query needs. Fixes happen

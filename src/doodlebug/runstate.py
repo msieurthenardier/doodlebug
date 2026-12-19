@@ -189,6 +189,7 @@ class RunState:
     withheld_kinds: Mapping[str, int] = field(default_factory=lambda: _zeros(change.KINDS))
     fill: str | None = None
     target_source: str | None = None  # "flag" (--target) when `target` is set; else None
+    excluded: int = 0  # changed files `[results] exclude` left out (never named)
 
 
 def _now_text(now: Callable[[], datetime] | None) -> str:
@@ -460,6 +461,7 @@ class _Diff:
     manifest: str | None = None
     manifest_hash: str | None = None
     fill: str | None = None
+    excluded: int = 0
 
 
 _NO_DIFF = _Diff(None, None, 0, 0, 0, 0)
@@ -600,6 +602,7 @@ def _build_diff(
     artifacts: frozenset[str],
     filter_artifacts: bool,
     notes: list[str],
+    exclude: tuple[str, ...] = (),
     head_tree: str | None = None,
     recency: str = "uncommitted",
     max_scan: int = MAX_SCAN,
@@ -607,6 +610,7 @@ def _build_diff(
     per_file: int = change.PER_FILE,
     test_reserve: float = change.TEST_RESERVE,
     cap: int = MAX_DIFF,
+    widen_to: int = change.WIDEN_TO,
 ) -> _Diff:
     """The change from ``ref`` to ``tree``: every withholding rule, then ``change.fill``.
 
@@ -615,14 +619,22 @@ def _build_diff(
     commit) unless ``head_tree`` is given: then a file also in the HEAD-to-``tree`` list is
     ``uncommitted`` and the others ``committed``."""
     cap = min(cap, MAX_DIFF)
-    spec = [f":(exclude,top,literal){results_rel}"] if results_rel else []
-    entries = _raw_list(run, ref, tree, spec)
-    if filter_artifacts:  # a committed run artifact is not part of the change either
-        entries = [
-            e for e in entries if not (e[4] == "A" and (is_artifact(e[5]) or e[5] in artifacts))
-        ]
+    base_spec = [f":(exclude,top,literal){results_rel}"] if results_rel else []
+    spec = [*base_spec, *(f":(top,glob,exclude){g}" for g in exclude)]
+
+    def listed(sp: list[str]) -> list[tuple]:
+        found = _raw_list(run, ref, tree, sp)
+        if filter_artifacts:  # a committed run artifact is not part of the change either
+            found = [
+                e for e in found if not (e[4] == "A" and (is_artifact(e[5]) or e[5] in artifacts))
+            ]
+        return found
+
+    entries = listed(spec)
+    # `[results] exclude`: the files the globs left out, counted (one call, only with a glob)
+    excluded = len(listed([*base_spec, *(f":(top,glob){g}" for g in exclude)])) if exclude else 0
     if not entries:
-        return _NO_DIFF
+        return replace(_NO_DIFF, excluded=excluded)
     moved: set[str] | None = None  # None: every file is `recency`
     if head_tree is not None and ref != head_tree:
         # a clean tree (``tree == head_tree``) moved nothing since HEAD: every file is committed
@@ -679,7 +691,14 @@ def _build_diff(
     withheld = sum(by.values())
 
     def result(**kw: Any) -> _Diff:
-        return replace(_NO_DIFF, withheld=withheld, withheld_by=by, withheld_kinds=kinds, **kw)
+        return replace(
+            _NO_DIFF,
+            withheld=withheld,
+            withheld_by=by,
+            withheld_kinds=kinds,
+            excluded=excluded,
+            **kw,
+        )
 
     if len(eligible) > MAX_DIFF_FILES:
         notes.append(f"the change touches more than {MAX_DIFF_FILES} files: no diff is stored")
@@ -689,6 +708,35 @@ def _build_diff(
         return recency if moved is None else ("uncommitted" if path in moved else "committed")
 
     eligible.sort(key=lambda e: (change.tier_of(kind_of[e[5]], rec_of(e[5])), e[5]))
+
+    def patch_of(chunk: list, unified: int | None) -> dict[str, list[str]] | None:
+        """One ``diff-tree -p`` call over ``chunk``, grouped by path; None when its sections are
+        not the chunk's files."""
+        patch = run(
+            "diff-tree",
+            "-p",
+            "-r",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            *([f"--unified={unified}"] if unified is not None else []),
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            ref,
+            tree,
+            "--",
+            *(f":(top,literal){e[5]}" for e in chunk),
+        ).decode("utf-8", "replace")
+        secs = _sections(patch)
+        exp = Counter({e[5]: 2 if e[4] == "T" else 1 for e in chunk})
+        if secs is None or Counter(p for p, _ in secs) != exp:
+            return None
+        out: dict[str, list[str]] = {}
+        for path, section in secs:
+            out.setdefault(path, []).append(section)
+        return out
+
     units: list[change.Unit] = []
     scanned = 0
     cut_entries: list[tuple] = []  # past the scan budget: never read, never stored
@@ -698,29 +746,10 @@ def _build_diff(
             over = True
             cut_entries.extend(chunk)
             continue
-        exp = Counter({e[5]: 2 if e[4] == "T" else 1 for e in chunk})
-        patch = run(
-            "diff-tree",
-            "-p",
-            "-r",
-            "--no-renames",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            ref,
-            tree,
-            "--",
-            *(f":(top,literal){e[5]}" for e in chunk),
-        ).decode("utf-8", "replace")
-        secs = _sections(patch)
-        if secs is None or Counter(p for p, _ in secs) != exp:
+        grouped = patch_of(chunk, None)
+        if grouped is None:
             notes.append("the patch did not match the list of changed files: no diff is stored")
             return result()
-        grouped: dict[str, list[str]] = {}
-        for path, section in secs:
-            grouped.setdefault(path, []).append(section)
         for e in chunk:  # fill order, not git's path order
             path = e[5]
             if over:
@@ -751,6 +780,36 @@ def _build_diff(
                 change.Entry(e[5], e[4], kind_of[e[5]], rec_of(e[5]), added, removed, "cut")
             )
     filled = change.fill(units, cap=cap, per_file=per_file, test_reserve=test_reserve)
+    entry_of = {e[5]: e for e in eligible}
+
+    def fetch(level: int, paths: list[str], limits: dict[str, int]) -> dict[str, str | None]:
+        """Wider patches (DD14): the texts that would be stored, scanned like any other. The scan
+        budget ends widening; a text that trips a pattern, or has no more to show, is None."""
+        nonlocal scanned
+        out: dict[str, str | None] = {}
+        want = []
+        for p in paths:
+            e = entry_of[p]
+            nb = size.get(e[3]) if e[3] not in zeros else 0
+            if level >= change.WHOLE_FILE and (nb is None or nb > limits[p]):
+                continue  # the whole file cannot fit the room
+            want.append(e)
+        for chunk in _chunks(want, lambda e: weight[e[5]], CHUNK_SCAN):
+            if scanned >= scan_budget:
+                break
+            grouped = patch_of(chunk, level)
+            if grouped is None:
+                continue
+            for e in chunk:
+                text = "".join(grouped[e[5]])
+                if scanned + _u8(text) > scan_budget:
+                    return out
+                scanned += _u8(text)
+                if not has_secret(text):
+                    out[e[5]] = text
+        return out
+
+    filled = change.widen(filled, units, fetch, target=min(widen_to, cap))
     cut = filled.cut + len(cut_info)
     if filled.text is None or filled.hash is None:
         return result(cut=cut)
@@ -909,6 +968,7 @@ def capture(
     per_file: int = change.PER_FILE,
     test_reserve: float = change.TEST_RESERVE,
     cap: int = MAX_DIFF,
+    widen_to: int = change.WIDEN_TO,
 ) -> RunState:
     """Fingerprint the working tree as it is, and the change from the base (or HEAD) to it.
 
@@ -951,12 +1011,14 @@ def capture(
                 artifacts=arts,
                 filter_artifacts=base is not None,
                 notes=notes,
+                exclude=config.results_exclude,
                 head_tree=head_tree if base else None,
                 max_scan=max_scan,
                 scan_budget=scan_budget,
                 per_file=per_file,
                 test_reserve=test_reserve,
                 cap=cap,
+                widen_to=widen_to,
             )
         rid = repo_id(repo)
     finally:
@@ -982,6 +1044,7 @@ def capture(
         withheld_by=stored.withheld_by,
         withheld_kinds=stored.withheld_kinds,
         fill=stored.fill,
+        excluded=stored.excluded,
         target_source=(target_source or "flag") if target else None,
         created=_now_text(now),
         repo_id=rid,
@@ -1007,6 +1070,7 @@ def for_commit(
     per_file: int = change.PER_FILE,
     test_reserve: float = change.TEST_RESERVE,
     cap: int = MAX_DIFF,
+    widen_to: int = change.WIDEN_TO,
 ) -> RunState:
     """The state of a commit with no working tree (CI): its tree is the fingerprint, and the
     change is ``base..commit`` under the same rules."""
@@ -1036,12 +1100,14 @@ def for_commit(
             artifacts=frozenset(_norm_rel(a) for a in artifacts),
             filter_artifacts=True,
             notes=notes,
+            exclude=config.results_exclude,
             recency="committed",
             max_scan=max_scan,
             scan_budget=scan_budget,
             per_file=per_file,
             test_reserve=test_reserve,
             cap=cap,
+            widen_to=widen_to,
         )
     return RunState(
         commit=commit_id,
@@ -1064,6 +1130,7 @@ def for_commit(
         withheld_by=stored.withheld_by,
         withheld_kinds=stored.withheld_kinds,
         fill=stored.fill,
+        excluded=stored.excluded,
         target_source=(target_source or "flag") if target else None,
         created=_now_text(now),
         repo_id=repo_id(repo),
@@ -1129,7 +1196,7 @@ class StateError(ValueError):
 
 
 def to_json(state: RunState) -> dict:
-    return {
+    out = {
         "schema": SCHEMA,
         "repo_id": state.repo_id,
         "created": state.created,
@@ -1162,6 +1229,9 @@ def to_json(state: RunState) -> dict:
         "seconds": state.seconds,
         "notes": list(state.notes),
     }
+    if state.excluded > 0:
+        out["change"]["excluded"] = state.excluded
+    return out
 
 
 def dumps(state: RunState) -> bytes:
@@ -1292,7 +1362,8 @@ def from_json(raw: object) -> RunState:
             "members": [_rel_path(m, "a member") for m in members],
         }
     ch = raw["change"]
-    _need(isinstance(ch, dict) and set(ch) == _CHANGE, "bad `change`")
+    _need(isinstance(ch, dict) and set(ch) - {"excluded"} == _CHANGE, "bad `change`")
+    excluded = _int(ch["excluded"], "excluded") if "excluded" in ch else 0
     diff, dhash = ch["diff"], ch["hash"]
     nbytes, files = _int(ch["bytes"], "bytes"), _int(ch["files"], "files")
     withheld, cut = _int(ch["withheld"], "withheld"), _int(ch["cut"], "cut")
@@ -1372,6 +1443,7 @@ def from_json(raw: object) -> RunState:
         withheld_by=by,
         withheld_kinds=kinds,
         fill=fill,
+        excluded=excluded,
         target_source=source,
     )
 

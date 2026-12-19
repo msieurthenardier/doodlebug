@@ -64,6 +64,7 @@ class Config:
     results_dir: str | None = None  # [results] dir: where records go, relative to the root
     results_diff: bool = True  # [results] diff: store the change a run tested
     results_target: str | None = None  # [results] target: the branch a change is measured from
+    results_exclude: tuple[str, ...] = ()  # [results] exclude: globs kept out of stored changes
 
 
 def parse_budget(value: object) -> Budget:
@@ -204,11 +205,12 @@ def parse(text: str, path: Path | None = None) -> Config:
     results_dir = None
     results_diff = True
     results_target = None
+    results_exclude: tuple[str, ...] = ()
     if "results" in data:
         results = data["results"]
         if not isinstance(results, dict):
             raise ConfigError("`results` must be a table")
-        _check_keys(results, {"dir", "diff", "target"}, "[results]")
+        _check_keys(results, {"dir", "diff", "target", "exclude"}, "[results]")
         if "dir" in results:
             results_dir = _results_dir_syntax(results["dir"])
         results_diff = results.get("diff", True)
@@ -220,6 +222,7 @@ def parse(text: str, path: Path | None = None) -> Config:
                 raise ConfigError("[results] `target` must be a string")
             if problem := branch_name_problem(results_target):
                 raise ConfigError(f"[results] `target`: {problem}")
+        results_exclude = _str_list(results, "exclude", "[results]")
 
     return Config(
         tuple(entries),
@@ -234,6 +237,7 @@ def parse(text: str, path: Path | None = None) -> Config:
         results_dir=results_dir,
         results_diff=results_diff,
         results_target=results_target,
+        results_exclude=results_exclude,
     )
 
 

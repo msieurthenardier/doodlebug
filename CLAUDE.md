@@ -75,11 +75,24 @@ tested state's test set (the `--state` file's, else discovery at the working tre
 model. It **never writes to the project's index, refs, object store or working tree**: it works on
 a copy of the index and a private object store in a temporary directory, with every git call
 carrying all three of `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
-`GIT_ALTERNATE_OBJECT_DIRECTORIES`, no attributes read and raw hashing, so no clean filter,
-textconv or external diff runs. `git.run` strips every `GIT_*` variable and takes an `env` only for
-those three (a `ValueError` for any other key), plus a `timeout` that kills git's whole process
-group. Keep it that way: a test compares the content and file list of `.git` before and after a
-whole `begin` and `record --state`. A diff is stored only for a run with a failure (a green run has no `change` and writes nothing to `changes/`); beside each is its manifest, `changes/<sha256>.json`, bound to the diff by hash (the manifest names its diff, and `read_manifest` checks it), and a change stores both or neither; what a key stores is bounded (`KEY_CHANGE_BUDGET`, soft, DD9); over the budget, or on a green run, the record keeps a `trace` of its changed paths instead (`MAX_TRACE`, DD10; `results.build_trace` re-checks every path) A stored diff withholds, whole, any file with a deny-listed
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, raw hashing, and no attributes read for the fingerprint (only
+the `diff-tree` patch call reads the working tree's attributes, for `-diff` and `binary`), so no
+clean filter, textconv or external diff runs. `git.run` strips every `GIT_*` variable and takes an
+`env` only for those three (a `ValueError` for any other key), plus a `timeout` that kills git's
+whole process group. Keep it that way: a test compares the content and file list of `.git` before
+and after a whole `begin` and `record --state`.
+
+A diff is stored only for a run with a failure; a green run has no `change` and writes nothing to
+`changes/`. Beside each diff is its manifest, `changes/<sha256>.json`, bound to the diff by hash
+(the manifest names its diff, and `read_manifest` checks it); a change stores both or neither.
+`[results] exclude` globs (`:(top,glob,exclude)`) leave paths out of the diff, manifest and trace
+before every withholding rule and the fill; they are counted only in `excluded`, and change
+neither the fingerprint nor discovery. After the fill, source files, then test files (never
+`other`), that were kept whole are widened with more context while the diff stays within
+`WIDEN_TO` (DD14, `change.widen`, one git call per level, the fill id unchanged). What a key
+stores is bounded (`KEY_CHANGE_BUDGET`, soft, DD9); over the budget, or on a green run, the record
+keeps a `trace` of its changed paths instead (`MAX_TRACE`, DD10; `results.build_trace` re-checks
+every path). A stored diff withholds, whole, any file with a deny-listed
 or secret-shaped name, a blob over `MAX_SCAN` (1 MB) or missing from the temporary store, or a
 secret pattern anywhere in its whole diff (`runstate.SECRET_PATTERNS`), counted by reason and
 kind; a large diff is truncated by `change.fill`, not withheld, and the patch text read is bounded

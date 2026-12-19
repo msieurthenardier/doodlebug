@@ -370,6 +370,18 @@ validated fields (all absent in a change 0.2.0 wrote):
   file. Both are null exactly when `hash` is null (everything was withheld or cut), and a change
   with no `fill` was written by 0.2.0's path-order fill.
 - `stored`: `"over_budget"`, only when the key's budget kept the change out (below), else absent.
+- `excluded`: the number of changed files that `[results] exclude` left out, an integer, written
+  only when above 0. A green run stores no change, so its record has no `excluded`, and its trace
+  has none either.
+
+**Excluded paths.** `[results] exclude = ["fixtures/**", ...]` is an optional list of globs, in
+the syntax of `[[tests]] exclude` (git `glob` pathspecs from the repository root). A changed
+file that matches is left out of the stored change before every withholding rule and the fill: it
+is not in the diff, the manifest or a trace, is not scanned, takes no budget (the key's budget
+counts stored bytes) and is only counted in `excluded`, never named. It changes nothing else:
+not the fingerprint, test discovery or the query, and a path that matches a test is still a test.
+A glob that matches nothing is not an error. `dbug begin` reports the count, and the state file
+carries it (written only above 0), not the list. A config with `exclude` needs 0.4.0.
 
 **The key budget.** What one key (a branch, PR or commit) stores in `changes/` is bounded by
 `KEY_CHANGE_BUDGET`, 160 KB, a module default and not a config key (a new `[results]` key would
@@ -436,8 +448,10 @@ nested `.doodlebug/results` elsewhere is not left out) and run output (untracked
 not count as a change. It is computed without writing into the project's `.git`: a temporary
 copy of the index and a temporary object store with the real one as an alternate, every git
 command carrying all of `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
-`GIT_ALTERNATE_OBJECT_DIRECTORIES`, no attributes read and no configured command run (no clean
-filter, textconv, external diff or fsmonitor). git may update the modification time of an existing
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`. Fingerprinting reads no attributes and hashes raw; the patch
+call does read the working tree's attributes (a `-diff` or `binary` attribute decides what is a
+binary file), but no configured command runs (no clean filter, textconv, external diff or
+fsmonitor: textconv and external diff are off by flag). git may update the modification time of an existing
 object while checking it; no file in `.git` is created, removed or changed.
 
 - Equal fingerprints mean equal content; nothing else is promised. Files are hashed raw, without
@@ -508,6 +522,25 @@ kept whole or truncated applies (`git apply --check`).
   other.
 - **Equal shares and the per-file limit.** Within a tier every file is offered the same share of
   what is left, at most 8 KB; a file smaller than its share is kept whole, and the rest flows on.
+- **Wider context (DD14).** After the fill, if room is left, files kept **whole** are widened
+  towards the whole file, tier by tier: every source file goes through all the levels, level by
+  level among themselves in fill order (tier, then path), before any test file is widened; `other`
+  files (docs, config, data) are never widened. A candidate is a source or test modification
+  (`M`) kept whole with hunks; an added, deleted, type-changed, binary, mode-only, truncated or
+  cut file is never widened. The levels are 10, 25 and 50 lines of context, then the whole file,
+  each one git call (`--unified=<n>`, so git's own hunk headers and function-context tails are
+  stored exactly) over the files of that tier still eligible, so at most 8 `diff-tree -p` calls per `CHUNK_SCAN` chunk of files, in practice 8 (4 for
+  source, 4 for tests). A file takes a level only when the total stays
+  within `WIDEN_TO` (32 KB, or the cap when that is smaller); otherwise it keeps its last level and
+  stops. A file also stops once its text no longer grows. No extra call is made when the fill
+  already reaches `WIDEN_TO`, or when nothing is a candidate, so a change that fills the target
+  is byte-identical to one stored without widening. Widened text is secret-scanned like any
+  other, per file and per level: wider text contains every line of the narrower, so a file that
+  trips a pattern stays at its last passing level, and nothing about it is recorded. A widened file
+  is still `whole`, and the fill id stays `tiers-shares/1` (it names how files were chosen, and a
+  wider `whole` patch is invisible to every reader), so 0.2.0 and 0.3.0 read these records. The
+  cost falls on the key budget: a small change's diff grows (one red-first run, 5.6 KB, to about
+  18 KB), so a key holds fewer distinct widened diffs before it is over budget.
 - **Truncation.** A file over its share keeps a prefix of its section, cut only where the result
   is still a valid patch (after a context line, with the hunk header's counts rewritten; a new
   file after any line). A deleted file, or a section with no hunks, is kept whole or cut, never

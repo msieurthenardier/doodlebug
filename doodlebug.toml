@@ -7,5 +7,7 @@ paths = ["tests/test_*.py"]
 
 # Development runs record themselves (tests/conftest.py, tests/recording.py) into a committed
 # directory instead of the default .doodlebug/results, which is gitignored.
+# Development runs diff against the merge base with main: this checkout has no origin/HEAD.
 [results]
 dir = "test-records"
+target = "main"

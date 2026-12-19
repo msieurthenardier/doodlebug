@@ -1,7 +1,6 @@
 # Flight: Usable stored changes
 
-**Status**: planning (amended 2026-12-19 with DD9–DD12; the amendments await review and the
-owner's approval)
+**Status**: ready
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria

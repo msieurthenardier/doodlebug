@@ -213,3 +213,11 @@ Flight Director checked both high findings in the code before folding everything
   - the replays read `main` at `6bc4ddb8`.
 - **Next:** cycle 3 is the amendments' first cycle. A further cycle runs only if the owner asks.
   Then the owner's approval sets `ready`.
+
+### 2026-12-19: amended spec approved
+- The owner approved the amended spec, including the Flight Director's answers to cycle 3's
+  questions. Status `ready`.
+- **Prerequisites still open:**
+  - PR #5 merged to `main`, which brings `08912b1` and this spec;
+  - the plain clone's `git fetch origin main`, before Legs 3 and 4;
+  - the-one's owner being available to merge the DD7 PR after the release.

@@ -1,13 +1,18 @@
 # Flight: Usable stored changes
 
-**Status**: ready
+**Status**: planning (amended 2026-12-19 with DD9–DD12; the amendments await review and the
+owner's approval)
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
 - [ ] **Every test run is recorded**, the remaining part: "a record keeps enough to rebuild, at
   training time, the change the run tested, even after the branch is squash-merged and deleted".
   Flight 1 stored diffs, but none of the-one's 4 holds a source or test file (Flight 1 debrief,
-  Recommendation 1).
+  Recommendation 1). A green run stores no change, so after a squash nothing tied it to its code
+  (DD10).
+- [ ] **Every test run is recorded**, the budget part: "the files recording adds to a project
+  stay within a budget for count and size". Flight 1 budgeted each file, not a branch. One
+  the-one sortie added 35 records and 5 stored diffs, 766 KB in all (DD9, DD11).
 - [ ] **The docs describe it**: what a stored change holds, in what order, what is cut, and the
   target setting.
 
@@ -30,6 +35,11 @@ project's target branch, so work already committed on the branch is included. Wh
 depends only on the tested state, never on which tests failed. Done means a real red-first run in
 the-one stores source files, as checked on the stored diff itself.
 
+Every record is anchored to a commit that survives a squash: its base, plus a stored change or
+a list of the paths it changed. What one branch adds is bounded. A run of almost a whole tier is
+stored as that tier and its exceptions. `dbug query` is unchanged, because the-one's gate pins
+it.
+
 ### Open Questions
 - [x] Order the content by closeness to the failing tests? → No (DD1).
 - [x] Fill order and how large files are handled → DD2.
@@ -44,6 +54,13 @@ the-one stores source files, as checked on the stored diff itself.
   it.
 - [x] A pytest marker for the slow git-building tests (Flight 1 debrief, Recommendation 5)? →
   not this flight. A time budget instead (DD8).
+- [x] Should a branch keep one stored diff per failing run (the-one's sortie 31 debrief)? → No.
+  A byte budget per key, filled first come first served (DD9).
+- [x] What survives a squash merge, for a green run? → its base and a capped list of the paths
+  it changed (DD10).
+- [x] Why are green records 27 KB? → a run of all but 7 files of a tier lists all 557. Store it
+  as the tier and its exceptions (DD11).
+- [x] Can 0.3.0 change `dbug query`? → No. the-one's gate pins it (DD12).
 
 ### Design Decisions
 
@@ -405,10 +422,130 @@ apart.
   - the size-withholding test;
   - the `runstate/1` pins.
 
+**DD9: What one branch stores is bounded.**
+- **Measured** on the-one's sortie 31 (PR #444, squash-merged 2026-12-19):
+  - 35 records, 479 KB;
+  - 5 distinct stored diffs, 287 KB;
+  - three of the diffs are 63–64 KB each, written within 3 minutes of each other at the same
+    commit, and differ only in small edits.
+
+  Flight 1 budgeted each file (records 8 KB or 64 KB, diffs 64 KB) but not a branch. The-one's
+  debrief asks doodlebug "whether a branch should keep one saved diff per run". After DD5, each
+  diff holds the whole branch, so successive diffs on one branch repeat more of each other.
+- **The rule.** Each key has a change budget (`KEY_CHANGE_BUDGET`, about 256 KB; Leg 3 fixes
+  it).
+  - **What counts.** The bytes of the diffs and manifests that the key's records refer to, each
+    file counted once.
+  - **Within the budget,** a failing run's change is stored as now. A diff that is already
+    stored (the same hash) costs nothing and is always referred to.
+  - **The first failing run on a key is always stored.** One diff plus its manifest fits the
+    budget by construction.
+  - **Past the budget,** the record's `change` keeps its counts, `fingerprint` and `against`,
+    stores no diff and no manifest, and says why in a new field: `stored: "over_budget"`. The
+    record carries a trace (DD10) instead.
+- **Where it is decided.** At record time, in `results.py`, which already calls
+  `runstate.store_change` (`results.py:1774`) and reads the results directory. `runstate` stays
+  unaware of records.
+- **A module default, not a config key.** A new `[results]` key would break the installed 0.2.0
+  tool, as DD7 explains, and nothing yet needs per-project tuning.
+- **DD1 still holds.** What a stored change holds depends only on the state. Whether it is
+  stored depends only on the order of runs and the bytes already stored, never on which tests
+  failed.
+- **`dbug status`** counts changes not stored because of the budget, per key.
+- **Rejected alternatives:**
+  - *Replace a key's older diff with the newer one.* Committed records refer to their diffs by
+    hash, so they would point to nothing.
+  - *Store each file once, shared between diffs.* That means many small files, the opposite of
+    the concern. Equal shares also change between runs (DD2), so a truncated file's text rarely
+    repeats.
+- Rationale: the red-first run, which the mission needs most, comes first on a branch.
+  Near-duplicates later on stop adding bytes.
+- Trade-off: on a long branch, late failures keep only their trace. Measure gets fewer, more
+  distinct examples per branch.
+
+**DD10: Every record is anchored to a commit that survives a squash.**
+- **Measured.** PR #444 was squash-merged as `6bc4ddb8`.
+  - 34 of sortie 31's records name `8cec1e34`. That commit is on `main`, because the work stayed
+    uncommitted until the end, so these records survive.
+  - The last record names `994fbe9c`, which is only on the sortie branch. Its `tree` matches no
+    surviving commit. It is green, so it has no change. Once the branch is deleted, nothing ties
+    it to the code it tested. GitHub keeps `refs/pull/444/head`, but a plain clone does not
+    fetch it, so doodlebug does not rely on it.
+- **`commit` and `key.branch` stay, as labels.** The docs say they may not resolve after a
+  squash. What rebuilds a run is `base`, which is on the target and so survives, plus the stored
+  change or the trace.
+- **Every record carries its base.** With DD5, every 0.3.0 record carries `target` and `base`
+  whenever one resolves, green or red. `record_run` already copies `state.base`. A test pins it
+  for a green run.
+- **The trace.** A record with no stored manifest holds a new optional top-level `trace`. That is
+  a green run, or a failing run past DD9's budget.
+  - **What it holds:** the paths changed since the base, in DD2's fill order (kind, recency,
+    then path), and the total number of changed paths.
+  - **Paths are checked** like manifest entries: the deny list and the path secret scan. A
+    withheld path is counted, never named.
+  - **Capped** at `MAX_TRACE` (about 2 KB of paths; Leg 3 fixes it). Past the cap, an
+    `unlisted` count is kept.
+  - **Built at `begin`** from the same two `diff-tree` lists as recency. No content is read. It
+    is carried in `runstate/2`.
+- **Measured cost.** Sortie 31 changed 94 paths, 6 KB of names. At 2 KB, a green record lists
+  about the first 30, source files first, and counts the rest.
+- **What it buys.** A green run now says "a change touching these files passed these tests". For
+  Measure that is a weak negative example, and its paths link it to the key's stored changes.
+- Trade-off: a green run's code still cannot be rebuilt exactly after a squash, only its base
+  and paths. Storing content for every green run is the growth DD9 bounds.
+
+**DD11: A run of almost a whole tier is stored as the tier and its exceptions.**
+- **Measured.**
+  - At `994fbe9c`, the-one's `cheap` tier (`tests/test_*.py`) holds 564 files.
+  - Its unit run ran 557 of them, leaving out 7 live and sandbox tests (`test_aiat.py`,
+    `test_anthropic_live.py`, `test_box_isolation.py`, `test_builtin_tool_sandbox.py`,
+    `test_input_tokens_cross_provider_live.py`, `test_ollama_recovery_live.py` and
+    `test_pty_sandbox.py`).
+  - The tier shorthand needs an exact match, so all 557 ids are listed. The 28 green records of
+    sortie 31 take 428 KB of its 479 KB, almost all of it `ran.ids`.
+- **The rule.** When an attempt's ids are a tier minus a few ids, the attempt stores a new
+  optional field, `ran.tier_except: {tier, ids}`, and `ids` stays empty.
+  - **A few** means at most `MAX_EXCEPT` ids, about a tenth of the tier. Leg 3 fixes it.
+  - `count` and `hash` still describe the whole list, as now.
+  - An exact tier still wins. Otherwise the tier with the fewest exceptions wins, with ties
+    broken in `TIERS` order.
+- **Old readers stay correct.** 0.2.0 keeps unknown keys as extras. The new form therefore
+  writes `tier: null`, `ids: []` and `truncated` equal to `count`. A 0.2.0 reader sees "this
+  many ran, names not kept". It derives no passes from that, and never reads it as "the whole
+  tier ran". 0.3.0 reads `tier_except` as a typed field and validates it:
+  - the tier is known;
+  - the ids are sorted and unique;
+  - `truncated` equals `count`.
+- **Flake derivation** treats a tier with exceptions like a tier with the exceptions removed:
+  `_tier_pass` checks the exceptions. A test pins that an excepted test never counts as a pass.
+- **Gain:** the measured 27 KB record drops to about 2 KB.
+
+**DD12: `dbug query` does not change in this flight.**
+- **The pins.** Since sortie 31, the-one's gate calls doodlebug through
+  `scripts/test_history/picker.py`, which pins:
+  - schema `doodlebug.query/1`;
+  - `dbug --version` at 0.2.0 or later, read within 10 s;
+  - the argv `query --repo R --config R/doodlebug.toml --budget 100% --shape a
+    --refresh-budget N [--rev REV] -- QUERY`;
+  - a 60 s limit on the call.
+- **Why it matters.** On any mismatch, the gate prints `picker: none (<reason>)` and passes
+  quietly. The-one's debrief rates that silence Important.
+- **The rule.** This flight changes none of these: not `dbug query`'s flags, its output schema,
+  its `--version` format, or what it reads from the config. The only new config key is DD5's
+  `[results] target`. A leg that needs to change any of them diverts.
+- **The check,** at the release (see Legs). In the plain clone, with the development build and
+  then with the installed 0.3.0:
+  - `dbug --version` parses as at least 0.2.0;
+  - the picker's exact argv returns `"schema": "doodlebug.query/1"` with a non-empty ranking,
+    within 60 s.
+
+  Each run's time is recorded.
+
 ### Prerequisites
 - [ ] Commit `08912b1` (Mission 02's Flight 2 insertion and renumbering) reaches `main`. PR #4
-  was squash-merged before that commit, so it exists only on `flight/01-debrief`. The flight
-  branch is cut from a `main` that has it.
+  was squash-merged before that commit, so it exists only on `flight/01-debrief`. PR #5 carries
+  it, as `077cc08`, together with this spec. The flight branch is cut from a `main` that has
+  it.
 - [x] Our plain clone of the-one (`workspaces/rec/the-one`, at `8cec1e34`) holds `e060aa96`,
   `0e4dfa06` and `origin/flight/01-the-engine`, and `origin/HEAD -> origin/main`. Verified
   2026-12-18.
@@ -451,11 +588,16 @@ apart.
   - `Change` and its JSON gain DD4's optional fields and DD6's fingerprint, validated strictly
     but optional on read.
   - The summary counts manifests and sums `withheld_by`.
+  - `record_run` applies DD9's key budget before calling `store_change`, and writes `stored`
+    and the trace (DD10).
+  - `Ran` gains `tier_except` (DD11). The writer chooses it and `_tier_pass` honours it.
+  - The summary counts changes not stored because of the budget.
 - **`config.py`:** `[results] target`.
 - **`cli.py` and `tests/recording.py`:** call `resolve_target` and report its note.
 - **Docs:**
   - `docs/interface.md`: the change section is rewritten for the fill, the kinds, truncation,
-    the manifest, the new withholding rule and the target.
+    the manifest, the new withholding rule and the target. The record format gains the key
+    budget, the trace, `tier_except`, and a sentence on what survives a squash merge.
   - `CLAUDE.md`: its "A stored diff withholds, whole, any file … over 64 KB" sentence.
   - The scaffold README's `changes/` text.
   - `docs/ci-recipe.md`: where a target comes from in CI.
@@ -478,6 +620,16 @@ apart.
     flight log.
 - [ ] The target resolves in the order `--target`, then the config, then `origin/HEAD`. The
   nearer base is used. An explicit `--target` alone can refuse a state.
+- [ ] **Lean records on real data.** Leg 3 replays sortie 31's committed records offline (read
+  from the-one's history in the plain clone):
+  - each green record re-encoded with DD11, with its old and new byte counts;
+  - which failing runs DD9's budget would have stored, and which would have kept only a trace.
+
+  Expected: green unit-run records under 4 KB, and the branch's stored-change bytes within the
+  budget. The figures are recorded in the flight log.
+- [ ] **The query interface is unchanged** (DD12). The picker's argv in the plain clone returns
+  `doodlebug.query/1` within 60 s, with the development build before the tag and the installed
+  tool after it.
 - [ ] Flight review done, PR merged, 0.3.0 tagged and installed. doodlebug's own
   `target = "main"` is then committed, and the next development run's record says `against:
   base`.
@@ -498,10 +650,15 @@ apart.
 - The manifest for `0e4dfa06` exceeds 128 KB.
 - A truncated diff cannot be made to pass `git apply --check` without line-level surgery beyond
   rewriting hunk headers.
+- Any leg needs to change `dbug query`'s flags, output schema or `--version` format (DD12). That
+  needs a coordinated change in the-one first.
+- DD11's encoding cannot be made to read conservatively under 0.2.0. Then it waits for a record
+  version bump, which is not this flight's.
 
 **Acceptable variations**:
 - The extension list, the `PER_FILE` value (6–16 KB), `TEST_RESERVE` (15–25%), `MAX_SCAN`,
-  `SCAN_BUDGET`, the manifest caps, and field names.
+  `SCAN_BUDGET`, the manifest caps, `KEY_CHANGE_BUDGET` (128–512 KB), `MAX_TRACE` (1–4 KB),
+  `MAX_EXCEPT`, and field names.
 - Moving the fill and manifest code into a new module.
 - The `fill` marker's spelling.
 
@@ -533,12 +690,23 @@ Each leg updates the docs for what it changes.
   - the docs and the CI recipe.
 
   doodlebug's own `target = "main"` is **not** part of this leg (see the release step).
+- [ ] `lean-records` (medium risk). Delivers DD9–DD11. It comes after `default-target`, because
+  the trace and the budget's notion of a branch need the base:
+  - the key change budget and `stored: "over_budget"`;
+  - the trace, carried in `runstate/2`, and `base` on green records;
+  - `ran.tier_except`, with the conservative form for 0.2.0 readers and `_tier_pass`;
+  - the status count;
+  - the docs: `commit` and `key.branch` as labels, and what survives a squash.
+
+  It ends with the offline replay of sortie 31's records (the lean-records checkpoint).
 - *Release:* a Flight Director step with the owner, not a leg:
-  1. the flight review of Legs 1–2;
-  2. the PR merged;
-  3. 0.3.0 tagged;
-  4. `uv tool install` upgrades this machine;
-  5. then a one-line commit adds `target = "main"` to doodlebug's `doodlebug.toml` (DD5).
+  1. the flight review of Legs 1–3;
+  2. the query interface check with the development build (DD12);
+  3. the PR merged;
+  4. 0.3.0 tagged;
+  5. `uv tool install` upgrades this machine, and the DD12 check runs again with the installed
+     tool;
+  6. then a one-line commit adds `target = "main"` to doodlebug's `doodlebug.toml` (DD5).
 - [ ] `the-one-target-and-check`:
   - DD7's PR in the plain clone, merged by the owner after 0.3.0 is installed;
   - the red-first run in the clone, under the-one's safety rules (`scripts/run-tests.sh` only,
@@ -591,7 +759,15 @@ Each leg updates the docs for what it changes.
   - the target precedence and the nearer base (descendant, diverged, one missing);
   - a `begin` with no target followed by a `record` that would infer one: the state's target
     wins;
-  - status counting manifests.
+  - status counting manifests;
+  - the key budget: the first failing run always stored, a repeated hash costing nothing, a run
+    past the budget recorded with `stored: "over_budget"` and a trace, and the status count;
+  - the trace: fill order, its cap and `unlisted`, a withheld path counted and never named,
+    and `base` on a green record;
+  - `tier_except`: chosen over a full list, an exact tier preferred, the 0.2.0-compatible
+    fields (`tier: null`, `ids: []`, `truncated == count`), strict validation, and an excepted
+    test never counted as a pass in flake derivation.
+- **The query interface is unchanged** (DD12), checked at the release with the picker's argv.
 - **Fitness on real output** (the debrief's lesson: check the content, not just that it
   exists):
   - the replay at `0e4dfa06` before the release;

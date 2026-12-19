@@ -121,3 +121,43 @@ run: two is the limit, and the one open question went to the owner.
 - The owner approved the spec. Status `ready`.
 - Two prerequisites stay open before the first leg: `08912b1` reaching `main`, and the-one's
   owner being available to merge the DD7 PR after the release.
+
+### 2026-12-19: amended after the-one's sortie 31 (DD9–DD12); status back to `planning`
+The owner reviewed the-one's latest commit, `61a7a3ea` (the sortie 31 debrief, PR #444,
+squash-merged as `6bc4ddb8`), and asked that four findings be folded into this spec. Each figure
+below was measured on the-one's committed records and history, and none is asserted. That
+follows the-one's debrief lesson: "probe the tool's real output".
+- **Growth per branch (DD9).**
+  - Sortie 31 left 35 records (479 KB) and 5 distinct stored diffs (287 KB).
+  - Three of the diffs are 63–64 KB, written within 3 minutes of each other at the same commit.
+  - The fix is a byte budget per key, filled first come first served. Past it, a failing run
+    keeps a trace and no content.
+- **Squash merges (DD10).**
+  - 34 of the 35 records name `8cec1e34` (on `main`) and survive.
+  - The last names `994fbe9c`, which is only on the branch. It is green, so it has no change,
+    and its `tree` matches no surviving commit.
+  - The fix: `commit` and `key.branch` become labels. Every record carries `base`. A record
+    without a manifest carries a capped trace of the paths it changed (94 paths, 6 KB of names,
+    on sortie 31).
+- **Green record size (DD11).**
+  - The `cheap` tier holds 564 files. The unit run ran 557 of them; 7 live and sandbox tests
+    did not run.
+  - The exact-tier shorthand missed, so 557 ids were listed. Green records take 428 KB of the
+    479 KB.
+  - The fix is `ran.tier_except`, written so that a 0.2.0 reader reads it conservatively.
+- **The query interface (DD12).** the-one's picker pins:
+  - `doodlebug.query/1`;
+  - version 0.2.0 or later;
+  - its argv;
+  - 60 s.
+
+  On a mismatch it falls back quietly. This flight changes none of them, and the release step
+  checks them twice.
+- **Shape.** A new leg, `lean-records`, delivers DD9–DD11, after `default-target`. The release
+  step gains the DD12 checks. The criteria gain the mission's budget clause.
+- **Out of scope, from the same debrief.** To raise after this flight, as squawks or a sortie:
+  - ranking below file level (Flights 3 and 4);
+  - a version key in the query's JSON, so the gate makes one call, not two;
+  - telling a schema change from "not installed" in the picker's fallback.
+- **Next:** one Architect review of DD9–DD12 against the code, then the owner's approval to set
+  `ready` again.

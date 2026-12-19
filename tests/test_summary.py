@@ -286,18 +286,24 @@ def test_a_test_missing_from_both_tier_and_exceptions_counts_as_the_exact_tier_d
 V020 = "a423751"  # the commit 0.2.0 was built from
 
 
-def _archive_020(tmp_path):
-    """0.2.0's source (``git archive``), extracted under ``tmp_path``; skips when it is absent."""
-    old = tmp_path / "v020"
+def _archive(tmp_path, rev, name):
+    """The source at ``rev`` (``git archive``), extracted under ``tmp_path / name``; skips when
+    the commit or tag is absent."""
+    old = tmp_path / name
     old.mkdir()
-    probe = subprocess.run(["git", "cat-file", "-e", f"{V020}^{{commit}}"], capture_output=True)
+    probe = subprocess.run(["git", "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True)
     if probe.returncode:
-        pytest.skip(f"{V020} is not in this repository (a shallow checkout)")
+        pytest.skip(f"{rev} is not in this repository (a shallow checkout)")
     archive = subprocess.run(
-        ["git", "archive", V020, "src/doodlebug"], capture_output=True, check=True
+        ["git", "archive", rev, "src/doodlebug"], capture_output=True, check=True
     )
     subprocess.run(["tar", "-x", "-C", str(old)], input=archive.stdout, check=True)
     return old
+
+
+def _archive_020(tmp_path):
+    """0.2.0's source (``git archive``), extracted under ``tmp_path``; skips when it is absent."""
+    return _archive(tmp_path, V020, "v020")
 
 
 _READ_020 = """
@@ -928,6 +934,47 @@ tagged, _ = results.tag(recs[0], "x", as_="flaky", reason="by 0.2.0")
 results.write(tagged, d / "r1.json")
 print(json.dumps({"summary": results.summarize(d), "stored": recs[0].change.extra.get("stored")}))
 """
+
+
+@pytest.mark.parametrize(("rev", "version"), [(V020, "0.2.0"), ("v0.3.0", "0.3.0")])
+def test_old_code_reads_excluded_and_a_widened_stored_diff_and_keeps_excluded_through_a_tag(
+    repo, tmp_path, rev, version
+):
+    """One record with both a widened stored diff and `excluded`, read and tagged by old code."""
+    from tests.conftest import commit
+
+    commit(repo, {"src/w.py": "".join(f"line {i}\n" for i in range(80))})
+    (repo / "src/w.py").write_text("".join(f"line {i}\n" for i in range(80)).replace("40", "forty"))
+    out = tmp_path / "out"
+    run_ = _git_run(repo, out, "1", key="branch:w")
+    h = run_["change"]["hash"]
+    stored = (out / "changes" / f"{h}.diff").read_text()
+    assert "line 20\n" in stored and stored.count("\n line ") > 6  # wider than git's 3 lines
+    assert run_["change"]["fill"] == "tiers-shares/1"
+    first = results.read(run_["path"])
+    results.write(replace(first, change=replace(first.change, excluded=7)), run_["path"])
+    old = _archive(tmp_path, rev, "vold")
+    script = (
+        _TAG_020.replace('"0.2.0"', f'"{version}"')
+        .replace('"x"', '"t.py"')
+        .replace('recs[0].change.extra.get("stored")', 'recs[0].change.extra.get("excluded")')
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(old / "src"), str(out)],
+        capture_output=True, text=True, timeout=120, cwd=tmp_path,
+    )  # fmt: skip
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(proc.stdout)
+    summary = got["summary"]  # the record, and the copy `tag` wrote
+    assert summary["skipped_files"] == 0 and summary["records"] == 2
+    assert got["stored"] == 7  # an unknown extra to the old code
+    if version != "0.2.0":  # 0.2.0 reports no manifests
+        m = summary["changes"]["manifests"]
+        assert (m["corrupt"], m["missing"]) == (0, 0)
+    back = results.read(out / "r1.json")  # rewritten by the old code, read typed by this build
+    assert back.change.excluded == 7 and back.change.extra == {}
+    assert back.change.hash == h and back.change.fill == "tiers-shares/1"
+    assert next(e for e in back.tests if e.id == "t.py").tag == "flaky"
 
 
 def test_0_2_0_reads_the_over_budget_shape_and_keeps_stored(tmp_path):

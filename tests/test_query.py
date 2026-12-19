@@ -230,6 +230,8 @@ def test_init_prints_an_example_and_writes_it_commented_out(tmp_path):
 
     printed = dbug("init", "--print", "--repo", str(tmp_path / "not_a_repo"))
     assert printed.returncode == 0 and len(parse(printed.stdout).tests) == 4  # no repo needed
+    assert '# exclude = ["fixtures/**"]' in printed.stdout  # the [results] exclude example
+    assert parse(printed.stdout).results_exclude == ()  # commented out
     r = tmp_path / "proj"
     r.mkdir()
     git_(r, "init", "-q")

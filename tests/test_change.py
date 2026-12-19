@@ -1040,3 +1040,133 @@ def test_unlisted_extra_is_counted_in_the_size_estimate_across_a_digit_boundary(
     assert short["entries"] == [] and short["unlisted"] == 100
     with pytest.raises(ValueError):
         change.manifest_bytes(entries, HEX, unlisted_extra=-1)
+
+
+# --- widening (DD14) -----------------------------------------------------------------------------
+def _wide(path, total, at, ctx):
+    """A modification of line ``at`` of a ``total``-line file, with ``ctx`` lines of context."""
+    lo, hi = max(1, at - ctx), min(total, at + ctx)
+    body = [f" l{i}" for i in range(lo, at)] + [f"-old{at}", f"+new{at}"]
+    body += [f" l{i}" for i in range(at + 1, hi + 1)]
+    return mod(path, hunk(lo, lo, body))
+
+
+def _fake(files, seen=None):
+    """A ``fetch`` over ``files`` ``{path: (total lines, changed line)}``; records its calls."""
+
+    def fetch(level, paths, limits):
+        if seen is not None:
+            seen.append((level, list(paths), dict(limits)))
+        return {p: _wide(p, *files[p], level) for p in paths}
+
+    return fetch
+
+
+def _units(files):
+    return [
+        Unit(p, "M", "source", "uncommitted", (_wide(p, n, k, 3),)) for p, (n, k) in files.items()
+    ]
+
+
+def test_widen_applies_levels_in_order_and_respects_the_target():
+    import hashlib
+
+    files = {"src/a.py": (200, 100), "src/b.py": (200, 100)}
+    units = _units(files)
+    filled = change.fill(units)
+    seen: list = []
+    full = change.widen(filled, units, _fake(files, seen), target=10**6)
+    assert [lv for lv, _, _ in seen] == [10, 25, 50, change.WHOLE_FILE]
+    assert dict(full.widened) == {"src/a.py": change.WHOLE_FILE, "src/b.py": change.WHOLE_FILE}
+    assert [p for p, _ in full.parts] == ["src/a.py", "src/b.py"]  # (tier, path) order
+    assert full.text == "".join(t for _, t in full.parts)
+    raw = full.text.encode()
+    assert full.bytes == len(raw) and full.hash == hashlib.sha256(raw).hexdigest()
+    assert (full.entries, full.files, full.truncated, full.cut) == (
+        filled.entries, filled.files, filled.truncated, filled.cut,
+    )  # fmt: skip
+    # a target past the first file's widening only: the second keeps a narrower level
+    one = len(_wide("src/a.py", 200, 100, 50).encode())
+    tight = change.widen(filled, units, _fake(files), target=filled.bytes + 2 * one)
+    assert tight.bytes <= filled.bytes + 2 * one
+    got = dict(tight.widened)
+    assert got["src/a.py"] >= got["src/b.py"]
+    assert change.widen(filled, units, _fake(files), target=filled.bytes) is filled
+
+
+def test_widen_keeps_a_files_last_fitting_level_and_stops_at_a_short_file():
+    files = {"src/a.py": (200, 100), "src/b.py": (12, 6)}
+    units = _units(files)
+    filled = change.fill(units)
+    seen: list = []
+    out = change.widen(filled, units, _fake(files, seen), target=10**6)
+    # the 12-line file reaches both ends at level 10 and leaves at 25 the candidates
+    assert [lv for lv, ps, _ in seen if "src/b.py" in ps] == [10, 25]
+    assert dict(out.widened)["src/a.py"] == change.WHOLE_FILE
+    # a file whose wider text no longer fits keeps the one before
+    sizes = {lv: len(_wide("src/a.py", 200, 100, lv).encode()) for lv in (3, 10, 25)}
+    only_a = {"src/a.py": files["src/a.py"]}
+    a_units = _units(only_a)
+    a_filled = change.fill(a_units)
+    target = a_filled.bytes - sizes[3] + sizes[25] - 1
+    capped = change.widen(a_filled, a_units, _fake(only_a), target=target)
+    assert dict(capped.widened) == {"src/a.py": 10}
+
+
+def test_widen_leaves_other_units_alone_and_refuses_changed_counts():
+    big = mod("src/big.py", hunk(1, 1, ["-a", "+b", *[f" {'x' * 400}" for _ in range(40)]]))
+    deleted = (
+        "diff --git a/src/del.py b/src/del.py\ndeleted file mode 100644\nindex 1..0 100644\n"
+        "--- a/src/del.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+    )
+    binary = (
+        "diff --git a/src/bin.py b/src/bin.py\nindex 1..2 100644\n"
+        "Binary files a/src/bin.py and b/src/bin.py differ\n"
+    )
+    units = [
+        Unit("src/mod.py", "M", "source", "uncommitted", (_wide("src/mod.py", 90, 45, 3),)),
+        Unit("src/new.py", "A", "source", "uncommitted", (new_file("src/new.py", ["a"]),)),
+        Unit("src/del.py", "D", "source", "uncommitted", (deleted,)),
+        Unit("src/bin.py", "M", "source", "uncommitted", (binary,)),
+        Unit("src/big.py", "M", "source", "uncommitted", (big,)),
+    ]
+    filled = change.fill(units, per_file=1500)
+    assert {e.path: e.kept for e in filled.entries}["src/big.py"] == "truncated"
+    seen: list = []
+    change.widen(filled, units, _fake({"src/mod.py": (90, 45)}, seen), target=10**6)
+    assert {p for _, ps, _ in seen for p in ps} == {"src/mod.py"}
+
+    def liar(level, paths, limits):  # an extra added line: not the entry's counts
+        return {p: _wide(p, 90, 45, level).replace("+new45\n", "+new45\n+extra\n") for p in paths}
+
+    same = change.widen(filled, units, liar, target=10**6)
+    assert same.text == filled.text and same.widened == ()
+
+
+def test_widen_goes_tier_by_tier_and_never_widens_other():
+    files = {
+        "docs/guide.md": (300, 150),
+        "src/a.py": (200, 100),
+        "tests/test_a.py": (200, 100),
+    }
+    kinds = {"docs/guide.md": "other", "src/a.py": "source", "tests/test_a.py": "test"}
+    units = [
+        Unit(p, "M", kinds[p], "uncommitted", (_wide(p, n, k, 3),)) for p, (n, k) in files.items()
+    ]
+    filled = change.fill(units)
+    seen: list = []
+    out = change.widen(filled, units, _fake(files, seen), target=10**6)
+    got = dict(out.widened)
+    assert "docs/guide.md" not in got and not any("docs/guide.md" in ps for _, ps, _ in seen)
+    assert got == {"src/a.py": change.WHOLE_FILE, "tests/test_a.py": change.WHOLE_FILE}
+    # the source file goes through every level before the test file is asked for any
+    order = [(lv, ps) for lv, ps, _ in seen]
+    assert order == [(lv, ["src/a.py"]) for lv in (10, 25, 50, change.WHOLE_FILE)] + [
+        (lv, ["tests/test_a.py"]) for lv in (10, 25, 50, change.WHOLE_FILE)
+    ]
+    assert dict(out.parts)["docs/guide.md"] == dict(filled.parts)["docs/guide.md"]
+    # room for the source file's whole text only: the test file stays at -U3
+    whole = len(_wide("src/a.py", 200, 100, 10**6).encode())
+    base = len(_wide("src/a.py", 200, 100, 3).encode())
+    tight = change.widen(filled, units, _fake(files), target=filled.bytes + whole - base)
+    assert dict(tight.widened) == {"src/a.py": change.WHOLE_FILE}

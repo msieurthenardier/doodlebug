@@ -2010,6 +2010,38 @@ def test_the_over_budget_shape_is_validated_strictly(tmp_path, kw, fragment):
         results.read(p)
 
 
+def test_excluded_is_last_written_above_zero_and_validated(tmp_path):
+    rec = with_change(full_change(excluded=3))
+    ch = json.loads(results.dumps(rec))["change"]
+    assert list(ch)[-1] == "excluded" and ch["excluded"] == 3
+    p = tmp_path / "r.json"
+    p.write_text(results.dumps(rec))
+    back = results.read(p)
+    assert back == rec and back.change.excluded == 3 and not back.change.extra
+    assert "excluded" not in results.change_to_json(full_change())
+    over = over_change(excluded=2)  # an over-budget change still says it
+    assert json.loads(results.dumps(with_change(over)))["change"]["excluded"] == 2
+    for bad in (-1, 1.5, "3", True):
+        with pytest.raises(RecordError, match="`excluded`"):
+            results.dumps(with_change(full_change(excluded=bad)))
+        good = json.loads(results.dumps(rec))
+        good["change"]["excluded"] = bad
+        p.write_text(json.dumps(good))
+        with pytest.raises(RecordError, match="`excluded`"):
+            results.read(p)
+
+
+def test_change_of_and_over_budget_carry_excluded_only_above_zero():
+    st = runstate.RunState(
+        commit=A, base=None, target=None, against="base", fingerprint=FP, dirty=True,
+        captured="begin", tests={}, diff=None, diff_hash=None, bytes=0, files=0, withheld=0,
+        cut=0, created=CREATED, repo_id="0" * 64, seconds=0.0,
+    )  # fmt: skip
+    assert results._change_of(st).excluded is None and results._over_budget(st).excluded is None
+    st = replace(st, excluded=4)
+    assert results._change_of(st).excluded == 4 and results._over_budget(st).excluded == 4
+
+
 def test_stored_needs_the_counts():
     bare = results.Change(None, 0, 0, 0, 1, "head", stored="over_budget")
     with pytest.raises(RecordError, match="stored"):

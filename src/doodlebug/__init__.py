@@ -6,7 +6,7 @@ runs tests. A *doodlebug* is American slang for a dowsing rod: search is the rod
 says where to dig first.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from doodlebug.engine import SearchResult, search  # noqa: E402
 

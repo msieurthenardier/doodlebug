@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
 CAP = 64 * 1024
@@ -20,6 +20,9 @@ PER_FILE = 8 * 1024
 TEST_RESERVE = 0.20
 MANIFEST_SCHEMA = "doodlebug.manifest/1"
 FILL = "tiers-shares/1"
+WIDEN_TO = 32 * 1024
+WHOLE_FILE = 1 << 20  # a level of this many lines of context is the whole file
+WIDEN_LEVELS = (10, 25, 50, WHOLE_FILE)  # lines of context
 MAX_MANIFEST = 128 * 1024
 MAX_MANIFEST_ENTRIES = 5000
 MAX_PATH = 4096
@@ -101,6 +104,10 @@ class Filled:
     truncated: int
     cut: int
     entries: tuple[Entry, ...]
+    # each kept file's text in text order, for ``widen``; never stored
+    parts: tuple[tuple[str, str], ...] = ()
+    # (path, context level) of each file ``widen`` widened; never stored
+    widened: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -495,6 +502,91 @@ def fill(
         sum(e.kept == "truncated" for e in entries),
         len(entries) - files,
         tuple(entries),
+        tuple((it.unit.path, got[it.unit.path][1]) for it in ordered if got[it.unit.path][1]),
+    )
+
+
+# --- widening (DD14) -----------------------------------------------------------------------------
+# ``fetch(level, paths, limits)`` returns each requested path's patch text with ``level`` lines of
+# context, or None when it has none to give (unchanged, withheld, over its limit, not fetched).
+Fetch = Callable[[int, list[str], dict[str, int]], dict[str, str | None]]
+
+
+def widen(
+    filled: Filled,
+    units: Iterable[Unit],
+    fetch: Fetch,
+    *,
+    target: int,
+    levels: tuple[int, ...] | None = None,
+) -> Filled:
+    """Widen the files kept whole through ``levels`` while the total stays within ``target`` (see
+    DD14): source files first, level by level among themselves in fill order, then test files the
+    same way; ``other`` files are never widened. Only a modification kept whole is a candidate. A
+    text is taken only when it fits, parses as one section with the entry's added and removed
+    counts; otherwise the file keeps its last level and leaves the candidates. Entries, counts and
+    the manifest are unchanged; no call to ``fetch`` is made when nothing can grow."""
+    if filled.bytes >= target:
+        return filled
+    kept = {e.path: e for e in filled.entries if e.kept == "whole"}
+    by_path = {u.path: u for u in units}
+    texts = dict(filled.parts)
+    cand_all: dict[str, list[str]] = {"source": [], "test": []}
+    for path, text in filled.parts:  # fill order
+        e, u = kept.get(path), by_path.get(path)
+        if e is None or u is None or u.status != "M" or len(u.sections) != 1:
+            continue
+        if e.kind not in cand_all:
+            continue  # other (docs, config, data) is never widened
+        sec = _parse(text)
+        if sec.kind == "mod" and not sec.binary and sec.hunks:
+            cand_all[e.kind].append(path)
+    total = filled.bytes
+    level_of: dict[str, int] = {}
+    # tier by tier: every source file goes through all the levels before any test file
+    for kind in ("source", "test"):
+        cand = cand_all[kind]
+        for level in WIDEN_LEVELS if levels is None else levels:
+            if not cand or total >= target:
+                break
+            limits = {p: target - total + _u8(texts[p]) for p in cand}
+            got = fetch(level, list(cand), limits)
+            stay: list[str] = []
+            for path in cand:
+                new = got.get(path)
+                if new is None:
+                    continue
+                old = texts[path]
+                if _u8(new) == _u8(old):
+                    # a wider text of the same size means the context already reaches both
+                    # ends of the file, so there is no growth
+                    continue  # nothing more to show
+                sec = _parse(new)
+                e = kept[path]
+                same = (
+                    sec.kind == "mod"
+                    and len(sec.hunks) > 0
+                    and sec.added == e.added
+                    and sec.removed == e.removed
+                )
+                if same and total - _u8(old) + sec.size <= target:
+                    total += sec.size - _u8(old)
+                    texts[path] = sec.text
+                    level_of[path] = level
+                    stay.append(path)
+            cand = stay
+    if not level_of:
+        return filled
+    parts = tuple((p, texts[p]) for p, _ in filled.parts)
+    text = "".join(t for _, t in parts)
+    raw = text.encode("utf-8", "replace")
+    return replace(
+        filled,
+        text=text,
+        hash=hashlib.sha256(raw).hexdigest(),
+        bytes=len(raw),
+        parts=parts,
+        widened=tuple(sorted(level_of.items())),
     )
 
 

@@ -62,6 +62,9 @@ def test_model_and_query_sections():
         ("version = 1\n[results]\ntarget = 3\n", r"\[results\] `target`"),
         ("version = 1\n[results]\ntarget = 'a:b'\n", r"\[results\] `target`"),
         ("version = 1\n[results]\ntarget = ''\n", r"\[results\] `target`"),
+        ("version = 1\n[results]\nexclude = 'a'\n", "`exclude` in \\[results\\] must be a list"),
+        ("version = 1\n[results]\nexclude = [1]\n", "must be a list of non-empty strings"),
+        ("version = 1\n[results]\nexclude = ['']\n", "must be a list of non-empty strings"),
         (f"version = 1\n[results]\ntarget = '{'a' * 201}'\n", "200 characters"),
         *[
             (f'version = 1\n[model]\nrepo = "{r}"\nrevision = "{"a" * 40}"\n', "owner/name")
@@ -146,3 +149,11 @@ def test_results_target_is_read_validated_and_absent_by_default():
     assert parse("version = 1\n[results]\ndir = 'x'\n").results_target is None
     assert parse("version = 1\n[results]\ntarget = 'release/1'\n").results_target == "release/1"
     assert parse(f"version = 1\n[results]\ntarget = '{'a' * 200}'\n").results_target == "a" * 200
+
+
+def test_results_exclude_is_read_and_empty_by_default():
+    assert parse("version = 1\n").results_exclude == ()
+    assert parse("version = 1\n[results]\ndir = 'x'\n").results_exclude == ()
+    cfg = parse("version = 1\n[results]\nexclude = ['fixtures/**', 'data/*.json']\n")
+    assert cfg.results_exclude == ("fixtures/**", "data/*.json")
+    assert parse("version = 1\n[results]\nexclude = []\n").results_exclude == ()

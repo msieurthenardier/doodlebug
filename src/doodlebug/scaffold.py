@@ -84,6 +84,12 @@ _TAIL = f"""
 # them on demand.
 # [index]
 # auto = false
+
+# --- [results]: records of a test run (optional) --------------------------------------------
+# [results]
+# dir = ".doodlebug/results"    # where `dbug record` writes records, relative to the root
+# diff = true                   # false: store no diff of the change a run tested
+# target = "main"               # the branch a change is measured from (else origin/HEAD)
 """
 
 
@@ -125,8 +131,10 @@ file name holds the key (a pull request, a branch or a commit) and the run id.
 - Change a tag with `dbug tag RECORD TEST --as real|flaky|broken_base|infra|unknown`, not by
   hand. A hand edit that breaks the format makes `dbug record` and `dbug tag` refuse the file.
 - `changes/<sha256>.diff` files hold the change a run tested, stored only for a run with a failure
-  (at most 64 KB, with deny-listed, oversized and secret-looking files withheld); commit them
-  with the records.
+  (at most 64 KB, with deny-listed, oversized and secret-looking files withheld), and each has a
+  `changes/<sha256>.json` manifest beside it that lists every file of the change; commit them
+  with the records. What one key stores is bounded (about 160 KB): past it a change is recorded
+  as `stored: "over_budget"` and not stored.
 - Records and stored diffs hold file names and the text of uncommitted changes. In a public
   repository they are public: check what you commit, and set `[results] diff = false` to store
   no diffs.

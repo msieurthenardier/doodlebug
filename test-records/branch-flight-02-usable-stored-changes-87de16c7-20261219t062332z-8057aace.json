@@ -1,0 +1,106 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.2.0",
+  "key": {
+    "branch": "flight/02-usable-stored-changes"
+  },
+  "run": {
+    "id": "20261219t062332z-8057aace",
+    "url": null,
+    "label": null,
+    "selection": [
+      "-m",
+      "not slow"
+    ]
+  },
+  "commit": "a423751a739d4589427a9d0619ca8c1acd75c97f",
+  "tree": "6d5fcac4383e6c0e46ca2e0aa99131086f265c33",
+  "target": null,
+  "base": null,
+  "created": "2026-12-19T06:23:32Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 738,
+        "passed": 737,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 19,
+        "hash": "531786a0389ef25f72c705c2679d90a73807ec1bc3b8e205248914efce1de68e",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_semantic.py"
+        ]
+      },
+      "fingerprint": "acd5399a7e2a260e9b24335c6afac17591fe9b90",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_runstate.py",
+      "class": null,
+      "case": "test_a_record_without_a_state_infers_a_target_even_for_a_commit",
+      "file": "tests/test_runstate.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.108,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": false
+    }
+  ],
+  "state": {
+    "fingerprint": "acd5399a7e2a260e9b24335c6afac17591fe9b90",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": "c1dbb4d026d4ce4baf96e5fb6483c1e387df7761274d0167b025b32434993ddb",
+    "bytes": 64736,
+    "files": 23,
+    "withheld": 0,
+    "cut": 2,
+    "against": "head",
+    "fingerprint": "acd5399a7e2a260e9b24335c6afac17591fe9b90",
+    "fill": "tiers-shares/1",
+    "manifest": "98a6534e948f4a342a6c7c671180553610504f5364197631ba2b3f1b39615846",
+    "truncated": 15,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "test": 0,
+      "source": 0,
+      "other": 0
+    }
+  }
+}

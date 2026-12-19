@@ -136,6 +136,21 @@ def test_library_equals_cli(repo):
     assert lib == rev
 
 
+def test_a_query_under_a_results_target_answers_normally(repo, capsys):
+    # DD12: the config is on the query path, so a valid `[results] target` must not disturb it
+    (repo / "doodlebug.toml").write_text(FILES["doodlebug.toml"] + '[results]\ntarget = "main"\n')
+
+    from doodlebug import cli
+
+    base = run_json("query", "cart", "--repo", str(repo), "--keyword-only")
+    assert base["schema"] == "doodlebug.query/1" and base["returned"] >= 1
+    lib = engine.search("cart", repo=repo, keyword_only=True).to_dict()
+    assert lib["schema"] == "doodlebug.query/1" and lib["returned"] == base["returned"]
+    capsys.readouterr()
+    assert cli.main(["query", "cart", "--repo", str(repo), "--keyword-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["schema"] == "doodlebug.query/1"
+
+
 def test_diff_query_from_stdin(repo):
     (repo / "src/app/cart.py").write_text(
         "def checkout_cart(items, coupon=None):\n    return total_price(items)\n"

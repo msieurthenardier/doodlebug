@@ -1,0 +1,109 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.2.0",
+  "key": {
+    "branch": "flight/02-usable-stored-changes"
+  },
+  "run": {
+    "id": "20261219t062210z-d6016cfe",
+    "url": null,
+    "label": null,
+    "selection": [
+      "tests/test_results.py",
+      "-k",
+      "ancestor or branch_name or origin_head or resolve_target or base_of or target_source"
+    ]
+  },
+  "commit": "a423751a739d4589427a9d0619ca8c1acd75c97f",
+  "tree": "6d5fcac4383e6c0e46ca2e0aa99131086f265c33",
+  "target": null,
+  "base": null,
+  "created": "2026-12-19T06:22:10Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 15,
+        "passed": 14,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "701350f004ec952ec283bca81bb55fddc91804e50a5e1fc679498b8eae958ce4",
+        "ids": [
+          "tests/test_results.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_results.py"
+        ]
+      },
+      "fingerprint": "a0ff0d990d848738dd3920efd4366ab418cee91e",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_results.py",
+      "class": null,
+      "case": "test_base_of_takes_the_nearer_of_the_remote_and_local_bases",
+      "file": "tests/test_results.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.189,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": false
+    }
+  ],
+  "state": {
+    "fingerprint": "a0ff0d990d848738dd3920efd4366ab418cee91e",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": "8f8aeb07aaa6e7906096ffa49a57a07ffdc58dd3fbf095772171ff2d539fcf08",
+    "bytes": 65041,
+    "files": 22,
+    "withheld": 0,
+    "cut": 1,
+    "against": "head",
+    "fingerprint": "a0ff0d990d848738dd3920efd4366ab418cee91e",
+    "fill": "tiers-shares/1",
+    "manifest": "0452de375546e063695ec38d97fa8dbb22503a0a999cd2309e09898d26c679c5",
+    "truncated": 16,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "test": 0,
+      "source": 0,
+      "other": 0
+    }
+  }
+}

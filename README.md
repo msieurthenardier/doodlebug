@@ -13,7 +13,7 @@ rod, and the result says where to dig first.
 
 ## Status
 
-Version 0.2.0. Mission 01 is complete: search, index and results records. Sortie 01 adds the MCP
+Version 0.3.0. Mission 01 is complete: search, index and results records. Sortie 01 adds the MCP
 server (`dbug mcp`) and the one-command tool install. Mission 02 Flight 1 records every test run
 (`dbug begin`, `doodlebug.record/2`, verified flakes in `dbug status`). Measurement runs on a separate asynchronous
 track; this README claims nothing about accuracy beyond what the Mission 01 debrief states. The
@@ -41,10 +41,10 @@ The one-command install is a uv tool, with semantic ranking on CPU torch and the
 
 ```bash
 uv tool install --torch-backend cpu \
-  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.2.0"
+  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.3.0"
 ```
 
-Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.2.0` in place of the https URL.
+Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.3.0` in place of the https URL.
 
 Each extra adds one thing. `semantic` adds semantic ranking (torch, transformers, numpy and
 friends); without it every query answers on keywords. `mcp` adds the MCP server for coding agents
@@ -150,12 +150,13 @@ dbug tag .doodlebug/results/pr-42-9001.json tests/e2e/test_cart.py --as flaky --
 
 A record also keeps the **state** the run tested (a fingerprint of the working tree, uncommitted
 and untracked files included, and whether it was dirty) and the **change** (a diff of that state
-against the merge base with `--target`, or against HEAD, at most 64 KB, stored as
-`<results dir>/changes/<sha256>.diff`, only for a run with a failure). `dbug begin --out-state FILE` captures both before the
+against the merge base with the target (`--target`, else `[results] target`, else the branch
+`origin/HEAD` points to), or against HEAD, at most 64 KB, stored as
+`<results dir>/changes/<sha256>.diff`, with its manifest `<sha256>.json` beside it listing every file of the change, only for a run with a failure; what one key stores is bounded, about 160 KB, and past that a change is recorded but not stored). `dbug begin --out-state FILE` captures both before the
 run, and `dbug record --state FILE` uses them, so a red-first test that is not committed yet maps
 and is marked `new`; without `--state` the state is captured when `record` runs, and a note says
 so. Capturing never writes into your `.git`. Nothing private goes into a stored diff: files with
-deny-listed names, over 64 KB, or matching a secret pattern are withheld whole, counted and never
+deny-listed names, over 1 MB, or matching a secret pattern are withheld whole, counted and never
 named; `[results] diff = false` stores none. See docs/interface.md.
 
 A record says which run is which: `run.label` (`dbug record --label TEXT`, else

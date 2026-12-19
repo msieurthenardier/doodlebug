@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from doodlebug import __version__, git, runstate
+from doodlebug import change as change_mod
 from doodlebug import config as config_mod
 from doodlebug.errors import (
     ConfigError,
@@ -59,6 +60,15 @@ NAME_CAP = 80  # one part of a file name
 MAX_RAN = 5000  # ids one attempt's `ran` lists (the rest are counted in `truncated`)
 MAX_RAN_TOTAL = 50000  # ids (ran and skipped) stored across one record's attempts
 TIERS = ("all", "expensive", "cheap")  # the `ran.tier` shorthands, in precedence order
+# Most ids one attempt's `ran.tier_except` names: the tests a run left out of a tier it nearly
+# ran whole. A count, not a ratio, so it bounds the record's bytes whatever the tier's size (100
+# is about 18% of a 564-file tier, and far above the 4-7 measured).
+MAX_EXCEPT = 100
+assert MAX_EXCEPT <= MAX_RAN
+
+# The paths a record's trace lists, in bytes (each path plus one) (DD10): about the first 15 of
+# sortie 31's 94 changed paths, which adds about 1.3 KB to a green record.
+MAX_TRACE = 1024
 
 MAX_LABEL = 64
 MAX_SELECTION = 32
@@ -120,12 +130,25 @@ class Run:
 
 
 @dataclass(frozen=True)
+class TierExcept:
+    """A near tier (version 2 ``ran``): the run was ``tier`` minus ``ids`` (sorted, unique)."""
+
+    tier: str
+    ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Ran:
     """Which test ids ran in one attempt (version 2). ``tier`` names the whole of a tier (then
     ``ids`` is empty); ``count`` and ``hash`` always describe the full sorted list. ``complete``
     is True when every file listed ran whole (nothing deselected or unselected), None when that
     is not known; ``partial`` lists the test ids with at least one case left out. Only a complete
-    attempt's ran ids count as passes in flake derivation."""
+    attempt's ran ids count as passes in flake derivation.
+
+    ``tier_except`` is the near form: the run was that tier minus those ids. Then ``tier`` is
+    None, ``ids`` is empty and ``truncated`` equals ``count``, which a 0.2.0 reader takes as
+    "this many ran, the names not kept". It is the last field because the others are positional
+    in older callers; it follows ``extra`` and is written after ``partial``."""
 
     tier: str | None
     count: int
@@ -136,6 +159,7 @@ class Ran:
     complete: bool | None = None
     partial: tuple[str, ...] = ()
     extra: Mapping[str, Any] = field(default_factory=dict)
+    tier_except: TierExcept | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +228,25 @@ class Change:
     withheld: int  # files kept out (a deny-listed name, over the size limit, or a secret)
     cut: int  # files dropped by the 64 KB cap
     against: str  # "base" | "head"
+    # Optional fields written from 0.3.0 on (None in a change 0.2.0 stored):
+    fingerprint: str | None = None  # the state the diff was taken from
+    fill: str | None = None  # names the fill rules that chose the kept content
+    manifest: str | None = None  # the hash of changes/<manifest>.json
+    truncated: int | None = None  # files kept as a truncated patch
+    withheld_by: Mapping[str, int] | None = None  # name, size, secret
+    withheld_kinds: Mapping[str, int] | None = None  # source, test, other
+    stored: str | None = None  # "over_budget": the key's budget kept the change out (DD9)
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Trace:
+    """A capped view of a change's manifest, for a record that stores no change (DD10)."""
+
+    paths: tuple[str, ...]  # in the fill order, capped at MAX_TRACE bytes
+    total: int  # the manifest's entries plus its `unlisted`
+    unlisted: int  # total - len(paths)
+    withheld: int  # files kept out of the change
     extra: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -223,6 +266,8 @@ class Record:
     version: int = 2  # the schema's major version this record is written as
     state: State | None = None  # version 2 only
     change: Change | None = None  # version 2 only
+    target_source: str | None = None  # "flag" | "config" | "inferred"; version 2, with a target
+    trace: Trace | None = None  # version 2; only when `change` stores no manifest
 
 
 @dataclass(frozen=True)
@@ -317,11 +362,7 @@ def _target_problem(target: object) -> str | None:
         return None
     if not _is_str(target) or not target:
         return "target must be a non-empty string or null"
-    if target.startswith("-"):
-        return "target must not start with `-`"
-    if any(c in target for c in "\n\r\0:^~") or ".." in target or _CONTROL.search(target):
-        return "target must be a branch name: no control characters, `..`, `:`, `^` or `~`"
-    return None
+    return git.branch_name_problem(target)
 
 
 def _created_problem(created: object) -> str | None:
@@ -383,16 +424,20 @@ def _safe_part(raw: str) -> str:
     return safe
 
 
-def file_name(key: Mapping[str, Any], run_id: str | int) -> str:
-    """``{key}-{run}.json``, each part made safe for any file system and made unique by a hash of
-    the raw value when it had to change."""
+def _key_part(key: Mapping[str, Any]) -> str:
     if "pr" in key:
         raw_key = f"pr-{key['pr']}"
     elif "commit" in key:
         raw_key = f"commit-{key['commit']}"
     else:
         raw_key = f"branch-{key['branch']}"
-    return f"{_safe_part(raw_key)}-{_safe_part(str(run_id))}.json"
+    return _safe_part(raw_key)
+
+
+def file_name(key: Mapping[str, Any], run_id: str | int) -> str:
+    """``{key}-{run}.json``, each part made safe for any file system and made unique by a hash of
+    the raw value when it had to change."""
+    return f"{_key_part(key)}-{_safe_part(str(run_id))}.json"
 
 
 # --- types to JSON and back -----------------------------------------------------------------
@@ -448,11 +493,21 @@ def _run_to_json(r: Run) -> dict:
     }
 
 
-_RAN_KEYS = ("tier", "count", "hash", "ids", "skipped", "truncated", "complete", "partial")
+_RAN_KEYS = (
+    "tier",
+    "count",
+    "hash",
+    "ids",
+    "skipped",
+    "truncated",
+    "complete",
+    "partial",
+    "tier_except",
+)
 
 
 def _ran_to_json(r: Ran) -> dict:
-    return {
+    out = {
         "tier": r.tier,
         "count": r.count,
         "hash": r.hash,
@@ -461,13 +516,22 @@ def _ran_to_json(r: Ran) -> dict:
         "truncated": r.truncated,
         "complete": r.complete,
         "partial": list(r.partial),
-        **_sorted_extra(r.extra),
     }
+    if r.tier_except is not None:
+        out["tier_except"] = {"tier": r.tier_except.tier, "ids": list(r.tier_except.ids)}
+    return {**out, **_sorted_extra(r.extra)}
+
+
+def _tier_except_from_json(raw: object) -> TierExcept:
+    raw = _obj(raw, "ran tier_except")
+    if _take(raw, ("tier", "ids"), "ran tier_except"):
+        raise RecordError("ran tier_except has an unknown key")
+    return TierExcept(raw["tier"], tuple(_list(raw["ids"], "ran tier_except ids")))
 
 
 def _ran_from_json(raw: object) -> Ran:
     raw = _obj(raw, "ran")
-    extra = _take(raw, _RAN_KEYS, "ran", optional=("complete", "partial"))
+    extra = _take(raw, _RAN_KEYS, "ran", optional=("complete", "partial", "tier_except"))
     return Ran(
         raw["tier"],
         raw["count"],
@@ -477,7 +541,8 @@ def _ran_from_json(raw: object) -> Ran:
         raw["truncated"],
         raw.get("complete"),
         tuple(_list(raw.get("partial", []), "ran partial")),
-        extra,
+        extra=extra,
+        tier_except=_tier_except_from_json(raw["tier_except"]) if "tier_except" in raw else None,
     )
 
 
@@ -623,17 +688,30 @@ _TOP_KEYS = (
     "commit",
     "tree",
     "target",
+    "target_source",
     "base",
     "created",
     "attempts",
     "tests",
     "state",
     "change",
+    "trace",
 )
 
 
+_TARGET_SOURCES = ("flag", "config", "inferred")
 _STATE_KEYS = ("fingerprint", "dirty", "captured", "changed_during_run", "record_fingerprint")
 _CHANGE_KEYS = ("hash", "bytes", "files", "withheld", "cut", "against")
+# written after the legacy keys, in this order, each only when not None
+_CHANGE_OPTIONAL = (
+    "fingerprint",
+    "fill",
+    "manifest",
+    "truncated",
+    "withheld_by",
+    "withheld_kinds",
+    "stored",
+)
 
 
 def state_to_json(s: State) -> dict:
@@ -643,6 +721,10 @@ def state_to_json(s: State) -> dict:
 
 def change_to_json(c: Change) -> dict:
     out = {k: getattr(c, k) for k in _CHANGE_KEYS}
+    for k in _CHANGE_OPTIONAL:
+        v = getattr(c, k)
+        if v is not None:
+            out[k] = dict(v) if isinstance(v, Mapping) else v
     return {**out, **_sorted_extra(c.extra)}
 
 
@@ -654,8 +736,33 @@ def _state_from_json(raw: object) -> State:
 
 def _change_from_json(raw: object) -> Change:
     raw = _obj(raw, "change")
-    extra = _take(raw, _CHANGE_KEYS, "change")
-    return Change(*(raw[k] for k in _CHANGE_KEYS), extra=extra)
+    extra = _take(raw, (*_CHANGE_KEYS, *_CHANGE_OPTIONAL), "change", optional=_CHANGE_OPTIONAL)
+    return Change(
+        *(raw[k] for k in _CHANGE_KEYS),
+        **{k: raw.get(k) for k in _CHANGE_OPTIONAL},
+        extra=extra,
+    )
+
+
+def _trace_to_json(t: Trace) -> dict:
+    return {
+        "paths": list(t.paths),
+        "total": t.total,
+        "unlisted": t.unlisted,
+        "withheld": t.withheld,
+        **_sorted_extra(t.extra),
+    }
+
+
+_TRACE_KEYS = ("paths", "total", "unlisted", "withheld")
+
+
+def _trace_from_json(raw: object) -> Trace:
+    raw = _obj(raw, "trace")
+    extra = _take(raw, _TRACE_KEYS, "trace")
+    return Trace(
+        tuple(_list(raw["paths"], "trace paths")), *(raw[k] for k in _TRACE_KEYS[1:]), extra=extra
+    )
 
 
 def to_json(rec: Record) -> dict:
@@ -663,6 +770,7 @@ def to_json(rec: Record) -> dict:
         {
             "state": state_to_json(rec.state) if rec.state else None,
             "change": change_to_json(rec.change) if rec.change else None,
+            **({"trace": _trace_to_json(rec.trace)} if rec.trace is not None else {}),
         }
         if rec.version >= 2
         else {}
@@ -675,6 +783,7 @@ def to_json(rec: Record) -> dict:
         "commit": rec.commit,
         "tree": rec.tree,
         "target": rec.target,
+        **({"target_source": rec.target_source} if rec.target_source is not None else {}),
         "base": rec.base,
         "created": rec.created,
         "attempts": [_attempt_to_json(a, rec.version) for a in rec.attempts],
@@ -698,11 +807,15 @@ def from_json(raw: object) -> Record:
         )
     if version not in RECORD_MAJORS:
         raise RecordError(f"unsupported record schema {schema!r}")
-    if version < 2 and ("state" in raw or "change" in raw):
+    if version < 2 and (
+        "state" in raw or "change" in raw or "target_source" in raw or "trace" in raw
+    ):
         raise RecordError(
             "the record has `state` or `change`, which a version 1 record cannot hold"
         )
-    extra = _take(raw, _TOP_KEYS, "the record", optional=("state", "change"))
+    extra = _take(
+        raw, _TOP_KEYS, "the record", optional=("state", "change", "target_source", "trace")
+    )
     run = _obj(raw["run"], "run")
     run_extra = _take(
         run, ("id", "url", "label", "selection"), "run", optional=("label", "selection")
@@ -725,6 +838,8 @@ def from_json(raw: object) -> Record:
         version,
         _state_from_json(raw["state"]) if raw.get("state") is not None else None,
         _change_from_json(raw["change"]) if raw.get("change") is not None else None,
+        raw.get("target_source"),
+        _trace_from_json(raw["trace"]) if raw.get("trace") is not None else None,
     )
     validate(rec)
     return rec
@@ -767,6 +882,26 @@ def _sorted_unique_ids(ids: object, where: str) -> None:
         raise RecordError(f"{where} must be sorted, with no duplicates")
 
 
+def _validate_tier_except(r: Ran, where: str) -> None:
+    """The near form: a tier minus a few ids. ``tier`` is null and ``truncated`` equals ``count``
+    (what a 0.2.0 reader needs), and the exceptions did not run, so none is skipped. One may be
+    partial: a file deselected whole never ran, and is listed as partial and left out alike."""
+    te = r.tier_except
+    if not isinstance(te, TierExcept):
+        raise RecordError(f"{where} `tier_except` must be an object")
+    if r.tier is not None:
+        raise RecordError(f"{where} has a `tier` and a `tier_except`")
+    if r.ids or r.truncated != r.count or r.count < 1:
+        raise RecordError(f"{where} `tier_except` needs no `ids` and `truncated` equal to `count`")
+    if not _is_str(te.tier) or te.tier not in TIERS:
+        raise RecordError(f"{where} `tier_except` has an unknown tier {te.tier!r}")
+    _sorted_unique_ids(te.ids, f"{where} tier_except ids")
+    if not 1 <= len(te.ids) <= MAX_EXCEPT:
+        raise RecordError(f"{where} `tier_except` names 1 to {MAX_EXCEPT} ids")
+    if set(te.ids) & set(r.skipped):
+        raise RecordError(f"{where} `tier_except` names an id that is also skipped")
+
+
 def _validate_ran(r: object, where: str) -> int:
     """Raise RecordError for a bad ``ran``; return the ids it stores."""
     if not isinstance(r, Ran):
@@ -785,7 +920,9 @@ def _validate_ran(r: object, where: str) -> int:
         raise RecordError(f"{where} `complete` must be true, false or null")
     if len(r.ids) > MAX_RAN or len(r.skipped) > MAX_RAN or len(r.partial) > MAX_RAN:
         raise RecordError(f"{where} lists more than {MAX_RAN} ids")
-    if r.tier is not None:
+    if r.tier_except is not None:
+        _validate_tier_except(r, where)
+    elif r.tier is not None:
         if r.ids or r.truncated:
             raise RecordError(f"{where} names a tier, so `ids` must be empty and not truncated")
     elif r.count < len(r.ids) or r.truncated != r.count - len(r.ids):
@@ -812,6 +949,27 @@ def _validate_state(s: object) -> None:
         raise RecordError("state `record_fingerprint` is set exactly when `changed_during_run` is")
 
 
+def _validate_trace(t: object) -> None:
+    """Structural only: privacy is enforced when a trace is written, not on read, so a tightened
+    deny list never makes a committed record unreadable."""
+    if not isinstance(t, Trace):
+        raise RecordError("trace must be an object")
+    if not isinstance(t.paths, tuple) or not all(_is_str(p) and p for p in t.paths):
+        raise RecordError("trace paths must be non-empty strings")
+    if any(len(p) > CAP_TEXT for p in t.paths):
+        raise RecordError(f"a trace path is longer than {CAP_TEXT} characters")
+    if len(set(t.paths)) != len(t.paths):
+        raise RecordError("trace paths must be unique")
+    if sum(len(p.encode("utf-8", "replace")) + 1 for p in t.paths) > MAX_TRACE:
+        raise RecordError(f"trace paths are more than {MAX_TRACE} bytes")
+    for what in ("total", "unlisted", "withheld"):
+        v = getattr(t, what)
+        if not (_is_int(v) and v >= 0):
+            raise RecordError(f"trace `{what}` must be an integer of 0 or more")
+    if t.unlisted != t.total - len(t.paths):
+        raise RecordError("trace `unlisted` must be `total` less the listed paths")
+
+
 def _validate_change(c: object) -> None:
     if not isinstance(c, Change):
         raise RecordError("change must be an object")
@@ -827,6 +985,63 @@ def _validate_change(c: object) -> None:
         raise RecordError("a change with no hash has no bytes or files")
     if c.against not in AGAINST:
         raise RecordError(f"change has an unknown `against` {c.against!r}")
+    _validate_change_fields(c)
+
+
+def _validate_change_fields(c: Change) -> None:
+    """The optional fields of a 0.3.0 change: the four counts and the fingerprint are all present
+    or all absent, and the manifest and fill are present exactly when they are and a diff is."""
+    group = (c.truncated, c.withheld_by, c.withheld_kinds, c.fingerprint)
+    present = [v is not None for v in group]
+    if c.stored is not None:
+        if c.stored != "over_budget":
+            raise RecordError("change `stored` must be null or 'over_budget'")
+        if not all(present):
+            raise RecordError("a change with `stored` needs `truncated` and the other fields")
+        if (
+            c.hash is not None
+            or c.manifest is not None
+            or c.fill is not None
+            or c.bytes
+            or c.files
+            or c.truncated
+            or c.cut < 1
+        ):
+            raise RecordError(
+                "a change that is `over_budget` has no hash, manifest, fill, bytes, files or "
+                "truncated files, and cuts at least one file"
+            )
+    if any(present) and not all(present):
+        raise RecordError(
+            "change `truncated`, `withheld_by`, `withheld_kinds` and `fingerprint` "
+            "are all present or all absent"
+        )
+    if not all(present):
+        if c.fill is not None or c.manifest is not None:
+            raise RecordError("change `fill` and `manifest` need `truncated` and the other fields")
+        return
+    if not (_is_int(c.truncated) and 0 <= c.truncated <= c.files):
+        raise RecordError("change `truncated` must be an integer from 0 to `files`")
+    for what, v, keys in (
+        ("withheld_by", c.withheld_by, ("name", "size", "secret")),
+        ("withheld_kinds", c.withheld_kinds, ("source", "test", "other")),
+    ):
+        if not (isinstance(v, Mapping) and set(v) == set(keys)):
+            raise RecordError(f"change `{what}` must have exactly the keys {', '.join(keys)}")
+        if not all(_is_int(n) and n >= 0 for n in v.values()):
+            raise RecordError(f"change `{what}` values must be integers of 0 or more")
+        if sum(v.values()) != c.withheld:
+            raise RecordError(f"change `{what}` must sum to `withheld`")
+    if not (_is_str(c.fingerprint) and _HEX_ID.fullmatch(c.fingerprint)):
+        raise RecordError("change `fingerprint` must be 40 or 64 lowercase hex characters")
+    if c.hash is None:
+        if c.fill is not None or c.manifest is not None:
+            raise RecordError("a change with no hash has no `fill` or `manifest`")
+        return
+    if c.fill != change_mod.FILL:
+        raise RecordError(f"change `fill` must be {change_mod.FILL!r}")
+    if not (_is_str(c.manifest) and _HEX_SHA256.fullmatch(c.manifest)):
+        raise RecordError("change `manifest` must be 64 lowercase hex characters")
 
 
 def _validate_entry(e: Entry, attempts: set[int], version: int = 2) -> None:
@@ -899,15 +1114,26 @@ def validate(rec: Record) -> None:
     _hex_or_none(rec.base, "base")
     if msg := _target_problem(rec.target):
         raise RecordError(msg)
+    if rec.target_source is not None:
+        if rec.version < 2:
+            raise RecordError("a version 1 record cannot hold `target_source`")
+        if rec.target_source not in _TARGET_SOURCES:
+            raise RecordError("target_source must be one of flag, config or inferred")
+        if rec.target is None:
+            raise RecordError("target_source is set without a target")
     if msg := _created_problem(rec.created):
         raise RecordError(msg)
-    for what, v in (("state", rec.state), ("change", rec.change)):
+    for what, v in (("state", rec.state), ("change", rec.change), ("trace", rec.trace)):
         if v is not None and rec.version < 2:
             raise RecordError(f"a version 1 record cannot hold `{what}`")
     if rec.state is not None:
         _validate_state(rec.state)
     if rec.change is not None:
         _validate_change(rec.change)
+    if rec.trace is not None:
+        _validate_trace(rec.trace)
+        if rec.change is not None and rec.change.manifest is not None:
+            raise RecordError("a record with a stored manifest holds no trace")
     if len(rec.attempts) > MAX_ATTEMPTS:
         raise RecordError(f"a record holds at most {MAX_ATTEMPTS} attempts")
     if len(rec.tests) > MAX_ENTRIES:
@@ -1084,6 +1310,7 @@ def new_record(
     created: str | None = None,
     now: Callable[[], datetime] | None = None,
     version: int = 2,
+    target_source: str | None = None,
 ) -> Record:
     """A record with no attempts. Bad values are a UsageError."""
     key = parse_key(key) if isinstance(key, str) else dict(key)
@@ -1104,6 +1331,10 @@ def new_record(
     for msg in (_url_problem(url), _target_problem(target), _created_problem(created)):
         if msg:
             raise UsageError(msg)
+    if target_source is not None and (
+        target_source not in _TARGET_SOURCES or target is None or version < 2
+    ):
+        raise UsageError("target_source must be flag, config or inferred, with a target")
     return Record(
         created_by=f"doodlebug {__version__}",
         key=key,
@@ -1114,6 +1345,7 @@ def new_record(
         base=base,
         created=created,
         version=version,
+        target_source=target_source,
     )
 
 
@@ -1399,7 +1631,7 @@ def add_attempt(
         notes.append(
             f"{dropped} result(s) were dropped: at most {MAX_RESULTS} per test per attempt"
         )
-    if ran is not None and ran.truncated:
+    if ran is not None and ran.truncated and ran.tier_except is None:
         notes.append(
             f"{ran.truncated} test id(s) were not listed in `ran`: a record lists at most "
             f"{MAX_RAN} per attempt and {MAX_RAN_TOTAL} in all (the count and hash cover all)"
@@ -1425,19 +1657,35 @@ def _build_ran(
     ids = sorted(ran_results)
     skipped = [i for i in ids if all(r == "skipped" for r in ran_results[i])]
     tier = None
+    near: list[str] | None = None  # the near tier's name first, then its exceptions
+    near_tier = None
     if ids:
         tiers = universe() if callable(universe) else universe
         if tiers:
-            tier = next((t for t in TIERS if t in tiers and frozenset(ids) == tiers[t]), None)
-    used = sum(
-        len(a.ran.ids) + len(a.ran.skipped) + len(a.ran.partial)
-        for a in rec.attempts
-        if a.ran is not None
-    )
+            have = frozenset(ids)
+            tier = next((t for t in TIERS if t in tiers and have == tiers[t]), None)
+            if tier is None:
+                # fewest exceptions win, ties in TIERS order (min keeps the first)
+                fits = [
+                    (len(tiers[t] - have), t)
+                    for t in TIERS
+                    if t in tiers
+                    and have <= tiers[t]
+                    and len(tiers[t] - have) <= MAX_EXCEPT
+                    and len(tiers[t] - have) < len(have)  # else the list is no larger
+                ]
+                if fits:
+                    near_tier = min(fits, key=lambda f: f[0])[1]
+                    near = sorted(tiers[near_tier] - have)
+    used = sum(_ran_ids(a.ran) for a in rec.attempts if a.ran is not None)
     room = max(0, MAX_RAN_TOTAL - used)
-    kept = [] if tier else ids[: min(MAX_RAN, room)]
-    keep_skipped = skipped[: min(MAX_RAN, max(0, room - len(kept)))]
-    keep_partial = partial[: min(MAX_RAN, max(0, room - len(kept) - len(keep_skipped)))]
+    if near is not None and len(near) > room:
+        near = near_tier = None  # the exceptions do not fit: the list form
+    # the room order is the exceptions, then the ids, then skipped, then partial
+    spare = room - (len(near) if near is not None else 0)
+    kept = [] if (tier or near is not None) else ids[: min(MAX_RAN, room)]
+    keep_skipped = skipped[: min(MAX_RAN, max(0, spare - len(kept)))]
+    keep_partial = partial[: min(MAX_RAN, max(0, spare - len(kept) - len(keep_skipped)))]
     if len(keep_partial) < len(partial):
         complete = None  # a cut partial list cannot vouch for the files it left out
     return Ran(
@@ -1449,7 +1697,15 @@ def _build_ran(
         truncated=0 if tier else len(ids) - len(kept),
         complete=complete,
         partial=tuple(keep_partial),
+        tier_except=None if near is None else TierExcept(near_tier, tuple(near)),
     )
+
+
+def _ran_ids(ran: Ran) -> int:
+    """The ids a ``ran`` stores toward the writer's and the reader's budget (the exceptions of
+    a near tier count, though validation leaves them to ``MAX_EXCEPT``)."""
+    te = len(ran.tier_except.ids) if ran.tier_except is not None else 0
+    return len(ran.ids) + len(ran.skipped) + len(ran.partial) + te
 
 
 def _noop(rec: Record, attempt: Attempt) -> AttemptResult:
@@ -1507,10 +1763,6 @@ def _resolve(repo: git.Repo, rev: str, what: str) -> str:
         ) from None
 
 
-def _base_of(repo: git.Repo, commit: str, target: str | None, notes: list[str]) -> str | None:
-    return runstate.base_of(repo, commit, target, notes)
-
-
 def rel_in_repo(repo: git.Repo, directory: Path) -> str | None:
     """The results directory relative to the working tree's root, or None when it lies outside."""
     if repo.bare:
@@ -1543,31 +1795,50 @@ def capture_state(
     artifacts: Sequence[str] = (),
 ) -> runstate.RunState:
     """The state to record when none was captured before the run: the working tree when
-    ``commit_id`` is HEAD, else the commit's own tree (no working tree, as in CI)."""
+    ``commit_id`` is HEAD, else the commit's own tree (no working tree, as in CI). ``target`` is
+    the explicit one (``--target``); with none, ``resolve_target`` takes the config's, else
+    ``origin/HEAD``'s."""
     rel = rel_in_repo(repo, directory)
     try:
-        if not repo.bare and commit_id == head_or_none(repo):
-            return runstate.capture(
-                repo,
-                config,
-                results_rel=rel,
-                target=target,
-                diff=config.results_diff,
-                now=now,
-                artifacts=artifacts,
-            )
-        return runstate.for_commit(
-            repo,
-            config,
-            commit_id,
-            target=target,
-            diff=config.results_diff,
-            now=now,
-            results_rel=rel,
-            artifacts=artifacts,
-        )
+        target, source, note = runstate.resolve_target(repo, config, target)
+        state = _capture_resolved(repo, config, commit_id, rel, target, source, now, artifacts)
     except GitError as exc:
         raise RecordError(f"cannot capture the tested state: {exc}") from None
+    return replace(state, notes=(*state.notes, note)) if note else state
+
+
+def _capture_resolved(
+    repo: git.Repo,
+    config: config_mod.Config,
+    commit_id: str,
+    rel: str | None,
+    target: str | None,
+    source: str | None,
+    now: Callable[[], datetime] | None,
+    artifacts: Sequence[str],
+) -> runstate.RunState:
+    if not repo.bare and commit_id == head_or_none(repo):
+        return runstate.capture(
+            repo,
+            config,
+            results_rel=rel,
+            target=target,
+            target_source=source,
+            diff=config.results_diff,
+            now=now,
+            artifacts=artifacts,
+        )
+    return runstate.for_commit(
+        repo,
+        config,
+        commit_id,
+        target=target,
+        target_source=source,
+        diff=config.results_diff,
+        now=now,
+        results_rel=rel,
+        artifacts=artifacts,
+    )
 
 
 def record_run(
@@ -1626,8 +1897,12 @@ def record_run(
         if state.commit is None:
             raise RecordError("the repository has no commits: there is nothing to record against")
         commit_id = state.commit
-        if target is None:
-            target = state.target
+        if target is None or target == state.target:
+            target, target_source = state.target, state.target_source
+        else:
+            target_source = "flag"  # a library call: the CLI refuses such a state first
+    else:
+        target_source = None
     if key is None:
         commit_id = commit_id or _resolve(repo, commit, "commit")
         branch = git.current_branch(repo)
@@ -1675,6 +1950,7 @@ def record_run(
             now=now,
             artifacts=artifacts,
         )
+        target, target_source = state.target, state.target_source
 
     if existing is None:
         try:
@@ -1691,6 +1967,7 @@ def record_run(
             commit=commit_id,
             tree=tree,
             target=target,
+            target_source=target_source,
             base=state.base,
             created=created,
             now=now,
@@ -1734,6 +2011,7 @@ def record_run(
         write_it = False
         out_notes.append("no test cases in the input")
     final = result.record
+    trace_now = False  # this attempt sets the record's change, so its trace follows the state
     if write_it and rec.version >= 2:
         changed, rec_fp = False, None
         if state.captured == "begin":
@@ -1760,8 +2038,10 @@ def record_run(
                 state=State(state.fingerprint, state.dirty, state.captured, changed, rec_fp),
                 change=_change_of(state) if config.results_diff and failing_run else None,
             )
+            trace_now = config.results_diff
         elif failing_run and final.change is None and config.results_diff:
             final = replace(final, change=_change_of(state))
+            trace_now = True
     if write_it:
         directory.mkdir(parents=True, exist_ok=True)
         if out is None:
@@ -1771,7 +2051,9 @@ def record_run(
             and final.change is not None
             and final.change.hash is not None
         ):
-            runstate.store_change(directory, state)
+            final = _store_or_leave(directory, final, state, out_notes)
+        if trace_now:
+            final = replace(final, trace=_trace_of(final, state, out_notes))
         write(final, path)
     shown = final if write_it or existing else None
     return {
@@ -1787,15 +2069,154 @@ def record_run(
     }
 
 
+def _stat_size(path: Path) -> int | None:
+    """The size of a regular file (a link, directory or missing file is None)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
+def _key_change_bytes(directory: Path | str, key: Mapping[str, Any]) -> tuple[int, bool, bool]:
+    """``(used, has_stored, partial)`` for ``key`` in ``directory``: the bytes of the distinct
+    diffs and manifests its records name (a missing file counts 0), whether some record names a
+    diff, and whether reading stopped at a limit. Records match on their ``key`` field; the file
+    name only prefilters (``foo`` is a prefix of ``foo-bar``)."""
+    scan = _Scan()
+    want = dict(key)
+    diffs: set[str] = set()
+    mans: set[str] = set()
+    has_stored = False
+    for _, rec in _read_records(directory, scan, MAX_FILES, MAX_READ, _key_part(key) + "-"):
+        c = rec.change
+        if c is None or dict(rec.key) != want:
+            continue
+        if c.hash:
+            has_stored = True
+            diffs.add(c.hash)
+        if c.manifest:
+            mans.add(c.manifest)
+    base = Path(directory) / "changes"
+    used = sum(_stat_size(base / f"{h}.diff") or 0 for h in diffs)
+    used += sum(_stat_size(base / f"{h}.json") or 0 for h in mans)
+    return used, has_stored, scan.partial
+
+
+def _decide_storage(*, repeat: bool, has_stored: bool, used: int, size: int, partial: bool) -> bool:
+    """Whether a new change is stored (DD9): a repeat always (it costs nothing), the key's first
+    one, any when the key's usage could not be fully counted, and one that fits the budget."""
+    if repeat or not has_stored or partial:
+        return True
+    return used + size <= KEY_CHANGE_BUDGET
+
+
+def _store_or_leave(
+    directory: Path, final: Record, state: runstate.RunState, notes: list[str]
+) -> Record:
+    """Store the change under the key's budget, or return the record with the over-budget shape."""
+    assert final.change is not None and state.diff_hash and state.manifest_hash
+    changes = directory / "changes"
+    repeat = (
+        _stat_size(changes / f"{state.diff_hash}.diff") is not None
+        and _stat_size(changes / f"{state.manifest_hash}.json") is not None
+    )
+    used, has_stored, partial = (0, False, False)
+    if not repeat:
+        used, has_stored, partial = _key_change_bytes(directory, final.key)
+    size = state.bytes + len((state.manifest or "").encode("ascii"))
+    if _decide_storage(repeat=repeat, has_stored=has_stored, used=used, size=size, partial=partial):
+        if partial and not repeat and has_stored:
+            notes.append("the key's stored changes could not be fully counted: reading stopped")
+        runstate.store_change(directory, state)
+        return final
+    name = ", ".join(f"{k}={v}" for k, v in final.key.items())
+    notes.append(
+        f"the change was not stored: key {name} already stores {used // 1024} KB of its "
+        f"{KEY_CHANGE_BUDGET // 1024} KB budget"
+    )
+    return replace(final, change=_over_budget(state))
+
+
+def build_trace(manifest_text: str, withheld: int, *, diff_hash: str | None = None) -> Trace | None:
+    """A capped view of a manifest (DD10), or None when it cannot be read. The manifest is parsed
+    strictly with ``runstate.path_ok``, so a state that was never checked cannot put a path that
+    fails it into a record. ``diff_hash`` is the diff the manifest must name (default: the one it
+    names itself)."""
+    data = manifest_text.encode("ascii", "replace")
+    try:
+        if diff_hash is None:
+            raw = json.loads(manifest_text)
+            diff_hash = raw.get("diff") if isinstance(raw, dict) else None
+        m = change_mod.parse_manifest(data, diff_hash, runstate.path_ok)
+    except (change_mod.ManifestError, ValueError, RecursionError):
+        return None
+    ordered = sorted(m.entries, key=lambda e: (change_mod.tier_of(e.kind, e.recency), e.path))
+    paths: list[str] = []
+    used = 0
+    for e in ordered:
+        cost = len(e.path.encode("utf-8")) + 1
+        if used + cost > MAX_TRACE:
+            break
+        used += cost
+        paths.append(e.path)
+    total = len(m.entries) + m.unlisted
+    return Trace(tuple(paths), total, total - len(paths), withheld)
+
+
+def _trace_of(final: Record, state: runstate.RunState, notes: list[str]) -> Trace | None:
+    """The trace a record gets from this state (DD10): none when its change stores a manifest or
+    the state has none, else the manifest's capped view."""
+    if (final.change is not None and final.change.manifest is not None) or state.manifest is None:
+        return None
+    trace = build_trace(state.manifest, state.withheld, diff_hash=state.diff_hash)
+    if trace is None:
+        notes.append("no trace: the manifest could not be read")
+    return trace
+
+
+def _over_budget(state: runstate.RunState) -> Change:
+    return Change(
+        None,
+        0,
+        0,
+        state.withheld,
+        state.files + state.cut,
+        state.against,
+        fingerprint=state.fingerprint,
+        truncated=0,
+        withheld_by=dict(state.withheld_by),
+        withheld_kinds=dict(state.withheld_kinds),
+        stored="over_budget",
+    )
+
+
 def _change_of(state: runstate.RunState) -> Change:
     return Change(
-        state.diff_hash, state.bytes, state.files, state.withheld, state.cut, state.against
+        state.diff_hash,
+        state.bytes,
+        state.files,
+        state.withheld,
+        state.cut,
+        state.against,
+        fingerprint=state.fingerprint,
+        fill=state.fill if state.diff_hash is not None else None,
+        manifest=state.manifest_hash if state.diff_hash is not None else None,
+        truncated=state.truncated,
+        withheld_by=dict(state.withheld_by),
+        withheld_kinds=dict(state.withheld_kinds),
     )
 
 
 # --- reading a directory, flakes and the summary --------------------------------------------
 MAX_FILES = 5000  # record files one status call reads
 MAX_READ = 256 * 1024 * 1024  # bytes one status call reads in all
+# What one key stores in `changes/` (DD9, in the flight's design): the first change always, then a
+# change only while the key's distinct diffs and manifests stay within this. Soft: nothing locks,
+# so racing recorders can overshoot. A module default, not a config key (a new `[results]` key
+# would break 0.2.0, DD7).
+KEY_CHANGE_BUDGET = 160 * 1024
+MAX_OVER_KEYS = 20  # over-budget keys status names
 
 
 @dataclass(frozen=True)
@@ -1845,13 +2266,17 @@ def _read_regular(path: str, limit: int) -> bytes | None:
 
 
 def _read_records(
-    directory: Path | str, scan: _Scan, max_files: int, max_bytes: int
+    directory: Path | str, scan: _Scan, max_files: int, max_bytes: int, prefix: str = ""
 ) -> Iterable[tuple[str, Record]]:
-    """Valid records directly in ``directory`` (``*.json``), newest name first; anything else is
-    counted in ``scan``. Never raises on a file's content."""
+    """Valid records directly in ``directory`` (``*.json``, with a name starting with ``prefix``;
+    the limits apply after that), newest name first; anything else is counted in ``scan``. Never
+    raises on a file's content."""
     try:
         with os.scandir(directory) as it:
-            names = sorted((e.name for e in it if e.name.endswith(".json")), reverse=True)
+            names = sorted(
+                (e.name for e in it if e.name.endswith(".json") and e.name.startswith(prefix)),
+                reverse=True,
+            )
     except OSError as exc:
         scan.skip(f"the directory could not be listed ({exc.strerror or 'error'})")
         return
@@ -1921,6 +2346,11 @@ class _Facts:
         self.across: set[str] = set()
         self.failing: list[tuple] = []  # (id, tag, new, states) per failing entry
         self.hashes: set[str] = set()
+        self.manifests: dict[str, str] = {}  # manifest hash -> the diff hash it names
+        self.withheld: dict[tuple[str, str], tuple[Mapping[str, int], Mapping[str, int]]] = {}
+        self.withheld_unknown = 0  # withheld files of changes without the counts, per record
+        self.over_budget = 0  # records whose change the key's budget kept out
+        self.over_keys: set[str] = set()  # their keys, as canonical JSON
 
     def add(self, rec: Record, name: str) -> None:
         self.records += 1
@@ -1964,34 +2394,49 @@ class _Facts:
             ran = a.ran if v2 else None
             room = max(0, MAX_RAN_TOTAL - used)
             if ran is not None:
-                used += len(ran.ids) + len(ran.skipped) + len(ran.partial)
+                used += _ran_ids(ran)
             if not eligible(a.n):
                 continue
             fails, passes = per.get(a.n, (set(), set()))
             st = state(a.n)
             got = set(passes)
+            te = ran.tier_except if ran is not None else None
             if (
                 ran is not None
                 and ran.complete is True
-                and not ran.truncated
+                # a near tier's `truncated` exists only for 0.2.0, so it is exempt from this gate
+                and (not ran.truncated or te is not None)
                 and not (a.counts.truncated or 0)
             ):
                 got |= set(ran.ids) - set(ran.skipped) - set(ran.partial)
-                if ran.tier:
-                    cut = len(ran.skipped) >= min(MAX_RAN, room)
+                if ran.tier or te is not None:
+                    # `skipped` was cut to the room the exceptions left (as `_build_ran` did)
+                    left = room - (len(te.ids) if te is not None else 0)
+                    cut = len(ran.skipped) >= min(MAX_RAN, max(0, left))
+                    out = frozenset(ran.skipped) | frozenset(ran.partial)
+                    if te is not None:
+                        out |= frozenset(te.ids)
                     self.tiers.setdefault(st, []).append(
-                        (
-                            ran.tier,
-                            frozenset(ran.skipped) | frozenset(ran.partial),
-                            cut,
-                            frozenset(fails),
-                        )
+                        (te.tier if te is not None else ran.tier, out, cut, frozenset(fails))
                     )
             self.fails.setdefault(st, set()).update(fails)
             self.passes.setdefault(st, set()).update(sys.intern(i) for i in got - fails)
         h = rec.change.hash if rec.change is not None else None
         if h:
             self.hashes.add(h)
+        c = rec.change
+        if c is not None:
+            if c.stored == "over_budget":
+                self.over_budget += 1
+                self.over_keys.add(json.dumps(dict(rec.key), sort_keys=True, separators=(",", ":")))
+            if c.manifest and h:
+                self.manifests[c.manifest] = h
+            if c.withheld_by is not None and c.withheld_kinds is not None and c.fingerprint:
+                self.withheld.setdefault(
+                    (c.fingerprint, c.against), (c.withheld_by, c.withheld_kinds)
+                )
+            elif c.withheld_by is None:
+                self.withheld_unknown += c.withheld
 
     def finish(self) -> dict[str, FlakeEvidence]:
         for st, ids in self.fails.items():
@@ -2013,6 +2458,10 @@ class _Facts:
         if len(flags) != 1 or None in flags:
             return False
         (expensive,) = flags
+        # `skipped` here also holds a near tier's exceptions: an id the run left out never passes.
+        # The universe is not consulted, so a test added after the run (and absent from both the
+        # exceptions and the tier) counts as covered, exactly as with an exact tier. The real
+        # guard is the fingerprint: within one tested state the test set cannot differ.
         for tier, skipped, cut, failing in self.tiers.get(st, ()):
             if i in skipped or cut or i in failing:
                 continue
@@ -2028,7 +2477,8 @@ def derive_flakes(records: Iterable[Record]) -> dict[str, FlakeEvidence]:
     - one attempt failed it and another passed it on the same stored, non-None fingerprint, with
       neither attempt's tree changed during its run. A pass is a ``passed`` result with no failing
       result for the id in that attempt, or the id ran in that attempt (listed in ``ran.ids`` and
-      not in ``ran.skipped``, or covered by a ``ran.tier`` when its expensive flag is known) with
+      not in ``ran.skipped``, or covered by a ``ran.tier`` (or by a ``ran.tier_except``'s tier,
+      minus its exceptions) when its expensive flag is known) with
       no failing result for it, but only when the attempt says ``ran.complete`` is true, the id is
       not in ``ran.partial`` and the attempt lost no ids to truncation.
 
@@ -2074,7 +2524,18 @@ def empty_summary(shown: str, notes: Sequence[str] = ()) -> dict:
         "failures": dict.fromkeys(TAGS, 0),
         "usable": {"total": 0, "new": 0, "existing": 0, "unknown": 0, "distinct_tests": 0},
         "verified_flakes": 0,
-        "changes": {"files": 0, "bytes": 0, "missing": 0, "corrupt": 0, "unreferenced": 0},
+        "changes": {
+            "files": 0,
+            "bytes": 0,
+            "missing": 0,
+            "corrupt": 0,
+            "unreferenced": 0,
+            "manifests": {"files": 0, "bytes": 0, "missing": 0, "corrupt": 0, "unreferenced": 0},
+            "withheld_by": {"name": 0, "size": 0, "secret": 0},
+            "withheld_kinds": {"source": 0, "test": 0, "other": 0},
+            "withheld_unknown": 0,
+            "over_budget": {"records": 0, "keys": [], "more": 0},
+        },
         "files": 0,
         "bytes": 0,
         "notes": sorted(notes),
@@ -2104,10 +2565,12 @@ def summarize(
     out["exists"] = True
     notes: list[str] = []
     top, problem = _dir_files(str(directory))
-    diffs, problem2 = _dir_files(str(directory / "changes"), ".diff")
+    stored, problem2 = _dir_files(str(directory / "changes"))
+    diffs = {n: v for n, v in stored.items() if n.endswith(".diff")}
+    mans = {n: v for n, v in stored.items() if n.endswith(".json")}
     notes.extend(p for p in (problem, problem2) if p)
-    out["files"] = len(top) + len(diffs)
-    out["bytes"] = sum(top.values()) + sum(diffs.values())
+    out["files"] = len(top) + len(diffs) + len(mans)
+    out["bytes"] = sum(top.values()) + sum(diffs.values()) + sum(mans.values())
     scan = _Scan()
     facts = _Facts()
     for name, rec in _read_records(directory, scan, max_files, max_bytes):
@@ -2152,6 +2615,37 @@ def summarize(
         ch["unreferenced"] = None
     else:
         ch["unreferenced"] = sum(1 for n in diffs if n[:-5] not in facts.hashes)
+    mn = ch["manifests"]
+    mn["files"] = len(mans)
+    mn["bytes"] = sum(mans.values())
+    checked = 0
+    for mh, dh in sorted(facts.manifests.items()):
+        if checked >= max_files:
+            break
+        checked += 1
+        if f"{mh}.json" not in mans:
+            mn[
+                "corrupt" if os.path.lexists(directory / "changes" / f"{mh}.json") else "missing"
+            ] += 1
+            continue
+        if runstate.read_manifest(directory, mh, dh)[1] is not None:
+            mn["corrupt"] += 1
+    if scan.skipped or checked < len(facts.manifests):
+        mn["unreferenced"] = None
+    else:
+        mn["unreferenced"] = sum(1 for n in mans if n[:-5] not in facts.manifests)
+    for by, kinds in facts.withheld.values():
+        for k in ch["withheld_by"]:
+            ch["withheld_by"][k] += by.get(k, 0)
+        for k in ch["withheld_kinds"]:
+            ch["withheld_kinds"][k] += kinds.get(k, 0)
+    ch["withheld_unknown"] = facts.withheld_unknown
+    keys = sorted(facts.over_keys)
+    ch["over_budget"] = {
+        "records": facts.over_budget,
+        "keys": [json.loads(k) for k in keys[:MAX_OVER_KEYS]],
+        "more": max(0, len(keys) - MAX_OVER_KEYS),
+    }
     out["notes"] = sorted({*notes, *scan.notes()})
     return out
 

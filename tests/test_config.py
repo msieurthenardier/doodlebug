@@ -59,6 +59,10 @@ def test_model_and_query_sections():
         ("version = 1\n[index]\nauto = true\nspeed = 1\n", "unknown key"),
         ("version = 1\n[results]\ndir = '../x'\n", r"\[results\] `dir`"),
         ("version = 1\n[results]\nfolder = 'x'\n", "unknown key"),
+        ("version = 1\n[results]\ntarget = 3\n", r"\[results\] `target`"),
+        ("version = 1\n[results]\ntarget = 'a:b'\n", r"\[results\] `target`"),
+        ("version = 1\n[results]\ntarget = ''\n", r"\[results\] `target`"),
+        (f"version = 1\n[results]\ntarget = '{'a' * 201}'\n", "200 characters"),
         *[
             (f'version = 1\n[model]\nrepo = "{r}"\nrevision = "{"a" * 40}"\n', "owner/name")
             for r in ("../x", "a/..", "o", "o/m/n", "-o/m")
@@ -135,3 +139,10 @@ def test_model_pin_honours_env_config_outside_a_repository(tmp_path, monkeypatch
     )
     monkeypatch.setenv("DOODLEBUG_CONFIG", str(cfg))
     assert engine.model_pin(plain, None) == ("x/y", pin)
+
+
+def test_results_target_is_read_validated_and_absent_by_default():
+    assert parse("version = 1\n").results_target is None
+    assert parse("version = 1\n[results]\ndir = 'x'\n").results_target is None
+    assert parse("version = 1\n[results]\ntarget = 'release/1'\n").results_target == "release/1"
+    assert parse(f"version = 1\n[results]\ntarget = '{'a' * 200}'\n").results_target == "a" * 200

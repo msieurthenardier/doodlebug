@@ -1,0 +1,96 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.2.0",
+  "key": {
+    "branch": "flight/02-usable-stored-changes"
+  },
+  "run": {
+    "id": "20261219t071257z-31d6bcf5",
+    "url": null,
+    "label": null,
+    "selection": [
+      "-m",
+      "not slow"
+    ]
+  },
+  "commit": "a423751a739d4589427a9d0619ca8c1acd75c97f",
+  "tree": "6d5fcac4383e6c0e46ca2e0aa99131086f265c33",
+  "target": null,
+  "base": null,
+  "created": "2026-12-19T07:12:57Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 846,
+        "passed": 846,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 19,
+        "hash": "531786a0389ef25f72c705c2679d90a73807ec1bc3b8e205248914efce1de68e",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_semantic.py"
+        ]
+      },
+      "fingerprint": "e1dfa872d1d94565c367db3e894e1111109a035b",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "e1dfa872d1d94565c367db3e894e1111109a035b",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/change.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/git.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/runstate.py",
+      "src/doodlebug/scaffold.py",
+      "tests/recording.py",
+      "tests/test_change.py",
+      "tests/test_config.py",
+      "tests/test_query.py",
+      "tests/test_recording.py",
+      "tests/test_results.py",
+      "tests/test_runstate.py",
+      "tests/test_summary.py",
+      "CLAUDE.md",
+      "README.md",
+      "docs/ci-recipe.md",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/01-fill-and-truncate.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/02-withhold-and-fill.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/03-state-file-v2.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/04-records-and-status.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/05-default-target.md"
+    ],
+    "total": 29,
+    "unlisted": 3,
+    "withheld": 0
+  }
+}

@@ -646,6 +646,54 @@ Leg 1 is in design.
 
   Legs 9, 11 and 12 are marked `completed` and committed. Leg 10 (the HAT) stays open for H5.
 
+- **PR #7 was merged by the owner** as `568bb0d`.
+  - **The 0.4.0 release:** annotated tag `v0.4.0` ("doodlebug 0.4.0: exclude paths and wider
+    context in stored changes"), pushed. `uv tool install --force` gives a receipt of
+    `rev=v0.4.0`, and `dbug --version` prints `doodlebug 0.4.0`.
+  - **The DD12 check with the installed 0.4.0** (the clone's config, picker env and argv):
+    exit 0, 4.5 s, empty stderr, `doodlebug.query/1`, `fused`, `without_vectors` 0, 261 tests.
+    The ranking is **identical** to the installed 0.3.0's.
+  - **Branches:** later artifacts go on the new `flight/02-debrief` branch from `main`, because
+    the flight PR has merged.
+  - **DD13's the-one PR** (`exclude = ["evals/**"]`) is being opened by a Developer from the
+    plain clone.
+
+- **DD13's the-one PR is open: #449** (`doodlebug/exclude-evals`, one commit, 2 files, +4 and
+  −2). The Flight Director checked it with `gh pr diff`:
+  - `doodlebug.toml`: "Needs doodlebug 0.4.0 or later.", and `exclude = ["evals/**"]` with its
+    comment;
+  - `CLAUDE.md`: "(doodlebug v0.4.0+)".
+  - **Checks with the installed 0.4.0:**
+    - the query: 261 tests, 2.8 s;
+    - `status`: `skipped_files` 0, nothing corrupt or missing, 41 tracked records plus the
+      untracked red-first one;
+    - `begin`: `against: base`, target `main` from config, and no config error.
+  - **Not merged;** the owner merges it. The clone is back on `scratch/red-first` with its HAT
+    files. The remote has only `main` and the PR branch.
+
+- **The-one's owner merged PR #449** as `6bb6e16b`. Verified on the-one's `main`:
+  `[results] target = "main"` and `exclude = ["evals/**"]`, "Needs doodlebug 0.4.0 or later",
+  and `CLAUDE.md` "(doodlebug v0.4.0+)". Its branch `doodlebug/exclude-evals` is still on the
+  remote; the owner may delete it.
+  - **Every build step of the flight is done.** Open: H5 of the HAT (a diff from real the-one
+    work) and the debrief.
+
+- **The owner waived HAT H5** ("Waive H5, debrief now"). The evidence is the four replays of
+  real the-one changes the owner accepted. The first real 0.4.0 stored diff from the-one's next
+  flight is a follow-up, proposed as a squawk at the debrief.
+  - The HAT leg is `completed`, every leg is `completed`, and the flight is **`landed`**
+    (`[COMPLETE:flight]`). The debrief resumes on `flight/02-debrief`.
+
+- **Debrief** (`flight-debrief.md`):
+  - **Crew interviews:** the Developer (with metrics: 872 tests, 69.5 s, N = 3 clean runs) and
+    the Architect.
+  - **The owner's answers:** keep the look at real output at the end of a flight, and release
+    again if needed. The friction was reading raw output, and long status messages.
+  - DD2's two wording errors were corrected in `flight.md`.
+  - Squawks 0009 (constants table), 0010 (runstate test time) and 0011 (`CLAUDE.md` paragraph)
+    were logged.
+  - **The flight is `completed`** (the owner confirmed).
+
 ---
 
 ## Reconnaissance Report

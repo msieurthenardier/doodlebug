@@ -1,0 +1,77 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.4.0",
+  "key": {
+    "branch": "flight/03-measure"
+  },
+  "run": {
+    "id": "20261220t153435z-0635ed5c",
+    "url": null,
+    "label": null,
+    "selection": [
+      "tests/test_summary.py",
+      "tests/test_results.py",
+      "-x"
+    ]
+  },
+  "commit": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "tree": "f1cb0e9bebedeaf083e4eba10753086dfdc607ca",
+  "target": "main",
+  "target_source": "config",
+  "base": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "created": "2026-12-20T15:34:35Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 338,
+        "passed": 338,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 2,
+        "hash": "529e69afff0fb76b879bf9932b58407ec95c2eb1d33ac6d9b30b648f7cf7cbe5",
+        "ids": [
+          "tests/test_results.py",
+          "tests/test_summary.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "b13afda76e9aea49508a1e9cceee93f059ea611b",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "b13afda76e9aea49508a1e9cceee93f059ea611b",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/results.py",
+      "missions/02-learn-from-test-runs/flights/03-measure/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/flight.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/01-cases.md"
+    ],
+    "total": 4,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

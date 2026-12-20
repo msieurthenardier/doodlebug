@@ -1,6 +1,6 @@
 # Flight: Measure
 
-**Status**: ready
+**Status**: in-flight
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -284,8 +284,8 @@ and no scripts:
   - every `commit` present.
 - [x] **doodlebug's `test-records/`:** 54 records and 15 failing records on 3 keys, 9 of them
   with a diff. The suite is one tier of about 25 files.
-- [ ] **The pinned model** is in the local cache, for the stock ranker. Check with
-  `dbug status`.
+- [x] **The pinned model** is in the local cache, for the stock ranker. `dbug status` gives
+  `model.usable: true` (2026-12-20).
 
 ### Pre-Flight Checklist
 - [x] Open questions resolved

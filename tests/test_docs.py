@@ -46,6 +46,7 @@ def test_the_interface_doc_has_the_results_sections():
         "### The record format",
         "### Compatibility",
         "### Where files live",
+        "### `dbug measure`",
     ):
         assert text.count(f"\n{heading}\n") == 1, heading
     compat = text.split("### Compatibility")[1].split("###")[0]

@@ -13,10 +13,11 @@ rod, and the result says where to dig first.
 
 ## Status
 
-Version 0.4.0. Mission 01 is complete: search, index and results records. Sortie 01 adds the MCP
-server (`dbug mcp`) and the one-command tool install. Mission 02 Flight 1 records every test run
-(`dbug begin`, `doodlebug.record/2`, verified flakes in `dbug status`). Measurement runs on a separate asynchronous
-track; this README claims nothing about accuracy beyond what the Mission 01 debrief states. The
+Version 0.5.0. Search, index and results records (`dbug begin`, `dbug record`, `doodlebug.record/2`,
+verified flakes in `dbug status`), the MCP server (`dbug mcp`) and the one-command tool install
+are in place, and `dbug measure` scores the search on a project's own recorded failures. A report
+says when its sample is too small to support a claim; this README claims nothing about accuracy
+beyond what such a report shows. The
 current design is in [docs/interface.md](docs/interface.md), and
 the thinking behind it is in [docs/working-notes.md](docs/working-notes.md).
 [docs/framing.md](docs/framing.md) is the original framing, kept for history.
@@ -41,10 +42,10 @@ The one-command install is a uv tool, with semantic ranking on CPU torch and the
 
 ```bash
 uv tool install --torch-backend cpu \
-  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.4.0"
+  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.5.0"
 ```
 
-Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.4.0` in place of the https URL.
+Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.5.0` in place of the https URL.
 
 Each extra adds one thing. `semantic` adds semantic ranking (torch, transformers, numpy and
 friends); without it every query answers on keywords. `mcp` adds the MCP server for coding agents
@@ -125,6 +126,9 @@ dbug init [--print]                         # write an annotated example doodleb
 dbug begin --out-state FILE                 # capture the tested state before a test run (see below)
 dbug record JUNIT... --key pr:N --run-id ID # record a CI run's failures as a results record (see below)
 dbug record JUNIT... --state FILE           # ... mapped at the state `dbug begin` captured
+dbug measure [--all] [--keyword-only] [--max-cases N]  # score the search on the records' failures (JSON; read-only)
+dbug measure --keyword-only                 # no model: only the keyword row (cheapest)
+dbug measure --html ../measure.html         # also write one page; a path inside the repository must be gitignored
 dbug tag RECORD TEST --as flaky --reason "retry passed"   # triage an entry in a record (see below)
 dbug model fetch                            # download the pinned model (needs the network)
 dbug index [--all] [--rev TREE-ISH]         # prewarm keyword entries and vectors (no time limit)

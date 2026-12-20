@@ -24,6 +24,7 @@ uv run dbug init --print                  # annotated example config (init write
 uv run dbug begin --out-state "$(mktemp)"     # capture the tested state before a run (a state file outside the repo)
 uv run dbug record junit.xml --key pr:1 --run-id 1   # a CI run's failures into a results record (JUnit XML); --state FILE uses begin's
 uv run dbug tag .doodlebug/results/F.json TEST --as flaky --reason "..."   # triage one (see docs/ci-recipe.md)
+uv run dbug measure [--keyword-only] [--html FILE]   # score the search on the records' failures (the stock row loads the model)
 uv run dbug model fetch                   # the pinned model into the Hugging Face cache (network)
 uv run dbug mcp                           # stdio MCP server: search_tests and index_status (the mcp extra)
 ```
@@ -49,10 +50,21 @@ name, so tests can patch them where they are defined.
 Results records (`doodlebug.record/2`, `src/doodlebug/results.py`) are written by `record_run`
 into `.doodlebug/results/` or `[results] dir`; the module never opens the cache, imports no
 engine or pipeline code and loads no model. It only reads git (`git.py`).
-`src/doodlebug/report.py` is the one place that joins the cache and the records: its `status` is
+`src/doodlebug/report.py` joins the cache and the records for `status` (`measure.py`, below, is the
+other such module): its `status` is
 `engine.status` plus the `results` section (`results.summarize`, read-only, bounded, recomputed on
 every call), and `cli.py` and `mcp_server.py` both call it so `dbug status` and `index_status` are
 identical. It may import `engine` and `results`; neither imports it, and it loads no model.
+`results.collect` (the bounded reader) and `results.usable` (the usable check) are shared by
+`summarize` and `doodlebug.measure`, so status and measure count usable entries identically.
+`src/doodlebug/measure.py` (`dbug measure`, `doodlebug.measure/1`) is the second module that joins
+the cache and the records: it ranks each recorded failure's labels with the stock and keyword
+searches at the case's own tree, and renders the report as one page (`render_html`, a pure
+function of the report). It imports only `discover`, `engine`, `git`, `keyword`, `results`,
+`versions`, `config` and `errors`, never `report`, `runstate`, `change` or `pipeline`, and only
+`cli.py` imports it. It writes only the per-user cache (through the engine's indexing); the
+`--html` page goes through `results.check_page_path` (never inside the measured repository
+unless a `.gitignore` rule covers it) and `results.write_page`.
 Each version 2 attempt stores the `fingerprint` of its tested state and `changed`; verified flakes
 (`results.derive_flakes`) group evidence by (id, attempt fingerprint), never across versions.
 `dbug record` and `dbug tag` never open the cache or load the model; `tag` needs no repository

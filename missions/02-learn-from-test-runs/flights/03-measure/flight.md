@@ -314,11 +314,11 @@ and no scripts:
   - **no golden files.**
 
 ### Checkpoints
-- [ ] The metric constants (DD5, DD7 and `MIN_KEYS`) are pinned by a test before any real data
+- [x] The metric constants (DD5, DD7 and `MIN_KEYS`) are pinned by a test before any real data
   is scored.
-- [ ] Measure's usable entries before deduplication equal `dbug status`'s `usable.total` on both
+- [x] Measure's usable entries before deduplication equal `dbug status`'s `usable.total` on both
   projects.
-- [ ] `dbug measure` runs on doodlebug's `test-records/` and on the-one's clone. The report's
+- [x] `dbug measure` runs on doodlebug's `test-records/` and on the-one's clone. The report's
   N, verdict, fused share, model loads and wall time are logged.
 - [x] The HAT: the owner reads the HTML report and judges it.
 
@@ -329,26 +329,26 @@ and no scripts:
   debrief, not a design change.
 
 ### Legs
-- [ ] `cases` (high risk):
+- [x] `cases` (high risk):
   - in `results.py`: the two-stage reader with the shared usable check, and the `results`
     wrappers for `read_change`, `read_manifest` and `path_ok`;
   - in `measure.py`: case building and deduplication across records, the change-to-state
     pairing by fingerprint, groups, and the tree choice;
   - entry parity with `dbug status`, tested.
-- [ ] `queries` (medium risk):
+- [x] `queries` (medium risk):
   - diff and paths queries, with test paths dropped (manifest `kind` first, `discover` at the
     tree as the fallback);
   - the 0.2.0 header fallback through `path_ok`, with a hostile-header test;
   - `no_query` reasons and coverage (DD8).
-- [ ] `metric` (medium risk): the pure metric, unrankable handling, the integer budget, the
+- [x] `metric` (medium risk): the pure metric, unrankable handling, the integer budget, the
   split, the key bootstrap with `MIN_KEYS`, and the verdict, all on hand-built cases. The
   constants are pinned.
-- [ ] `rank-and-report` (high risk):
+- [x] `rank-and-report` (high risk):
   - ranking tree by tree through `engine.index`/`engine.search`, with stock exclusion reasons;
   - the `doodlebug.measure/1` JSON with every per-case state, and `dbug measure`;
   - `versions.MEASURE_SCHEMA`;
   - real-data runs on both projects, logged.
-- [ ] `html-docs-release` (medium risk):
+- [x] `html-docs-release` (medium risk):
   - `--html` with the path refusal;
   - docs: `interface.md`, the README, and CLAUDE.md's layering and cache note;
   - version 0.5.0.

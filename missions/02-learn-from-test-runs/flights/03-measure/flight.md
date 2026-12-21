@@ -1,6 +1,6 @@
 # Flight: Measure
 
-**Status**: in-flight
+**Status**: landed
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -320,7 +320,7 @@ and no scripts:
   projects.
 - [ ] `dbug measure` runs on doodlebug's `test-records/` and on the-one's clone. The report's
   N, verdict, fused share, model loads and wall time are logged.
-- [ ] The HAT: the owner reads the HTML report and judges it.
+- [x] The HAT: the owner reads the HTML report and judges it.
 
 ### Adaptation Criteria
 - **If indexing or model loads make the stock run too slow** on the-one, log the cost, ship the
@@ -352,7 +352,7 @@ and no scripts:
   - `--html` with the path refusal;
   - docs: `interface.md`, the README, and CLAUDE.md's layering and cache note;
   - version 0.5.0.
-- [ ] `hat-measure-report` *(optional; the owner opted in)*: the owner reads each project's
+- [x] `hat-measure-report` *(optional; the owner opted in)*: the owner reads each project's
   rendered report. The expected verdict is "small" on both, so the HAT judges whether the page
   makes the data's state and the stock search's numbers clear.
 

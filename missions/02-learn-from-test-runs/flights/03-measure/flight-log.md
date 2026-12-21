@@ -74,6 +74,19 @@ Spec approved by the owner on 2026-12-20. The flight is `ready`.
 
 ## Leg Progress
 
+### Leg 06 HAT H1 fix (Verdict wording)
+
+The page's wording only (`measure.render_html`; the JSON report, metric and `verdict()` are unchanged). The Verdict now leads "Not enough data yet to compare rankers." / "Enough data to compare rankers.", states the rule once, and lists only the short minimums. Plain terms throughout: change (branch or PR) for key, failing test for label, evaluation set / training set for eval side / train side; singular and plural are correct; change keys render as `branch: x` / `pr: 12`. Render tests updated and extended; the three pages regenerated.
+
+### Leg 06 HAT H2 fix (definitions and headers)
+
+HTML only (the JSON, its budget names and the metric are unchanged). "The search's numbers" opens with a definitions box (`<dl class=defs>`): Ranker, stock, keyword, Random expectation (baseline), @k (top k), Recall@k, Hit@k, Label, Primary query, 95% bootstrap confidence interval, Training set / evaluation set. The discipline's terms are kept and glossed (the owner revised an earlier rename). Budget columns read "1% (top 1% of suite)" ... "@10 (top 10 tests)"; merged columns join the names. The interval line reads "{ranker}: 95% bootstrap confidence interval not computed. It needs at least 8 changes, and there are n here. Per-change results are below."; when computed, "95% bootstrap CI: low-high". The first prose use of the labels reads "failing tests (labels)". Tests extended; the three pages regenerated.
+
+
+### Leg 06 HAT H3 fix (unscored cases were missing)
+
+This changed the JSON (additive within `doodlebug.measure/1`). `counts.unrankable` was tallied over scored cases only, so cases whose every failing test is absent at the recorded commit (6 of 17 on the-one `--all`) never showed their reason, and `cases` listed scored cases only. Now `counts.unrankable` is over every ranked case, and `cases` holds every ranked case with `scored` and, when false, `not_scored` (for example `every failing test unrankable: absent at tree`). Metric, split, verdict, `paired` and coverage are unchanged: they still use scored cases only (the group summaries' `unrankable` already counted all ranked cases). The page: unscored rows are muted with "not rankable (absent at the recorded commit)", the Cases table gains `state` (8 hex digits, "record" for a `~` stand-in) and `scored` columns, and the counts table is followed by a sentence naming the unscored cases and why. Tests added; the three pages regenerated.
+
 ### Flight Director Notes
 - **2026-12-20, the flight starts** on `flight/03-measure`, from `main` at `dd4cbca`, after the
   owner merged spec PR #9 and asked to "run agentic workflow". The status is now `in-flight`.
@@ -300,6 +313,30 @@ Spec approved by the owner on 2026-12-20. The flight is `ready`.
 
   `tests/test_measure.py`'s 79 tests run in about 8 s, and no redundancy was found. Legs 1–5
   are `completed` and committed. The HAT leg remains.
+- **The HAT, with the owner, steps H1–H5:**
+  - H1: the plain verdict wording;
+  - H2: a definitions box. **Owner direction:** keep the discipline's standard terms (recall@k,
+    ranker, bootstrap CI, label), glossed rather than replaced, so the operator learns them and
+    experienced readers can check the method;
+  - H3: a report defect, fixed. `counts.unrankable` was tallied over scored cases only, and
+    unscored cases were missing from `cases`. The JSON gains additive `cases[].scored` and
+    `not_scored`;
+  - H4: passed as is;
+  - H5: the scope line words what was actually ranked (additive `run.effective_scope`), and the
+    @k example uses the page's own suite size.
+
+  The owner passed every step. The owner asked "recall and hit are the same in every field,
+  is that expected?" Yes: every scored case so far has exactly one label.
+- **The H5 Developer was blocked by auto mode** when it aimed `--repo` at `~/projects/the-one`,
+  because my prompt had not named the clone path. Nothing ran there. The Flight Director
+  regenerated the two the-one pages from the plain clone `workspaces/rec/the-one`, which
+  stayed clean. All three pages now carry the H5 wording. Lesson: name the clone path in every
+  prompt that runs against a consumer.
+- **HAT fixes reviewed** (Reviewer, Sonnet): `[HANDOFF:confirmed]`. The flight is `landed`,
+  and Flight 3 is checked in the mission. `[COMPLETE:flight]`.
+
+### Leg 06 HAT H5 fix (scope line and @k example)
+HTML plus one additive JSON field. `run.effective_scope` (`all` or `expensive`) is computed by the new `measure.effective_scope`, the rule `test_ids_at` already replicated; documented in `docs/interface.md`. The scope line now reads "all tests (`--all`)", "all tests (the config marks none expensive)" or "the default scope, the expensive tests only (`--all` ranks every test)". The @k definition's example uses the page's largest `trees[].tests_in_scope` and `budgets(N)` for 5%, and drops the clause when there are no trees. Tests added for each wording and the example. Quick suite, ruff check and format pass. `measure-doodlebug.html` regenerated; the two the-one pages were not (the run was refused by auto mode, no clone path given). The Flight Director then regenerated them from `workspaces/rec/the-one`.
 
 ## Decisions
 

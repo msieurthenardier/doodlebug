@@ -1,6 +1,8 @@
 """Evaluation cases (``doodlebug.measure``): hand-built record directories, no model."""
 
 import ast
+import html as html_mod
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -909,7 +911,9 @@ def test_the_engine_disagreeing_about_no_query_is_counted(world, monkeypatch):
     monkeypatch.setattr(engine, "search", search)
     rep = measure.measure(repo, cfg, keyword_only=True, directory=d)
     assert rep["counts"]["no_query_mismatch"] == {"diff": 3, "paths": 3}
-    assert rep["cases"] == [] and rep["counts"]["scored"] == 0
+    assert rep["counts"]["scored"] == 0
+    assert [c["scored"] for c in rep["cases"]] == [False] * 3
+    assert all(c["not_scored"].startswith("no keyword ranking") for c in rep["cases"])
 
 
 def test_a_tree_that_fails_is_skipped_and_counted(world, monkeypatch):
@@ -975,7 +979,6 @@ def test_the_command_needs_a_config(tmp_path, capsys):
 
 
 # --- the page and --html (leg 5) ---------------------------------------------------------------
-import html as html_mod  # noqa: E402
 
 from doodlebug.errors import UsageError  # noqa: E402
 
@@ -1116,7 +1119,7 @@ def fake_report(n=100, keyword_only=False, computed=False):
         "cases": [_case(n)],
         "notes": ["a <note> & more"],
         "run": {"seconds": 1.5, "searches": 4, "model_loads": 0, "scope": "default",
-                "keyword_only": keyword_only},
+                "effective_scope": "expensive", "keyword_only": keyword_only},
     }  # fmt: skip
     if not keyword_only:
         report["fused_share"] = 0.5
@@ -1131,8 +1134,11 @@ def test_the_page_has_every_section_and_is_self_contained():
     page = _page()
     assert page.startswith("<!DOCTYPE html>")
     for text in (
-        "Verdict", "Too small", "3 scored cases from 1 changes", "5 cases of the 20 needed",
-        "Labels: new", "random expectation", "Paired differences", "Stock minus keyword",
+        "Verdict", "Not enough data yet to compare rankers.",
+        "3 scored cases from 1 change (branches or PRs)",
+        "Evaluation set: 3 cases of the 20 needed",
+        "Training set: 3 failing tests of the 20 needed",
+        "Failing tests: new", "random expectation", "Paired differences", "Stock minus keyword",
         "The split", "What the queries could see", "Cases", "Notes", "proj", "2026-01-01",
         "fused share", "model loads", "no changed files", "absent at tree", "not returned",
         "at cap", "stock excluded", "1.50 seconds".replace("1.50", "1.5"),
@@ -1152,24 +1158,45 @@ def test_the_page_escapes_every_report_value():
 
 def test_the_page_merges_budgets_that_coincide_and_otherwise_notes_them():
     big = _page(n=1000)
-    assert "1% / 5%" not in big and "@10 / @25" not in big and "capped" not in big
+    assert "1% (top 1% of suite) / 5%" not in big and "@10 (top 10 tests) / @25" not in big
+    assert "capped" not in big
     small = _page(n=10)  # 1%, 5% and 10% are all 1 test; @10 and @25 are 10
-    assert "1% / 5% / 10%" in small and "@10 / @25" in small
+    assert "1% (top 1% of suite) / 5% (top 5% of suite) / 10%" in small
+    assert "@10 (top 10 tests) / @25 (top 25 tests)" in small
     assert "same number of tests" in small
     # a second scored tree whose k differs un-merges the columns, and the notes appear
     r = fake_report(n=10)
     r["cases"].append(_case(100))
     r["trees"].append({"tree": "b" * 40, "cases": 1, "tests_in_scope": 100})
     page = _page(r)
-    assert "1% / 5%" not in page and "same number of tests" not in page
+    assert "1% (top 1% of suite) / 5%" not in page and "same number of tests" not in page
     assert "N = 10:" in page
 
 
 def test_the_page_states_intervals_and_unscored_groups():
     page = _page()
-    assert "interval not computed (2 keys)" in page and "&lt;k&gt;" in page
+    assert (
+        f"95% bootstrap confidence interval not computed. It needs at least {measure.MIN_KEYS} "
+        "changes, and there are 2 changes here. Per-change results are below."
+    ) in page
+    assert "&lt;k&gt;" in page
     page = _page(computed=True)
-    assert "95% interval" in page and "not computed" not in page
+    assert "95% bootstrap CI: low\u2013high" in page and "not computed" not in page
+
+
+def test_the_page_defines_its_terms_and_headers():
+    page = _page(n=1000)
+    dl = page[page.index("<dl") : page.index("</dl>")]
+    terms = (
+        "Ranker", "stock", "keyword", "Random expectation (baseline)", "@k (top k)",
+        "Recall@k", "Hit@k", "Label", "Primary query", "95% bootstrap confidence interval",
+        "Training set / evaluation set",
+    )  # fmt: skip
+    for term in terms:
+        assert f"<dt>{term}</dt>" in dl, term
+    assert "on this page&#x27;s suite of 1000 tests, 5% is the first 50" in dl
+    assert "<th>@25 (top 25 tests)</th>" in page and "<th>5% (top 5% of suite)</th>" in page
+    assert "<th>ranker</th>" in page
 
 
 def test_the_page_under_keyword_only_has_no_stock_row():
@@ -1185,13 +1212,53 @@ def test_the_page_renders_a_report_with_no_scored_cases():
     r["counts"]["scored"] = 0
     r["trees"] = []
     page = _page(r)
-    assert "0 scored cases from 0 changes" in page and "Labels: all" in page
+    assert "0 scored cases from 0 changes" in page and "Failing tests: all" in page
 
 
 def test_the_page_renders_a_supported_verdict():
     r = fake_report()
     r["verdict"] = {"verdict": "supported", "missing": []}
-    assert "Supported" in _page(r)
+    page = _page(r)
+    assert "Enough data to compare rankers." in page and "Still short" not in page
+    assert "Records are split by date, whole changes only" in page
+
+
+def test_the_page_states_the_rule_and_the_new_lead():
+    page = _page()
+    assert "Not enough data yet to compare rankers." in page
+    assert (
+        "A comparison needs at least 20 cases from at least 5 changes in the evaluation set, "
+        "and at least 20 failing tests (labels) in the training set." in page
+    )
+    assert (
+        "Tests ranked: the default scope, the expensive tests only (`--all` ranks every test)."
+        in page
+    )
+    r = fake_report()
+    r["run"]["scope"] = "all"
+    assert "Tests ranked: all tests (`--all`)." in _page(r)
+    r = fake_report()
+    r["run"]["effective_scope"] = "all"
+    assert "Tests ranked: all tests (the config marks none expensive)." in _page(r)
+
+
+def test_the_atk_example_uses_the_reports_own_suite_size():
+    r = fake_report(n=25)
+    r["trees"].append({"tree": "b" * 40, "cases": 1, "tests_in_scope": 10})
+    page = _page(r)
+    assert "on this page&#x27;s suite of 25 tests, 5% is the first 2)" in page
+    r["trees"] = []
+    page = _page(r)
+    assert "on this page's suite" not in page and "25%) or a fixed count" in page
+
+
+def test_the_page_uses_the_singular_and_plain_terms():
+    page = _page()
+    assert "Evaluation set: 1 change of the 5 needed" in page
+    assert "pr: 1" in page
+    text = re.sub(r"<dl.*?</dl>", " ", page, flags=re.S)
+    text = re.sub(r"<[^>]*>", " ", text).replace("failing tests (labels)", "failing tests")
+    assert not re.search(r"\b(keys?|labels?|eval side|train side)\b", text, re.I)
 
 
 # the path check
@@ -1336,3 +1403,38 @@ def test_a_failed_page_write_still_prints_the_report(world, tmp_path, monkeypatc
     assert cli.main(args) == 2
     cap = capsys.readouterr()
     assert json.loads(cap.out)["schema"] == "doodlebug.measure/1" and "disk full" in cap.err
+
+
+def test_a_case_with_no_rankable_failing_test_is_listed_but_not_scored(world):
+    repo, cfg, d, head = world
+    ch = _put(d, hunk("src/checkout.py", "checkout total 9"), [ent("src/checkout.py")])
+    write(
+        d,
+        "9.json",
+        r(
+            "9",
+            [attempt(1, A)],
+            [entry(GONE, (1, F))],
+            change=ch,
+            key={"pr": 9},
+            commit=head,
+            created=T3,
+        ),
+    )
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    c = _row(rep, 9)
+    assert c["scored"] is False
+    assert c["not_scored"] == "every failing test unrankable: absent at tree"
+    assert c["labels"][0]["unrankable"] == "absent at tree"
+    assert all(
+        _row(rep, i)["scored"] is True and _row(rep, i)["not_scored"] is None for i in (1, 2, 3)
+    )
+    assert rep["counts"]["unrankable"] == {"outside scope": 1, "absent at tree": 2}
+    assert rep["counts"]["scored"] == 3 and rep["counts"]["ranked_unscored"] == 1
+    # the metric still excludes it
+    assert rep["rankers"]["keyword"]["primary"]["all"]["summary"]["cases"] == 3
+    assert rep["split"]["eval"]["cases"] + rep["split"]["train"]["cases"] == 3
+    page = measure.render_html(rep, project="p", generated="now")
+    assert "1 case had no rankable failing test" in page
+    assert "not rankable (absent at the recorded commit)" in page
+    assert "every failing test unrankable: absent at tree: 1" in page

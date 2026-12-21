@@ -246,6 +246,13 @@ def cases(
     return CaseSet(tuple(built), counts, tuple(sorted(notes)), col.partial)
 
 
+def effective_scope(config: Config, scope: str | None = None) -> str:
+    """``"all"`` or ``"expensive"``: what the engine ranks (``prepare._prepare``'s rule): the
+    expensive tier when the config marks one, unless ``scope == "all"``."""
+    has_expensive = any(e.expensive for e in config.tests)
+    return "all" if scope == "all" or not has_expensive else "expensive"
+
+
 def test_ids_at(
     repo: git.Repo, config: Config, tree: str, scope: str | None = None
 ) -> tuple[frozenset[str], frozenset[str]]:
@@ -254,8 +261,7 @@ def test_ids_at(
     expensive tier when the config marks one, unless ``scope == "all"``). The config is the
     working tree's, as the engine reads it. The caller caches this per tree."""
     tests = discover.discover(repo, config, rev=tree).tests
-    has_expensive = any(e.expensive for e in config.tests)
-    effective = "all" if scope == "all" or not has_expensive else "expensive"
+    effective = effective_scope(config, scope)
     in_scope = frozenset(i for i, t in tests.items() if effective == "all" or t.expensive)
     return frozenset(tests), in_scope
 
@@ -1037,18 +1043,33 @@ def measure(
                 by_case[(c.key_text, c.state)][f"{ranker}/primary"] = rk
 
     scored_cases: list[tuple[Case, Queries, _Tree, dict[str, _Out]]] = []
+    not_scored: dict[tuple[str, str], str] = {}
     for item in done:
-        c = item[0]
+        c, _, tr_, _ = item
+        # unrankable failing tests are counted over every ranked case, scored or not
+        for lb in c.labels:
+            if lb.id not in tr_.all_ids:
+                bump("unrankable", "absent at tree")
+            elif lb.id not in tr_.in_scope:
+                bump("unrankable", "outside scope")
         prim = by_case.get((c.key_text, c.state), {}).get("keyword/primary")
         if prim is not None and case_scores(prim, None) is not None:
             scored_cases.append(item)
-            for lab in prim.labels:
-                if lab[3] is not None:
-                    bump("unrankable", lab[3])
             counts["unparsed"] += item[1].unparsed
             counts["paths_rescue"] += 1 if item[1].paths_rescue else 0
         else:
             counts["ranked_unscored"] += 1
+            if prim is None:
+                not_scored[(c.key_text, c.state)] = (
+                    "no keyword ranking of the primary query (it returned none)"
+                )
+            else:
+                why = sorted({lab[3] for lab in prim.labels if lab[3] is not None})
+                not_scored[(c.key_text, c.state)] = (
+                    "every failing test unrankable: " + ", ".join(why)
+                    if why
+                    else "no rankable failing test"
+                )
     counts["scored"] = len(scored_cases)
 
     sp = split([it[0] for it in scored_cases])
@@ -1107,8 +1128,8 @@ def measure(
         coverage_out[gname] = cov
 
     case_rows = []
-    for c, q, tr, outs in scored_cases:
-        ranks_of = by_case[(c.key_text, c.state)]
+    for c, q, tr, outs in done:
+        ranks_of = by_case.get((c.key_text, c.state), {})
         labels = []
         unrank: dict[str, int] = {}
         for lb in c.labels:
@@ -1166,6 +1187,8 @@ def measure(
                 "against": c.against,
                 "stored": c.stored,
                 "groups": sorted({lb.group for lb in c.labels}),
+                "scored": (c.key_text, c.state) not in not_scored,
+                "not_scored": not_scored.get((c.key_text, c.state)),
                 "labels": labels,
                 "unrankable": unrank,
                 "query_source": q.source,
@@ -1231,6 +1254,7 @@ def measure(
         "searches": searches,
         "model_loads": model_loads,
         "scope": scope or "default",
+        "effective_scope": effective_scope(config, scope),
         "keyword_only": keyword_only,
     }
     report["notes"] = sorted(dict.fromkeys(notes))
@@ -1251,6 +1275,9 @@ th{background:#f2f2f2}td.n{text-align:right;white-space:nowrap}
 .small{background:#fff4d6;border:1px solid #e0b84a;padding:.5rem .8rem}
 .ok{background:#e4f4e4;border:1px solid #7bb87b;padding:.5rem .8rem}
 .muted{color:#666}code{font-size:.85rem}
+dl.defs{display:grid;grid-template-columns:max-content 1fr;gap:.5rem 1.2rem;margin:.6rem 0 1rem;
+padding:.7rem 1rem;background:#f7f8fa;border:1px solid #d5d8de;border-radius:4px}
+dl.defs dt{font-weight:700}dl.defs dd{margin:0}
 """
 
 
@@ -1299,7 +1326,9 @@ def _columns(report: Mapping[str, Any]) -> tuple[list[list[str]], list[int], boo
     """The budget columns: groups of budget names, each group titled with every name in it.
     Two budgets share a column only when they have the same k for every scored tree's size.
     Returns (groups, the sizes seen, whether any budgets were merged)."""
-    sizes = sorted({c["suite"] for c in report.get("cases", []) if c.get("suite")})
+    sizes = sorted(
+        {c["suite"] for c in report.get("cases", []) if c.get("suite") and c.get("scored", True)}
+    )
     if not sizes:
         sizes = sorted(
             {t["tests_in_scope"] for t in report.get("trees", []) if t.get("tests_in_scope")}
@@ -1319,21 +1348,144 @@ def _columns(report: Mapping[str, Any]) -> tuple[list[list[str]], list[int], boo
     return groups, sizes, any(len(g) > 1 for g in groups)
 
 
+def _bname(name: str) -> str:
+    """A budget's column title: the short name with a gloss, "1% (top 1% of suite)" or
+    "@10 (top 10 tests)". The JSON keeps the short names."""
+    if name.startswith("@"):
+        return f"{name} (top {name[1:]} tests)"
+    return f"{name} (top {name} of suite)"
+
+
+_DEFS = (
+    (
+        "Ranker",
+        "A method that orders the suite's tests for a change, best guess first. This page "
+        "compares two rankers on the same cases.",
+    ),
+    (
+        "stock",
+        "doodlebug's default ranker: keyword (BM25) plus semantic (embedding) scores, fused.",
+    ),
+    ("keyword", "The same ranker with keyword scores only, no model."),
+    (
+        "Random expectation (baseline)",
+        "What a ranker ordering tests by chance would score, on average.",
+    ),
+    ("@k (top k)", "@K"),
+    (
+        "Recall@k",
+        "Of a case's failing tests (its labels), the share ranked within the top k, averaged "
+        "over cases.",
+    ),
+    ("Hit@k", "The share of cases with at least one label within the top k."),
+    (
+        "Label",
+        "A test that failed in the case: what the ranker should have put near the top.",
+    ),
+    (
+        "Primary query",
+        "What the ranker was given: the change's stored diff when usable, else the list of "
+        "changed paths.",
+    ),
+    (
+        "95% bootstrap confidence interval",
+        "The range the mean would plausibly take on other samples, estimated by resampling "
+        f"whole changes {RESAMPLES:,} times. Shown only with at least {MIN_KEYS} "
+        "changes.",
+    ),
+    (
+        "Training set / evaluation set",
+        "An older and a newer slice of the records, split by date with whole changes on one "
+        "side, so a trained ranker can be scored on changes it never saw.",
+    ),
+)
+
+
+def _atk_def(report: Mapping[str, Any]) -> str:
+    sizes = [t["tests_in_scope"] for t in report.get("trees", []) if t.get("tests_in_scope")]
+    eg = ""
+    if sizes:
+        n = max(sizes)
+        eg = f"; on this page's suite of {_n(n, 'test')}, 5% is the first {dict(budgets(n))['5%']}"
+    return (
+        f"The first k tests of a ranking. k is a share of the suite (1%, 5%, 10%, 25%{eg}) or "
+        "a fixed count (@10, @25). It asks: had you run only those tests, would you have "
+        "caught the failure?"
+    )
+
+
+def _defs_html(report: Mapping[str, Any]) -> str:
+    items = "".join(
+        f"<dt>{_e(t)}</dt><dd>{_e(_atk_def(report) if d == '@K' else d)}</dd>" for t, d in _DEFS
+    )
+    return f"<dl class=defs>{items}</dl>"
+
+
+def _n(n: int, word: str, plural: str | None = None) -> str:
+    """A count with its noun, singular or plural: "1 change", "2 changes"."""
+    return f"{n} {word if n == 1 else (plural or word + 's')}"
+
+
+def _change_html(key_text: str) -> str:
+    """A change's key, readable ("branch: x", "pr: 12") and escaped; the raw text if it is not
+    a JSON object."""
+    try:
+        key = json.loads(key_text)
+    except ValueError:
+        return _e(key_text)
+    if isinstance(key, dict) and key:
+        return _e(", ".join(f"{k}: {v}" for k, v in sorted(key.items())))
+    return _e(key_text)
+
+
 def _verdict_html(report: Mapping[str, Any]) -> str:
     v = report["verdict"]
     cs = report["counts"]
+    sp = report["split"]
     run = report.get("run", {})
-    scope = _e(run.get("scope", "default"))
-    changes = len({c["key_text"] for c in report["cases"]})
-    n = f"{cs['scored']} scored cases from {changes} changes"
-    if v["verdict"] == "supported":
-        body = f"<div class=ok><strong>Supported.</strong> {n}. Scope: {scope}.</div>"
+    if run.get("scope") == "all":
+        scope = "all tests (`--all`)"
+    elif run.get("effective_scope") == "all":
+        scope = "all tests (the config marks none expensive)"
     else:
-        miss = "".join(f"<li>{_e(m)}</li>" for m in v["missing"])
+        scope = "the default scope, the expensive tests only (`--all` ranks every test)"
+    changes = len({c["key_text"] for c in report["cases"] if c.get("scored", True)})
+    n = (
+        f"{_n(cs['scored'], 'scored case')} from {_n(changes, 'change')} (branches or PRs). "
+        f"Tests ranked: {_e(scope)}."
+    )
+    rule = (
+        "<p class=muted>Records are split by date, whole changes only, into an older training "
+        "set and a newer evaluation set. A comparison needs at least "
+        f"{VERDICT_EVAL_CASES} cases from at least {VERDICT_EVAL_KEYS} changes in the "
+        f"evaluation set, and at least {VERDICT_TRAIN_LABELS} failing tests (labels) in the "
+        "training set.</p>"
+    )
+    if v["verdict"] == "supported":
+        body = f"<div class=ok><strong>Enough data to compare rankers.</strong> {n}</div>"
+    else:
+        ev, tr = sp["eval"], sp["train"]
+        gaps = []
+        if ev["cases"] < VERDICT_EVAL_CASES:
+            gaps.append(
+                f"Evaluation set: {_n(ev['cases'], 'case')} of the {VERDICT_EVAL_CASES} needed"
+            )
+        if len(ev["keys"]) < VERDICT_EVAL_KEYS:
+            gaps.append(
+                f"Evaluation set: {_n(len(ev['keys']), 'change')} of the {VERDICT_EVAL_KEYS} needed"
+            )
+        if tr["labels"] < VERDICT_TRAIN_LABELS:
+            gaps.append(
+                f"Training set: {_n(tr['labels'], 'failing test')} of the "
+                f"{VERDICT_TRAIN_LABELS} needed"
+            )
+        miss = "".join(f"<li>{_e(g)}</li>" for g in gaps)
         body = (
-            f"<div class=small><strong>Too small to support a claim.</strong> {n}. "
-            f"Scope: {scope}. Short of the minimums:<ul>{miss}</ul></div>"
+            f"<div class=small><strong>Not enough data yet to compare rankers.</strong> {n}"
+            f"</div>{rule}<p>Still short:</p><ul>{miss}</ul>"
         )
+    if v["verdict"] == "supported":
+        body += rule
     if run.get("keyword_only"):
         body += "<p>The stock search was not run (--keyword-only): there is no stock row.</p>"
     return body
@@ -1341,12 +1493,12 @@ def _verdict_html(report: Mapping[str, Any]) -> str:
 
 def _numbers_html(report: Mapping[str, Any]) -> str:
     groups, sizes, merged = _columns(report)
-    head_cols = [" / ".join(g) for g in groups]
+    head_cols = [" / ".join(_bname(b) for b in g) for g in groups]
     out = []
     rankers = report["rankers"]
     present = [r for r in RANKERS if r in rankers]
     for gname in GROUP_NAMES:
-        out.append(f"<h3>Labels: {_e(gname)}</h3>")
+        out.append(f"<h3>Failing tests: {_e(gname)}</h3>")
         base = rankers[present[0]]["primary"][gname]["summary"]
         if base["cases"] == 0:
             out.append("<p>none</p>")
@@ -1371,7 +1523,8 @@ def _numbers_html(report: Mapping[str, Any]) -> str:
             ]
         )
         out.append(
-            f"<p>{base['cases']} cases, {base['keys']} keys, {base['labels']} labels"
+            f"<p>{_n(base['cases'], 'case')}, {_n(base['keys'], 'change')}, "
+            f"{_n(base['labels'], 'failing test')}"
             f" (not rankable: {_kv(base['unrankable'])}).</p>"
         )
         out.append(_table(["ranker"] + [_e(h) for h in head_cols], rows))
@@ -1386,16 +1539,23 @@ def _numbers_html(report: Mapping[str, Any]) -> str:
                     for g in groups
                 ]
                 out.append(
-                    f"<p class=muted>{_e(rname)}: 95% interval, resampling keys.</p>"
-                    + _table(["interval"] + [_e(h) for h in head_cols], [[_e(rname)] + cells])
+                    f"<p class=muted>{_e(rname)}: 95% bootstrap CI: low\u2013high, per budget.</p>"
+                    + _table(
+                        ["95% bootstrap CI"] + [_e(h) for h in head_cols], [[_e(rname)] + cells]
+                    )
                 )
             else:
                 k = next(b["keys"] for b in boot.values() if not b["computed"])
-                out.append(f"<p>{_e(rname)}: interval not computed ({k} keys).</p>")
+                verb = "is" if k == 1 else "are"
+                out.append(
+                    f"<p>{_e(rname)}: 95% bootstrap confidence interval not computed. It needs "
+                    f"at least {MIN_KEYS} changes, and there {verb} {_n(k, 'change')} here. "
+                    "Per-change results are below.</p>"
+                )
                 rows = [
                     [
-                        f"{_e(p['key_text'])} ({_e(p['first'][:10])} to {_e(p['last'][:10])}, "
-                        f"{p['cases']} cases)"
+                        f"{_change_html(p['key_text'])} ({_e(p['first'][:10])} to "
+                        f"{_e(p['last'][:10])}, {_n(p['cases'], 'case')})"
                     ]
                     + [
                         f"recall {_r2(p['budgets'][g[0]]['recall'])}, "
@@ -1404,7 +1564,7 @@ def _numbers_html(report: Mapping[str, Any]) -> str:
                     ]
                     for p in e.get("per_key", [])
                 ]
-                out.append(_table(["key"] + [_e(h) for h in head_cols], rows))
+                out.append(_table(["change"] + [_e(h) for h in head_cols], rows))
     if merged:
         out.append(
             "<p class=muted>Columns with two names are budgets that are the same number of "
@@ -1446,11 +1606,16 @@ def _paired_html(report: Mapping[str, Any]) -> str:
                     rec += f" [{_sr2(bt['low'][b])}, {_sr2(bt['high'][b])}]"
                 cells.append(f"{rec}, hit {_spct(d['hit'][b])}")
             keys = d["bootstrap"]["recall"]["keys"]
-            n = f"{d['pairs']} pairs, {d['keys']} keys"
+            n = f"{_n(d['pairs'], 'pair')}, {_n(d['keys'], 'change')}"
             if not d["bootstrap"]["recall"]["computed"]:
-                n += f"; interval not computed ({keys} keys)"
+                n += f"; confidence interval not computed ({_n(keys, 'change')}, {MIN_KEYS} needed)"
             rows.append([_e(gname), n] + cells)
-        out.append(_table(["labels", "N"] + [_e(" / ".join(g)) for g in groups], rows))
+        out.append(
+            _table(
+                ["failing tests", "N"] + [_e(" / ".join(_bname(b) for b in g)) for g in groups],
+                rows,
+            )
+        )
     return "".join(out)
 
 
@@ -1459,12 +1624,19 @@ def _split_html(report: Mapping[str, Any]) -> str:
     for side in ("train", "eval"):
         s = report["split"][side]
         rng = f"{_e(s['first'][:10])} to {_e(s['last'][:10])}" if s["first"] else "empty"
-        out.append(f"<h3>{_e(side)}: {s['cases']} cases, {s['labels']} labels ({rng})</h3>")
+        name = "Training set" if side == "train" else "Evaluation set"
+        out.append(
+            f"<h3>{name}: {_n(s['cases'], 'case')}, {_n(s['labels'], 'failing test')} ({rng})</h3>"
+        )
         rows = [
-            [_e(k["key_text"]), f"{_e(k['first'][:10])} to {_e(k['last'][:10])}", str(k["cases"])]
+            [
+                _change_html(k["key_text"]),
+                f"{_e(k['first'][:10])} to {_e(k['last'][:10])}",
+                str(k["cases"]),
+            ]
             for k in s["keys"]
         ]
-        out.append(_table(["key", "dates", "cases"], rows) if rows else "<p>none</p>")
+        out.append(_table(["change", "dates", "cases"], rows) if rows else "<p>none</p>")
     return "".join(out)
 
 
@@ -1495,12 +1667,12 @@ def _coverage_html(report: Mapping[str, Any]) -> str:
     out = [
         _table(
             [
-                "labels",
+                "failing tests",
                 "cases",
                 "content share",
                 "content share (diff cases)",
                 "source present",
-                "labels in the change",
+                "failing tests in the change",
                 "over budget",
                 "unparsed",
                 "unlisted",
@@ -1517,7 +1689,7 @@ def _coverage_html(report: Mapping[str, Any]) -> str:
         ("scored", _e(cs["scored"])),
         ("ranked but not scored", _e(cs["ranked_unscored"])),
         ("no query, by reason", _kv(cs["no_query"])),
-        ("unrankable labels, by reason", _kv(cs["unrankable"])),
+        ("unrankable failing tests (all ranked cases), by reason", _kv(cs["unrankable"])),
         ("excluded from stock, by reason", _kv(cs["excluded_from_stock"])),
         ("keyword search failed", _kv(cs["keyword_failed"])),
         (
@@ -1534,7 +1706,27 @@ def _coverage_html(report: Mapping[str, Any]) -> str:
         ("model loads", _e(run["model_loads"])),
     ]
     out.append(_table(["count", "value"], [[_e(k), v] for k, v in items]))
+    unscored = [c for c in report.get("cases", []) if not c.get("scored", True)]
+    if unscored:
+        reasons: dict[str, int] = {}
+        for c in unscored:
+            reasons[c["not_scored"]] = reasons.get(c["not_scored"], 0) + 1
+        why = "; ".join(f"{_e(r)}: {n}" for r, n in reasons.items())
+        out.append(
+            f"<p>{_n(len(unscored), 'case')} had no rankable failing test ({why}). "
+            "A red-first test absent at the recorded commit cannot be ranked there.</p>"
+        )
     return "".join(out)
+
+
+_UNRANK_WORDS = {
+    "absent at tree": "absent at the recorded commit",
+    "outside scope": "outside the ranked scope",
+}
+
+
+def _state_short(state: str) -> str:
+    return "record" if state.startswith("~") else _e(state[:8])
 
 
 def _case_row(c: Mapping[str, Any]) -> list[str]:
@@ -1548,7 +1740,11 @@ def _case_row(c: Mapping[str, Any]) -> list[str]:
     labs = []
     for lb in c["labels"]:
         if lb["unrankable"]:
-            rk = _e(lb["unrankable"])
+            rk = (
+                "not rankable (" + _e(_UNRANK_WORDS.get(lb["unrankable"], lb["unrankable"])) + ")"
+                if not c.get("scored", True)
+                else _e(lb["unrankable"])
+            )
         else:
             parts = []
             for rname in RANKERS:
@@ -1565,8 +1761,11 @@ def _case_row(c: Mapping[str, Any]) -> list[str]:
     excl = c.get("excluded_from_stock")
     excl_t = "; ".join(f"{_e(s)}: {_e(v['reason'])}" for s, v in excl.items()) if excl else "no"
     pieces = "-" if c["pieces"] is None else f"{c['pieces']}" + (" (at cap)" if c["at_cap"] else "")
-    return [
-        _e(c["key_text"]),
+    scored = c.get("scored", True)
+    row = [
+        _change_html(c["key_text"]),
+        _state_short(c["state"]),
+        "yes" if scored else "no",
         _e(c["created"][:10]),
         tree,
         _e(c["against"]),
@@ -1576,6 +1775,7 @@ def _case_row(c: Mapping[str, Any]) -> list[str]:
         pieces,
         _pct(c["coverage"]["content_share"]),
     ]
+    return row if scored else [f"<span class=muted>{x}</span>" for x in row]
 
 
 def render_html(report: Mapping[str, Any], *, project: str, generated: str) -> str:
@@ -1594,27 +1794,27 @@ def render_html(report: Mapping[str, Any], *, project: str, generated: str) -> s
         "<h2>Verdict</h2>",
         _verdict_html(report),
         "<h2>The search's numbers</h2>",
-        "<p>Recall: the share of a case's failing tests found in the top k results, averaged "
-        "over cases. Hit: the share of cases with at least one failing test in the top k. "
-        "k is the budget (a share of the suite, or a test count). The primary query is the "
-        "diff when it was usable, else the changed paths.</p>",
+        _defs_html(report),
         _numbers_html(report),
         "<h2>Paired differences</h2>",
         _paired_html(report),
         "<h2>The split</h2>",
-        "<p>Cases are split by time, whole keys at a time, newest to the eval side.</p>",
+        "<p>Cases are split by date, whole changes (branches or PRs) at a time, the newest "
+        "into the evaluation set and the older into the training set.</p>",
         _split_html(report),
         "<h2>What the queries could see</h2>",
         _coverage_html(report),
         "<h2>Cases</h2>",
         _table(
             [
-                "key",
+                "change",
+                "state",
+                "scored",
                 "date",
                 "tree",
                 "against",
                 "query",
-                "labels and ranks",
+                "failing tests and ranks",
                 "stock excluded",
                 "pieces",
                 "content share",

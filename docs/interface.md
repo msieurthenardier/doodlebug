@@ -958,16 +958,20 @@ above), `split` (`train` and `eval`: `keys` with date ranges, `cases`, `labels`,
 `all`, `new`, `existing`, `unknown`: `summary` with `cases`, `keys`, `labels`, `unrankable` and
 `budgets` holding `recall`, `hit`, `random_recall` and `random_hit`, `bootstrap` for `recall`
 and `hit`, and `per_key` when no interval was computed), `paired`, `coverage`, `counts`,
-`trees` (each tree's `tests_in_scope`, vectors and index seconds), `cases` (one row each: key,
+`trees` (each tree's `tests_in_scope`, vectors and index seconds), `cases` (one row for every
+ranked case, scored or not: `scored`, and when it is false `not_scored`, the reason, for example
+`every failing test unrankable: absent at tree`; key,
 tree and where it came from, labels with their ranks per ranker and query, `no_query`,
 `excluded_from_stock`, `pieces`, `at_cap`, `coverage`), `fused_share` (absent under
 `--keyword-only`), `notes` and `run` (`seconds`, `searches`, `model_loads`, `scope`,
-`keyword_only`, and `html` when a page was written). The report holds ids, paths, keys and
+`effective_scope` (`all` or `expensive`: what was ranked, the engine's rule, `all` when the config
+marks no test expensive), `keyword_only`, and `html` when a page was written). `counts.unrankable` counts the unrankable failing tests by reason over every ranked case, scored
+or not; an unscored case adds no recall or hit to any mean. The report holds ids, paths, keys and
 counts, never diff text or query text.
 
 **`--html FILE`** writes one self-contained page from the report: inline CSS only, no script, no
 font, no image and no fetch, with every value escaped. It shows the verdict, the numbers per
-label group, the paired differences, the split, what the queries could see, one row per case and
+label group, the paired differences, the split, what the queries could see, one row per ranked case (an unscored case is muted and says why) and
 the notes. The path is checked before anything is ranked. It is resolved against the current
 directory and refused (exit 2) when it is a symlink, a directory or not a regular file, lies in
 git's directory, or lies inside the measured repository's working tree and no `.gitignore` rule

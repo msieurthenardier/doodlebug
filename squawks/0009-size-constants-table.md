@@ -1,10 +1,10 @@
 # Squawk 0009: One table of the stored-change size limits
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-19
-**Completed**: —
+**Completed**: 2026-12-21
 
 ## Report
 The limits that shape a stored change are spread across three modules. Their reasons are only in
@@ -26,12 +26,23 @@ table. Values do not change.
   (about line 2224, far from the others).
 
 ## Corrective Action
-*(written at completion)*
+- `docs/interface.md`: a "The size limits" table (constant with module, value, what it bounds,
+  what it depends on) in "The tested state and the stored change", after "The key budget". It
+  covers the 15 constants of the three modules (`MAX_MANIFEST_ENTRIES` is named in a cell). Values
+  were read from the code; dependencies cite the code or Flight 02's DD2, DD3, DD9, DD10, DD14.
+- `src/doodlebug/change.py`, `runstate.py`, `results.py` (three places there: with `MAX_ENTRIES`,
+  with `MAX_TRACE`, with `KEY_CHANGE_BUDGET`): a one-line comment pointing to the table. No value
+  or name changed.
 
 ## Verification
 - Every constant in the table matches the code.
 - `uv run ruff check . && uv run ruff format --check .`.
 - No value changes, so the test suite is unchanged.
 
+### Run
+- `uv run pytest -m "not slow" -q -x`: all passed, 72 s.
+- `uv run ruff check . && uv run ruff format --check .`: clean (154 files formatted).
+- Table rows are wider than 100 columns in places (a Markdown table row cannot wrap).
+
 ## Sign-Off
-*(written at completion)*
+Independent Reviewer (Sonnet), batch review of the 2026-12-21 turnaround: `[HANDOFF:confirmed]`. every table value matches the code; no line-number citations in the doc. Branch `squawk/turnaround-2026-12-21`.

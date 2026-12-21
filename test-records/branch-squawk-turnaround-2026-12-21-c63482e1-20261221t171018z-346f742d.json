@@ -1,0 +1,110 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.5.0",
+  "key": {
+    "branch": "squawk/turnaround-2026-12-21"
+  },
+  "run": {
+    "id": "20261221t171018z-346f742d",
+    "url": null,
+    "label": null,
+    "selection": [
+      "tests/test_recording.py",
+      "-k",
+      "real_pytest_k"
+    ]
+  },
+  "commit": "82cbb2d514844ea30ec8f23d52457b6f70c2d500",
+  "tree": "bfbdb474943d0a1f07c68d80cda3d8b79d7f7edd",
+  "target": "main",
+  "target_source": "config",
+  "base": "82cbb2d514844ea30ec8f23d52457b6f70c2d500",
+  "created": "2026-12-21T17:10:18Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 1,
+        "passed": 0,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "bba98dedcfe1701af83c52376032defb8e43a94cbd6671752b869af421ca0a46",
+        "ids": [
+          "tests/test_recording.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_recording.py"
+        ]
+      },
+      "fingerprint": "bc3f54336b9e434b6770461083b60de7067ab969",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_recording.py",
+      "class": null,
+      "case": "test_a_real_pytest_k_session_records_deselected_files_as_partial",
+      "file": "tests/test_recording.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.406,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": false
+    }
+  ],
+  "state": {
+    "fingerprint": "bc3f54336b9e434b6770461083b60de7067ab969",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": "35fad6dfed4e610476acc84ad26650c28c5785ca2c433db6df329cdcab39719c",
+    "bytes": 41562,
+    "files": 17,
+    "withheld": 0,
+    "cut": 0,
+    "against": "base",
+    "fingerprint": "bc3f54336b9e434b6770461083b60de7067ab969",
+    "fill": "tiers-shares/1",
+    "manifest": "f08477816325f5c8ce0f479ade1d012462746b26111312ac83f2f9508820a8e1",
+    "truncated": 4,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "test": 0,
+      "source": 0,
+      "other": 0
+    }
+  }
+}

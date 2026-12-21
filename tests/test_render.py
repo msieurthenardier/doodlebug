@@ -14,12 +14,6 @@ def test_render_json_text() -> None:
     assert render.render_json(obj) == json.dumps(obj, indent=2)
 
 
-def test_cli_uses_the_same_function() -> None:
-    from doodlebug import cli, render
-
-    assert cli.render_json is render.render_json
-
-
 def test_mcp_server_does_not_import_cli() -> None:
     tree = ast.parse((SRC / "mcp_server.py").read_text())
     names = set()
@@ -30,4 +24,3 @@ def test_mcp_server_does_not_import_cli() -> None:
         elif isinstance(node, ast.Import):
             names.update(a.name for a in node.names)
     assert "doodlebug.cli" not in names
-    assert "doodlebug.cli" not in {n for n in names if n}

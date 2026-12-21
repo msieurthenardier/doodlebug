@@ -252,6 +252,19 @@ call, a local path doodlebug already reads. The tools:
 An error comes back as a tool result with `is_error` set and a JSON body. The server is offline,
 like every query. See [docs/interface.md](docs/interface.md) ("Agent access").
 
+Operational notes:
+
+- The first index of a project takes minutes on CPU (an example measurement: about 8 minutes for
+  about 260 test files, 3,487 chunks).
+- `repo` can name any local repository. It reaches only what doodlebug already reads locally: a
+  config, git trees and the cache.
+- The server runs one tool call at a time (one lock), so a slow first fused call (about 2 s, it
+  loads the model) delays an `index_status` call made meanwhile.
+- To upgrade, rerun the install command above with `--force` and the new tag (`uv tool install
+  --force --torch-backend cpu "doodlebug[semantic,mcp] @
+  git+https://github.com/msieurthenardier/doodlebug@vX.Y.Z"`). Restart Claude Code sessions to
+  pick up the new server.
+
 Measured on doodlebug's own repository (14 test files, all ranked, vectors complete, 20 CPUs, load
 average about 3, the installed tool over stdio, N=4 server sessions, then the CLI N=3 per mode):
 

@@ -1,10 +1,10 @@
 # Squawk 0013: One copy of the "which tests are in scope" rule
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-21
-**Completed**: —
+**Completed**: 2026-12-21
 
 ## Report
 The rule "rank every test when `scope == "all"` or no entry is expensive, else the expensive
@@ -24,11 +24,17 @@ From the Flight 03 debrief ([debrief](../missions/02-learn-from-test-runs/flight
   `prepare._prepare`'s rule.
 
 ## Corrective Action
-*(written at completion)*
+`config.effective_scope(config, scope)` is the one copy of the rule. `pipeline/prepare._prepare` now calls it (it still computes `has_expensive` for the `no_expensive` note). `measure.py` lost its own `effective_scope` and imports the config one, so `measure.effective_scope` still resolves for `test_ids_at` and the `run.effective_scope` field; no JSON or engine contract change.
 
 ## Verification
 - The new direct test, plus the existing scope and measure tests.
 - `uv run pytest -m "not slow"`, ruff check and format.
 
+Results:
+- New `tests/test_config.py::test_effective_scope`: 5 parametrised cases (all, no expensive with None/"expensive", expensive with None/"expensive"), passing.
+- `uv run pytest -m "not slow" -q -x`: all passed, 73 s.
+- `uv run ruff check .` clean; `uv run ruff format --check .` clean.
+
+
 ## Sign-Off
-*(written at completion)*
+Independent Reviewer (Sonnet), batch review of the 2026-12-21 turnaround: `[HANDOFF:confirmed]`. `config.effective_scope` is the one rule, called from `prepare._prepare` and `measure`; the direct test covers 5 cases. Branch `squawk/turnaround-2026-12-21`.

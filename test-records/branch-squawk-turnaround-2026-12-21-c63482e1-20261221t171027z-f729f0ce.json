@@ -1,0 +1,91 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.5.0",
+  "key": {
+    "branch": "squawk/turnaround-2026-12-21"
+  },
+  "run": {
+    "id": "20261221t171027z-f729f0ce",
+    "url": null,
+    "label": null,
+    "selection": [
+      "tests/test_recording.py",
+      "-k",
+      "real_pytest_k"
+    ]
+  },
+  "commit": "82cbb2d514844ea30ec8f23d52457b6f70c2d500",
+  "tree": "bfbdb474943d0a1f07c68d80cda3d8b79d7f7edd",
+  "target": "main",
+  "target_source": "config",
+  "base": "82cbb2d514844ea30ec8f23d52457b6f70c2d500",
+  "created": "2026-12-21T17:10:27Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 1,
+        "passed": 1,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "bba98dedcfe1701af83c52376032defb8e43a94cbd6671752b869af421ca0a46",
+        "ids": [
+          "tests/test_recording.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_recording.py"
+        ]
+      },
+      "fingerprint": "285250a7a655661c236b09d998d0cb20b87d6013",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "285250a7a655661c236b09d998d0cb20b87d6013",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/measure_html.py",
+      "src/doodlebug/pipeline/prepare.py",
+      "tests/test_config.py",
+      "tests/test_mcp_server.py",
+      "tests/test_measure.py",
+      "tests/test_measure_html.py",
+      "tests/test_recording.py",
+      "CLAUDE.md",
+      "docs/interface.md",
+      "squawks/0004-test-background-build-from-mcp-server.md",
+      "squawks/0007-hook-test-with-inner-pytest-k.md",
+      "squawks/0012-split-measure-page-module.md",
+      "squawks/0013-one-scope-rule.md",
+      "squawks/0014-multi-label-recall-test.md"
+    ],
+    "total": 17,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

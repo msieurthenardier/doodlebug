@@ -400,6 +400,30 @@ Whether a change is stored depends only on the order of runs and the bytes store
 tests failed. 0.2.0 reads this shape as a change with no hash, with `stored` an extra that its
 `tag` keeps.
 
+**The size limits.** One table of the limits that shape a stored change, read from the code.
+"Depends on" names only what the code or Flight 02's spec (DD2, DD3, DD9, DD10, DD14) shows.
+
+| Constant (module) | Value | What it bounds | What it depends on |
+| --- | --- | --- | --- |
+| `CAP` (`change`) | 64 KB | the fill's total diff text | `MAX_DIFF`: `runstate` takes the smaller (DD2) |
+| `MAX_DIFF` (`runstate`) | 64 KB | a stored diff, and a record's `change.bytes` | `CAP`; `results` rejects a larger `bytes` |
+| `PER_FILE` (`change`) | 8 KB | one file's equal share in a tier | `CAP` (DD2) |
+| `TEST_RESERVE` (`change`) | 0.20 | the part of `CAP` kept for test files | `CAP` (DD2) |
+| `WIDEN_TO` (`change`) | 32 KB | total after widening | DD14: a diff query reads about 30 KB; DD9 counts it |
+| `WIDEN_LEVELS` (`change`) | 10, 25, 50, whole file | lines of context tried, in order | DD14: one git call per level |
+| `KEY_CHANGE_BUDGET` (`results`) | 160 KB | a key's distinct diffs and manifests | DD9: about two full changes; DD14 widens diffs |
+| `MAX_TRACE` (`results`) | 1 KB | a trace's paths (each plus one byte) | DD10: the first 15 or so of 94 paths |
+| `MAX_MANIFEST` (`change`) | 128 KB | a manifest's bytes | `MAX_MANIFEST_ENTRIES` (5000) |
+| `MAX_SCAN` (`runstate`) | 1 MB | a file's blob size, else withheld `size` | DD3 (withholding by size) |
+| `SCAN_BUDGET` (`runstate`) | 16 MB | patch text read and scanned in all | `MAX_SCAN`; past it files are cut |
+| `CHUNK_SCAN` (`runstate`) | 4 MB | blob bytes in one `diff-tree -p` call | `SCAN_BUDGET` |
+| `MAX_DIFF_FILES` (`runstate`) | 20,000 | eligible files; above it no diff | none; it is a limit on the input |
+| `MAX_ENTRIES` (`results`) | 500 | failing test entries in one record | none; unrelated to the diff |
+| `MAX_EXCEPT` (`results`) | 100 | ids in one attempt's `tier_except` | `MAX_RAN` (5000), asserted in code |
+
+The sizes are tied: `WIDEN_TO` (32 KB) sits under `CAP` (64 KB), and a key holds about 5 to 8 widened diffs of
+about 18 KB (DD14) before `over_budget`.
+
 **The trace, and what survives a squash.** A record that stores no change carries a `trace`, a
 capped view of the manifest the state already holds, written after `change`:
 `{"paths": [...], "total": n, "unlisted": n, "withheld": n}`.
@@ -931,6 +955,8 @@ for that k. Intervals are a bootstrap over **keys** (all cases of a key are draw
 2000 resamples, seed 20261220, the 2.5th and 97.5th percentiles; with fewer than 8 keys no
 interval is computed, and the per-key means are given instead. Budgets that are the same k for
 every tree are shown as one column on the page.
+Recall and hit coincide when every case has one label; they differ only for a case with
+several rankable labels, some ranked within k and some not.
 
 **The split and the verdict.** Keys are ordered by earliest creation; whole keys, newest first,
 go to the eval side until it holds at least a third of the scored cases, and the rest is the

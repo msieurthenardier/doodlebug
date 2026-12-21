@@ -59,12 +59,15 @@ identical. It may import `engine` and `results`; neither imports it, and it load
 `summarize` and `doodlebug.measure`, so status and measure count usable entries identically.
 `src/doodlebug/measure.py` (`dbug measure`, `doodlebug.measure/1`) is the second module that joins
 the cache and the records: it ranks each recorded failure's labels with the stock and keyword
-searches at the case's own tree, and renders the report as one page (`render_html`, a pure
-function of the report). It imports only `discover`, `engine`, `git`, `keyword`, `results`,
+searches at the case's own tree, and builds the report that `measure_html.py` renders as one page.
+It imports only `discover`, `engine`, `git`, `keyword`, `results`,
 `versions`, `config` and `errors`, never `report`, `runstate`, `change` or `pipeline`, and only
 `cli.py` imports it. It writes only the per-user cache (through the engine's indexing); the
 `--html` page goes through `results.check_page_path` (never inside the measured repository
 unless a `.gitignore` rule covers it) and `results.write_page`.
+`src/doodlebug/measure_html.py` holds the page (`render_html` and its helpers), a pure function of the
+report; it imports only the standard library and names from `doodlebug.measure`, never `engine`,
+`runstate`, `change`, `report` or `pipeline`, and only `cli.py` imports it.
 Each version 2 attempt stores the `fingerprint` of its tested state and `changed`; verified flakes
 (`results.derive_flakes`) group evidence by (id, attempt fingerprint), never across versions.
 `dbug record` and `dbug tag` never open the cache or load the model; `tag` needs no repository
@@ -82,36 +85,46 @@ with the selecting pytest arguments (an allowlist, `tests/recording.py`) as `run
 DOCTYPE; keep it that way, no ElementTree) and maps cases to test ids in `mapping.py`, over the
 tested state's test set (the `--state` file's, else discovery at the working tree now, or at the
 `--commit` tree when that is not HEAD); neither touches the cache or the model.
-`src/doodlebug/runstate.py` (the tested state and the stored change) imports only `git`, `change`, `config`,
-`discover` and `errors`, never `results`, `mapping`, the engine, the pipeline, the cache or the
-model. It **never writes to the project's index, refs, object store or working tree**: it works on
-a copy of the index and a private object store in a temporary directory, with every git call
-carrying all three of `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
-`GIT_ALTERNATE_OBJECT_DIRECTORIES`, raw hashing, and no attributes read for the fingerprint (only
-the `diff-tree` patch call reads the working tree's attributes, for `-diff` and `binary`), so no
-clean filter, textconv or external diff runs. `git.run` strips every `GIT_*` variable and takes an
-`env` only for those three (a `ValueError` for any other key), plus a `timeout` that kills git's
-whole process group. Keep it that way: a test compares the content and file list of `.git` before
-and after a whole `begin` and `record --state`.
+`src/doodlebug/runstate.py` (the tested state and the stored change):
 
-A diff is stored only for a run with a failure; a green run has no `change` and writes nothing to
-`changes/`. Beside each diff is its manifest, `changes/<sha256>.json`, bound to the diff by hash
-(the manifest names its diff, and `read_manifest` checks it); a change stores both or neither.
-`[results] exclude` globs (`:(top,glob,exclude)`) leave paths out of the diff, manifest and trace
-before every withholding rule and the fill; they are counted only in `excluded`, and change
-neither the fingerprint nor discovery. After the fill, source files, then test files (never
-`other`), that were kept whole are widened with more context while the diff stays within
-`WIDEN_TO` (DD14, `change.widen`, one git call per level, the fill id unchanged). What a key
-stores is bounded (`KEY_CHANGE_BUDGET`, soft, DD9); over the budget, or on a green run, the record
-keeps a `trace` of its changed paths instead (`MAX_TRACE`, DD10; `results.build_trace` re-checks
-every path). A stored diff withholds, whole, any file with a deny-listed
-or secret-shaped name, a blob over `MAX_SCAN` (1 MB) or missing from the temporary store, or a
-secret pattern anywhere in its whole diff (`runstate.SECRET_PATTERNS`), counted by reason and
-kind; a large diff is truncated by `change.fill`, not withheld, and the patch text read is bounded
-by `SCAN_BUDGET` (past it a file is cut: named, never stored). A withheld path
-is never recorded; tests build secret-shaped strings by concatenation. A state file is untrusted
-input (`read_state`, `check_state`). The files in
-`tests/fixtures/junit/` are inputs (hand-written to the runners' shapes), not golden outputs.
+- It imports only `git`, `change`, `config`, `discover` and `errors`, never `results`, `mapping`,
+  the engine, the pipeline, the cache or the model.
+- It **never writes to the project's index, refs, object store or working tree**: it works on a
+  copy of the index and a private object store in a temporary directory.
+- Every git call carries all three of `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` and
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, with raw hashing and no attributes read for the fingerprint
+  (only the `diff-tree` patch call reads the working tree's attributes, for `-diff` and `binary`),
+  so no clean filter, textconv or external diff runs.
+- `git.run` strips every `GIT_*` variable and takes an `env` only for those three (a `ValueError`
+  for any other key), plus a `timeout` that kills git's whole process group.
+- Keep it that way: a test compares the content and file list of `.git` before and after a whole
+  `begin` and `record --state`.
+
+The stored change:
+
+- A diff is stored only for a run with a failure; a green run has no `change` and writes nothing
+  to `changes/`.
+- Beside each diff is its manifest, `changes/<sha256>.json`, bound to the diff by hash (the
+  manifest names its diff, and `read_manifest` checks it); a change stores both or neither.
+- `[results] exclude` globs (`:(top,glob,exclude)`) leave paths out of the diff, manifest and trace
+  before every withholding rule and the fill; they are counted only in `excluded`, and change
+  neither the fingerprint nor discovery.
+- After the fill, source files, then test files (never `other`), that were kept whole are widened
+  with more context while the diff stays within `WIDEN_TO` (DD14, `change.widen`, one git call per
+  level, the fill id unchanged).
+- What a key stores is bounded (`KEY_CHANGE_BUDGET`, soft, DD9); over the budget, or on a green
+  run, the record keeps a `trace` of its changed paths instead (`MAX_TRACE`, DD10;
+  `results.build_trace` re-checks every path).
+- A stored diff withholds, whole, any file with a deny-listed or secret-shaped name, a blob over
+  `MAX_SCAN` (1 MB) or missing from the temporary store, or a secret pattern anywhere in its whole
+  diff (`runstate.SECRET_PATTERNS`), counted by reason and kind.
+- A large diff is truncated by `change.fill`, not withheld, and the patch text read is bounded by
+  `SCAN_BUDGET` (past it a file is cut: named, never stored).
+- A withheld path is never recorded; tests build secret-shaped strings by concatenation.
+- A state file is untrusted input (`read_state`, `check_state`).
+- The files in `tests/fixtures/junit/` are inputs (hand-written to the runners' shapes), not
+  golden outputs.
+
 Vectors are keyed by model, revision, chunking, device and dtype and encoded one chunk at a time
 (batch independence); the tests keep the real model out of the way (autouse `HF_HUB_CACHE`
 fixture) and the `slow` ones opt in.
@@ -119,7 +132,9 @@ The target a change is measured from is decided in one place, `runstate.resolve_
 else `[results] target`, else the branch `origin/HEAD` points to, else none); `begin`, `record`'s
 fresh capture (`results.capture_state`) and `tests/recording.py` all call it, and a state file's
 target stands over a later config. `dbug query` reads the config but is unchanged by it.
-`src/doodlebug/change.py` (the stored change's fill, truncation and manifest) is pure: it imports only the standard library and nothing from doodlebug, runs no process and reads no repository, and only `runstate` and `results` may import it.
+`src/doodlebug/change.py` (the stored change's fill, truncation and manifest) is pure: it imports
+only the standard library and nothing from doodlebug, runs no process and reads no repository, and
+only `runstate` and `results` may import it.
 
 ## Rules for doodlebug itself
 

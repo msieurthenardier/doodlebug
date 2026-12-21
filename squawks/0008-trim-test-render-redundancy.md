@@ -1,10 +1,10 @@
 # Squawk 0008: drop the redundant checks in `tests/test_render.py`
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-18
-**Completed**: —
+**Completed**: 2026-12-21
 
 ## Report
 Squawk 0006's review and the Flight 1 (Mission 02) debrief noted two redundant checks:
@@ -22,9 +22,14 @@ Neither costs measurable time. They are noise.
   `tests/test_mcp_server.py`.
 
 ## Corrective Action
-*(written at completion)*
+In `tests/test_render.py`: removed the second, filtered-copy assert from
+`test_mcp_server_does_not_import_cli`, and removed `test_cli_uses_the_same_function`. The parity
+test `tests/test_mcp_server.py::test_search_tests_equals_the_engine_and_the_command` does compare
+the MCP output with the `dbug query` stdout (parsed JSON and the indent-2 text format), so it
+covers the CLI's use of `render_json`.
 
 ## Verification
-*(written at completion)*: the second assert is removed. The identity test is removed, or kept
-with a one-line reason if the parity test does not cover the CLI's use of `render_json`.
-`uv run pytest tests/test_render.py tests/test_mcp_server.py tests/test_cli.py` passes.
+Ran `uv run pytest tests/test_render.py tests/test_mcp_server.py tests/test_cli.py -q`: passed (16 tests). Ran `DOODLEBUG_RUN_LABEL=agent:developer uv run pytest -m "not slow" -q -x`: passed, 957 executions, 1m10s. Ran `uv run ruff check .` (all checks passed) and `ruff format --check .` (154 files formatted).
+
+## Sign-Off
+Independent Reviewer (Sonnet), batch review of the 2026-12-21 turnaround: `[HANDOFF:confirmed]`. the removed identity check is covered by `tests/test_mcp_server.py::test_search_tests_equals_the_engine_and_the_command` and `::test_index_status_equals_the_command`. Branch `squawk/turnaround-2026-12-21`.

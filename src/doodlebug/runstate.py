@@ -47,6 +47,7 @@ SCHEMA = "doodlebug.runstate/2"
 CAPTURED = ("begin", "record", "commit")
 AGAINST = ("base", "head")
 
+# Size limits: see the table "The size limits" in docs/interface.md (their reasons and ties).
 MAX_STATE_BYTES = 8 * 1024 * 1024  # a state file is refused past this, on write and on read
 MAX_DIFF = 64 * 1024  # the stored diff (the total; a section may be any size up to the scan limit)
 MAX_SCAN = 1024 * 1024  # a file with a blob over this is withheld (reason `size`)

@@ -893,6 +893,99 @@ Reading is bounded: at most 5000 record files and 256 MB, newest names first (ru
 timestamp); the rest is counted in `skipped_files` and the flake and usable counts are noted as
 partial. There are no time-dependent fields, so two calls on one directory are identical.
 
+### `dbug measure`
+
+`dbug measure` scores the search on the repository's own results records: for each recorded
+failure, would the search have ranked the failing tests near the top of the suite? It prints one
+JSON report (schema `doodlebug.measure/1`) and, with `--html FILE`, also one page. Options:
+`--all` (rank every test, not only the expensive ones), `--keyword-only` (skip the stock search),
+`--max-cases N` (default 1000, taken by whole keys, newest first), `--html FILE`. It needs a
+`doodlebug.toml` (the working tree's, as everywhere), like `dbug query`.
+
+**A case** is one failing tested state under one key. Its **labels** are the usable failing test
+ids of that state (the check `dbug status` uses for `usable`: not tagged `flaky`, `broken_base` or
+`infra`, not a verified flake), each in a group: `new`, `existing` or `unknown` (from the entry's
+`new`; `unknown` for null and version 1 records). Its change is the stored diff, or the trace of
+changed paths, that its record keeps; a state with no stored change has no query.
+
+**The queries.** A case has up to two. The *diff* query is the stored diff text, sent as `dbug
+query` sends pasted diff text. The *paths* query is the changed paths, one per line, from the
+manifest, else the trace, else the stored diff's headers, with test files left out (a test id, a
+manifest entry of kind `test`, a label, or a path shaped like a test), so a label is never
+searched by its own name. The **primary** query is the diff when it is usable, else the paths
+query (a "paths rescue"). A case with neither is counted under `no_query` with the reason.
+
+**The tree and scope.** Each case is ranked at the tree of its own commit (else its base), in the
+per-user cache, never the working tree. The scope is the default (the tests the config marks
+`expensive`, all tests when none is) or `--all`. A label that is not a test at that tree is
+unrankable (`absent at tree`), and one outside the scope too (`outside scope`); both leave the
+label out of the denominators and are counted. Every search uses `refresh_budget` 0 and a result
+size of `max(25, ceil(N x 25%))` (N is the tests in scope).
+
+**The metric.** For a budget of k results (1%, 5%, 10% and 25% of N, and 10 and 25 tests, each
+at most N) a case's **recall** is the share of its rankable labels ranked within k, and its
+**hit** is 1 when at least one is. The report gives the mean over scored cases (a case is scored
+when the keyword search ranked it with at least one rankable label), and beside it the
+**random expectation** for the same case: the recall and hit a random order of N tests gives
+for that k. Intervals are a bootstrap over **keys** (all cases of a key are drawn together),
+2000 resamples, seed 20261220, the 2.5th and 97.5th percentiles; with fewer than 8 keys no
+interval is computed, and the per-key means are given instead. Budgets that are the same k for
+every tree are shown as one column on the page.
+
+**The split and the verdict.** Keys are ordered by earliest creation; whole keys, newest first,
+go to the eval side until it holds at least a third of the scored cases, and the rest is the
+train side. The verdict is `supported` when the eval side holds at least 20 cases from at least 5
+keys and the train side at least 20 labels, and `small` otherwise, naming each minimum that is
+short. A `small` report is still printed in full; it is not a claim.
+
+**Stock versus keyword.** Both searches run at each case's tree for each query. `stock` is the
+default search (keyword and semantic, fused); `keyword` is the keyword search alone. A stock
+result counts only when it really fused: a tree with no vectors, a keyword-mode answer, partial
+vectors, or an error is excluded from the stock row and counted by reason in
+`excluded_from_stock`, so the stock row never silently measures keywords. `fused_share` is the
+share of stock searches that fused. The paired differences are the mean over cases scored in both
+(stock minus keyword on the primary query; diff minus paths, on the stock ranker, or the keyword
+ranker under `--keyword-only`), each with its own N and bootstrap.
+
+**Coverage** says what the queries could see: per label group, the mean `content_share` (the
+share of changed files whose text the stored diff kept), whether a source file was in the change,
+cases over the key's budget, unparsed and unlisted paths, the labels that are in the change
+itself, and for the stock diff query the pieces and how many hit the cap (`at_cap`).
+
+**The report's fields:** `schema`, `verdict` (`verdict`, `missing`), `metric` (every constant
+above), `split` (`train` and `eval`: `keys` with date ranges, `cases`, `labels`, `first`,
+`last`), `rankers` (`stock`, `keyword`; each `primary`, `diff`, `paths`; each by label group
+`all`, `new`, `existing`, `unknown`: `summary` with `cases`, `keys`, `labels`, `unrankable` and
+`budgets` holding `recall`, `hit`, `random_recall` and `random_hit`, `bootstrap` for `recall`
+and `hit`, and `per_key` when no interval was computed), `paired`, `coverage`, `counts`,
+`trees` (each tree's `tests_in_scope`, vectors and index seconds), `cases` (one row for every
+ranked case, scored or not: `scored`, and when it is false `not_scored`, the reason, for example
+`every failing test unrankable: absent at tree`; key,
+tree and where it came from, labels with their ranks per ranker and query, `no_query`,
+`excluded_from_stock`, `pieces`, `at_cap`, `coverage`), `fused_share` (absent under
+`--keyword-only`), `notes` and `run` (`seconds`, `searches`, `model_loads`, `scope`,
+`effective_scope` (`all` or `expensive`: what was ranked, the engine's rule, `all` when the config
+marks no test expensive), `keyword_only`, and `html` when a page was written). `counts.unrankable` counts the unrankable failing tests by reason over every ranked case, scored
+or not; an unscored case adds no recall or hit to any mean. The report holds ids, paths, keys and
+counts, never diff text or query text.
+
+**`--html FILE`** writes one self-contained page from the report: inline CSS only, no script, no
+font, no image and no fetch, with every value escaped. It shows the verdict, the numbers per
+label group, the paired differences, the split, what the queries could see, one row per ranked case (an unscored case is muted and says why) and
+the notes. The path is checked before anything is ranked. It is resolved against the current
+directory and refused (exit 2) when it is a symlink, a directory or not a regular file, lies in
+git's directory, or lies inside the measured repository's working tree and no `.gitignore` rule
+covers it (a path in a submodule or nested repository is refused too); a path outside the
+repository is fine and is overwritten. The page is written atomically (a temporary file, then a
+rename). The JSON is always printed to stdout, unchanged; if the page cannot be written the error
+goes to stderr and the exit is 2.
+
+**Cost and limits.** Each distinct tree the cases rank at is indexed into the per-user cache
+(keyword entries for every test, vectors when the model is cached, which loads the model; `run`
+counts the loads), so a first run on a long history can take minutes. It writes nothing into the
+project, makes no network call, fetches no model and runs no tests; it opens no results record
+for writing. Small samples are reported as small.
+
 ## Agent access: `dbug mcp`
 
 `dbug mcp [--repo PATH] [--config PATH]` serves two tools over MCP on stdio (the `mcp` extra):

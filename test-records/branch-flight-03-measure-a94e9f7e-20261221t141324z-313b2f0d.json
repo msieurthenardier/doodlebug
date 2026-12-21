@@ -1,0 +1,89 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.5.0",
+  "key": {
+    "branch": "flight/03-measure"
+  },
+  "run": {
+    "id": "20261221t141324z-313b2f0d",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "-m",
+      "not slow",
+      "-x"
+    ]
+  },
+  "commit": "86cfabcd4e5017c0044059b46fb9bd582c165148",
+  "tree": "3e61326228d1b28de6c480007f39cc693c67aa6d",
+  "target": "main",
+  "target_source": "config",
+  "base": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "created": "2026-12-21T14:13:24Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 950,
+        "passed": 950,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 20,
+        "hash": "57678359549ab1b35d101e40a22814ea69e59431c0da2c99b568c999fa0a8837",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_semantic.py"
+        ]
+      },
+      "fingerprint": "09057f068ca4b6a1cdca481a7490d6aaeb5aedde",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "09057f068ca4b6a1cdca481a7490d6aaeb5aedde",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/measure.py",
+      "src/doodlebug/__init__.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/versions.py",
+      "tests/test_docs.py",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/06-hat-measure-report.md",
+      "CLAUDE.md",
+      "README.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/flight.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/01-cases.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/02-queries.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/03-metric.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/04-rank-and-report.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/05-html-docs-release.md"
+    ],
+    "total": 17,
+    "unlisted": 0,
+    "withheld": 1
+  }
+}

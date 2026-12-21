@@ -1,0 +1,126 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.4.0",
+  "key": {
+    "branch": "flight/03-measure"
+  },
+  "run": {
+    "id": "20261220t162243z-89f86263",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "tests/test_measure.py",
+      "-x"
+    ]
+  },
+  "commit": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "tree": "f1cb0e9bebedeaf083e4eba10753086dfdc607ca",
+  "target": "main",
+  "target_source": "config",
+  "base": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "created": "2026-12-20T16:22:43Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 69,
+        "passed": 68,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "c7c838657162546d28273d900100cceb6d23344ff629961d68bd358b1fa578c2",
+        "ids": [
+          "tests/test_measure.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": null,
+        "partial": []
+      },
+      "fingerprint": "2b7505b16e70a557a1f3a2bc960c234bb97430cb",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_measure.py",
+      "class": null,
+      "case": "test_a_page_path_in_a_nested_repository_is_refused",
+      "file": "tests/test_measure.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.015,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": true
+    }
+  ],
+  "state": {
+    "fingerprint": "2b7505b16e70a557a1f3a2bc960c234bb97430cb",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": null,
+    "bytes": 0,
+    "files": 0,
+    "withheld": 1,
+    "cut": 13,
+    "against": "base",
+    "fingerprint": "2b7505b16e70a557a1f3a2bc960c234bb97430cb",
+    "truncated": 0,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 1
+    },
+    "withheld_kinds": {
+      "test": 1,
+      "source": 0,
+      "other": 0
+    },
+    "stored": "over_budget"
+  },
+  "trace": {
+    "paths": [
+      "src/doodlebug/cli.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/versions.py",
+      "CLAUDE.md",
+      "README.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/flight.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/01-cases.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/02-queries.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/03-metric.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/04-rank-and-report.md",
+      "missions/02-learn-from-test-runs/flights/03-measure/legs/05-html-docs-release.md"
+    ],
+    "total": 13,
+    "unlisted": 0,
+    "withheld": 1
+  }
+}

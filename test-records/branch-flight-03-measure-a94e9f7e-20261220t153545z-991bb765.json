@@ -1,0 +1,107 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.4.0",
+  "key": {
+    "branch": "flight/03-measure"
+  },
+  "run": {
+    "id": "20261220t153545z-991bb765",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "tests/test_measure.py",
+      "-x"
+    ]
+  },
+  "commit": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "tree": "f1cb0e9bebedeaf083e4eba10753086dfdc607ca",
+  "target": "main",
+  "target_source": "config",
+  "base": "dd4cbcaa95330f40d1d2bc206f27990d6d9b3f53",
+  "created": "2026-12-20T15:35:45Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 2,
+        "passed": 1,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "c7c838657162546d28273d900100cceb6d23344ff629961d68bd358b1fa578c2",
+        "ids": [
+          "tests/test_measure.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": null,
+        "partial": []
+      },
+      "fingerprint": "ea188f0e76cb77f777a4c7c35e138df5497af136",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_measure.py",
+      "class": null,
+      "case": "test_usable_entries_equal_status",
+      "file": "tests/test_measure.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.013,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": true
+    }
+  ],
+  "state": {
+    "fingerprint": "ea188f0e76cb77f777a4c7c35e138df5497af136",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": "42bc426ed7adcf1ba00786b31150b79999f4838008583b0160fb56a63e1d28f2",
+    "bytes": 43404,
+    "files": 7,
+    "withheld": 0,
+    "cut": 0,
+    "against": "base",
+    "fingerprint": "ea188f0e76cb77f777a4c7c35e138df5497af136",
+    "fill": "tiers-shares/1",
+    "manifest": "76b882ae63538ebb149cd87fdabffa6dd1d11bc86b9d6dc44449a0abddd5da7b",
+    "truncated": 4,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "test": 0,
+      "source": 0,
+      "other": 0
+    }
+  }
+}

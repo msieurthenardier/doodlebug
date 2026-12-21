@@ -249,7 +249,7 @@ labelled as such.
   - Local runs diff against the merge base with a target branch, so committed branch work is
     included.
   - Checked on real output: a red-first run in the-one stores source files.
-- [ ] Flight 3: **Measure.**
+- [x] Flight 3: **Measure.**
   - A harness turns records into training and evaluation examples.
   - It runs the time split and scores the stock model, with N, before any training exists.
   - It answers whether the data can support a comparison, before the training machinery is

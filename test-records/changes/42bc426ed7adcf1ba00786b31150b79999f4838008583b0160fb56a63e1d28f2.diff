@@ -1,0 +1,948 @@
+diff --git a/src/doodlebug/measure.py b/src/doodlebug/measure.py
+new file mode 100644
+index 0000000..836b9f6
+--- /dev/null
++++ b/src/doodlebug/measure.py
+@@ -0,0 +1,223 @@
++"""Evaluation cases from a project's results records (Mission 02, Flight 3).
++
++A case is one failing tested state under one key, with the usable labels (failing test ids) it
++carries, the stored change or trace that belongs to that state, and the tree it is ranked at.
++Usability is decided by ``results.usable``, the check ``dbug status`` uses, over the facts
++``results.collect`` reads. This module imports only ``results``, ``git``, ``config`` and
++``errors`` (never ``runstate``, the engine, the pipeline or ``report``), writes nothing and loads
++no model.
++"""
++
++from __future__ import annotations
++
++import json
++from collections.abc import Mapping
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from doodlebug import git, results
++from doodlebug.errors import GitError, UsageError
++
++GROUPS = ("new", "existing", "unknown")
++
++
++def _group(new: bool | None) -> str:
++    return "unknown" if new is None else ("new" if new else "existing")
++
++
++@dataclass(frozen=True)
++class Label:
++    id: str
++    group: str  # "new" | "existing" | "unknown"
++
++
++@dataclass(frozen=True)
++class Case:
++    key: Mapping[str, Any]
++    key_text: str
++    state: str
++    created: str  # the earliest `created` of its records
++    records: int
++    labels: tuple[Label, ...]
++    source: str | None  # the file name of the record that supplies the change or trace
++    commit: str
++    base: str | None
++    against: str | None
++    change_hash: str | None
++    manifest_hash: str | None
++    trace: results.Trace | None
++    stored: str  # "diff" | "over_budget" | "trace" | "none"
++    tree: str | None = None
++    tree_from: str | None = None  # "commit" | "base" | None
++
++
++@dataclass(frozen=True)
++class CaseSet:
++    cases: tuple[Case, ...]
++    counts: Mapping[str, Any]
++    notes: tuple[str, ...]
++    partial: bool
++
++
++def key_text(key: Mapping[str, Any]) -> str:
++    """Canonical JSON of a record key, as status writes it."""
++    return json.dumps(dict(key), sort_keys=True, separators=(",", ":"))
++
++
++def _newest(rec: results.RecordFacts) -> tuple[str, str]:
++    return (rec.created, rec.name)
++
++
++class _Acc:
++    """One case while records are folded in."""
++
++    def __init__(self) -> None:
++        self.recs: dict[str, results.RecordFacts] = {}
++        self.labels: dict[str, tuple[tuple[str, str], bool | None]] = {}
++
++    def add(self, rec: results.RecordFacts, i: str, new: bool | None) -> None:
++        self.recs[rec.name] = rec
++        order = _newest(rec)
++        have = self.labels.get(i)
++        if have is None or order > have[0]:
++            self.labels[i] = (order, new)
++
++
++def cases(
++    repo: git.Repo | None,
++    directory: Path | str,
++    *,
++    max_files: int = results.MAX_FILES,
++    max_bytes: int = results.MAX_READ,
++) -> CaseSet:
++    """The cases of the records in ``directory``; ``repo`` (or None) resolves each case's tree."""
++    col = results.collect(directory, max_files=max_files, max_bytes=max_bytes)
++    counts: dict[str, Any] = {
++        "usable_entries": 0,
++        "unmapped": 0,
++        "unpaired": 0,
++        "change_unreadable": 0,
++        "manifest_unreadable": 0,
++        "no_tree": 0,
++        "records": len(col.records),
++        "stored": {"diff": 0, "over_budget": 0, "trace": 0, "none": 0},
++    }
++    ok = [results.usable(f.id, f.tag, f.states, col.flakes) for f in col.failing]
++    counts["usable_entries"] = sum(ok)
++    counts["unmapped"] = sum(1 for f, u in zip(col.failing, ok, strict=True) if u and f.id is None)
++
++    accs: dict[tuple[str, str], _Acc] = {}
++    texts: dict[str, Mapping[str, Any]] = {}
++    for rec in col.records:
++        kt = key_text(rec.key)
++        texts[kt] = rec.key
++        states = dict(rec.attempts)
++        for idx in rec.failing:
++            f = col.failing[idx]
++            if f.id is None or not ok[idx]:
++                continue
++            for n in f.attempts:
++                st = states.get(n, f"~{rec.name}")
++                accs.setdefault((kt, st), _Acc()).add(rec, f.id, f.new)
++
++    def failing_states(rec: results.RecordFacts) -> set[str]:
++        out: set[str] = set()
++        for idx in rec.failing:
++            out |= col.failing[idx].states
++        return out
++
++    trees: dict[str, str | None] = {}
++
++    def resolve(rev: str | None) -> str | None:
++        if rev is None or repo is None:
++            return None
++        if rev not in trees:
++            try:
++                trees[rev] = git.resolve_commit(repo, rev)
++            except (GitError, UsageError):
++                trees[rev] = None
++        return trees[rev]
++
++    built: list[Case] = []
++    for (kt, st), acc in accs.items():
++        members = sorted(acc.recs.values(), key=_newest)
++        newest = members[-1]
++        supplying: list[results.RecordFacts] = []
++        for rec in members:
++            if rec.change is None and rec.trace is None:
++                continue
++            fp = rec.change.fingerprint if rec.change is not None else None
++            if fp == st or (fp is None and len(failing_states(rec)) == 1):
++                supplying.append(rec)
++            else:
++                counts["unpaired"] += 1
++        # a stored diff before a trace, then the newest
++        supplying.sort(key=lambda r: (bool(r.change is not None and r.change.hash), _newest(r)))
++        winner = supplying[-1] if supplying else None
++        source = against = change_hash = manifest_hash = trace = None
++        stored = "none"
++        commit, base = newest.commit, newest.base
++        if winner is not None:
++            source, commit, base = winner.name, winner.commit, winner.base
++            ch = winner.change
++            trace = winner.trace
++            if ch is not None:
++                against = ch.against
++            if ch is not None and ch.hash:
++                _, why = results.read_change(directory, ch.hash)
++                if why is None:
++                    stored, change_hash = "diff", ch.hash
++                    if ch.manifest:
++                        _, mwhy = results.read_manifest(directory, ch.manifest, ch.hash)
++                        if mwhy is None:
++                            manifest_hash = ch.manifest
++                        else:
++                            counts["manifest_unreadable"] += 1
++                else:
++                    counts["change_unreadable"] += 1
++                    stored = "trace" if trace is not None else "none"
++            elif ch is not None and ch.stored == "over_budget":
++                stored = "over_budget"
++            elif trace is not None:
++                stored = "trace"
++        counts["stored"][stored] += 1
++        tree, tree_from = resolve(commit), "commit"
++        if tree is None:
++            tree, tree_from = resolve(base), "base"
++        if tree is None:
++            tree_from = None
++            counts["no_tree"] += 1
++        labels = tuple(
++            Label(i, _group(new)) for i, (_, new) in sorted(acc.labels.items())
++        )
++        built.append(
++            Case(
++                key=texts[kt],
++                key_text=kt,
++                state=st,
++                created=members[0].created,
++                records=len(members),
++                labels=labels,
++                source=source,
++                commit=commit,
++                base=base,
++                against=against,
++                change_hash=change_hash,
++                manifest_hash=manifest_hash,
++                trace=trace,
++                stored=stored,
++                tree=tree,
++                tree_from=tree_from,
++            )
++        )
++    built.sort(key=lambda c: (c.created, c.key_text, c.state))
++    by_group = dict.fromkeys(GROUPS, 0)
++    for c in built:
++        for lb in c.labels:
++            by_group[lb.group] += 1
++    counts["cases"] = len(built)
++    counts["keys"] = len({c.key_text for c in built})
++    counts["labels"] = by_group
++    notes = list(col.notes)
++    for name, text in (
+diff --git a/src/doodlebug/results.py b/src/doodlebug/results.py
+index b97c42f..f0e7f9a 100644
+--- a/src/doodlebug/results.py
++++ b/src/doodlebug/results.py
+@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
+ from dataclasses import dataclass, field, replace
+ from datetime import UTC, datetime
+ from pathlib import Path
+-from typing import Any
++from typing import Any, NamedTuple
+ from urllib.parse import urlsplit
+ 
+ from doodlebug import __version__, git, runstate
+@@ -2336,6 +2336,33 @@ def load_records(
+     return records, scan.notes(), scan.skipped
+ 
+ 
++class Failing(NamedTuple):
++    """One failing entry of one record: its id (None when unmapped), tag, ``new`` flag (None for
++    version 1), the states it failed in and the attempt numbers it failed in."""
++
++    id: str | None
++    tag: str
++    new: bool | None
++    states: frozenset[str]
++    attempts: frozenset[int]
++
++
++def _attempt_state(attempt: Attempt, v2: bool, name: str) -> str:
++    """The tested state of an attempt: its fingerprint (version 2), else a per-file stand-in."""
++    fp = attempt.fingerprint if v2 else None
++    return fp if fp is not None else f"~{name}"
++
++
++def usable(id: str | None, tag: str, states: Iterable[str], flakes: Iterable[tuple[str, str]]) -> bool:
++    """Whether a failing entry is usable: not tagged flaky, broken_base or infra, and (when it has
++    an id) not a verified flake in any state it failed in. The one rule status and measure share."""
++    if tag in ("flaky", "broken_base", "infra"):
++        return False
++    if id is not None and any((id, st) in flakes for st in states):
++        return False
++    return True
++
++
+ class _Facts:
+     """The small facts flake derivation and the summary need, reduced from each record as it is
+     read (a record is not kept)."""
+@@ -2350,7 +2377,7 @@ class _Facts:
+         self.within: set[tuple[str, str]] = set()
+         self.flakes: set[tuple[str, str]] = set()  # (id, state)
+         self.across: set[str] = set()
+-        self.failing: list[tuple] = []  # (id, tag, new, states) per failing entry
++        self.failing: list[Failing] = []
+         self.hashes: set[str] = set()
+         self.manifests: dict[str, str] = {}  # manifest hash -> the diff hash it names
+         self.withheld: dict[tuple[str, str], tuple[Mapping[str, int], Mapping[str, int]]] = {}
+@@ -2363,10 +2390,11 @@ class _Facts:
+         self.attempts += len(rec.attempts)
+         v2 = rec.version >= 2
+         info = {a.n: (a.fingerprint if v2 else None, v2 and a.changed) for a in rec.attempts}
++        by_n = {a.n: a for a in rec.attempts}
+ 
+         def state(n: int) -> str:
+-            fp = info.get(n, (None, False))[0]
+-            return fp if fp is not None else f"~{name}"
++            a = by_n.get(n)
++            return _attempt_state(a, v2, name) if a is not None else f"~{name}"
+ 
+         def eligible(n: int) -> bool:
+             fp, changed = info.get(n, (None, True))
+@@ -2375,12 +2403,14 @@ class _Facts:
+         per: dict[int, tuple[set[str], set[str]]] = {}
+         for e in rec.tests:
+             states: set[str] = set()
++            failed_in: set[int] = set()
+             for o in e.outcomes:
+                 failing = any(r in FAILING for r in o.results)
+                 passed = "passed" in o.results
+                 st = state(o.attempt)
+                 if failing:
+                     states.add(st)
++                    failed_in.add(o.attempt)
+                 if e.id is None:
+                     continue
+                 fails, passes = per.setdefault(o.attempt, (set(), set()))
+@@ -2394,7 +2424,9 @@ class _Facts:
+                 if eligible(o.attempt):
+                     self.expensive.setdefault((e.id, st), set()).add(e.expensive)
+             if states:
+-                self.failing.append((e.id, e.tag, e.new if v2 else None, frozenset(states)))
++                self.failing.append(
++                    Failing(e.id, e.tag, e.new if v2 else None, frozenset(states), frozenset(failed_in))
++                )
+         used = 0
+         for a in rec.attempts:
+             ran = a.ran if v2 else None
+@@ -2476,6 +2508,83 @@ class _Facts:
+         return False
+ 
+ 
++class RecordFacts(NamedTuple):
++    """What measure keeps of one record: no tests, only these facts."""
++
++    name: str
++    key: Mapping[str, Any]
++    created: str
++    commit: str
++    base: str | None
++    change: Change | None
++    trace: Trace | None
++    attempts: tuple[tuple[int, str], ...]  # (n, state) per attempt
++    failing: range  # indexes into ``Collected.failing``
++
++
++@dataclass(frozen=True)
++class Collected:
++    records: tuple[RecordFacts, ...]
++    failing: tuple[Failing, ...]
++    flakes: frozenset[tuple[str, str]]
++    notes: tuple[str, ...]
++    partial: bool
++    skipped: int
++
++
++def collect(
++    directory: Path | str, *, max_files: int = MAX_FILES, max_bytes: int = MAX_READ
++) -> Collected:
++    """Read ``directory`` as status does (same order and bounds), feed every record to one
++    ``_Facts`` and keep a small fact per record. Never raises on a file's content."""
++    scan = _Scan()
++    facts = _Facts()
++    kept: list[RecordFacts] = []
++    for name, rec in _read_records(directory, scan, max_files, max_bytes):
++        start = len(facts.failing)
++        facts.add(rec, name)
++        v2 = rec.version >= 2
++        kept.append(
++            RecordFacts(
++                name=name,
++                key=dict(rec.key),
++                created=rec.created,
++                commit=rec.commit,
++                base=rec.base,
++                change=rec.change,
++                trace=rec.trace,
++                attempts=tuple((a.n, _attempt_state(a, v2, name)) for a in rec.attempts),
++                failing=range(start, len(facts.failing)),
++            )
++        )
++    facts.finish()
++    return Collected(
++        records=tuple(kept),
++        failing=tuple(facts.failing),
++        flakes=frozenset(facts.flakes),
++        notes=tuple(scan.notes()),
++        partial=scan.partial,
++        skipped=scan.skipped,
++    )
++
++
++def read_change(directory: Path | str, h: str) -> tuple[str | None, str | None]:
++    """``runstate.read_change``: ``(diff text, None)`` or ``(None, reason)``."""
++    return runstate.read_change(directory, h)
++
++
++def read_manifest(
++    directory: Path | str, h: str, diff_hash: str
++) -> tuple[change_mod.Manifest | None, str | None]:
++    """``runstate.read_manifest``: ``(Manifest, None)`` or ``(None, reason)``."""
++    return runstate.read_manifest(directory, h, diff_hash)
++
++
++def path_ok(path: str) -> bool:
++    """``runstate.path_ok``: whether a path may be recorded."""
++    return runstate.path_ok(path)
++
++
+ def derive_flakes(records: Iterable[Record]) -> dict[str, FlakeEvidence]:
+     """The verified flakes in ``records``, by test id. A test id is a verified flake when:
+ 
+@@ -2589,11 +2698,10 @@ def summarize(
+     out["versions"] = dict(scan.versions)
+     out["verified_flakes"] = len(flakes)
+     usable_ids: set[str] = set()
+-    for i, tag, new, states in facts.failing:
++    for f in facts.failing:
++        i, tag, new = f.id, f.tag, f.new
+         out["failures"][tag if tag in TAGS else "unknown"] += 1
+-        if tag in ("flaky", "broken_base", "infra"):
+-            continue
+-        if i is not None and any((i, st) in flake_keys for st in states):
++        if not usable(i, tag, f.states, flake_keys):
+             continue
+         u = out["usable"]
+         u["total"] += 1
+@@ -2677,6 +2785,14 @@ __all__ = [
+     "FlakeEvidence",
+     "derive_flakes",
+     "load_records",
++    "Failing",
++    "RecordFacts",
++    "Collected",
++    "collect",
++    "usable",
++    "read_change",
++    "read_manifest",
++    "path_ok",
+     "summarize",
+     "file_name",
+     "new_record",
+diff --git a/tests/test_measure.py b/tests/test_measure.py
+new file mode 100644
+index 0000000..5b50329
+--- /dev/null
++++ b/tests/test_measure.py
+@@ -0,0 +1,171 @@
++"""Evaluation cases (``doodlebug.measure``): hand-built record directories, no model."""
++
++import ast
++import subprocess
++from dataclasses import replace
++from pathlib import Path
++
++from doodlebug import git, measure, results
++from doodlebug.results import Change, Trace
++from tests.conftest import commit as commit_
++from tests.test_summary import A, B, C, F, P, _stored, attempt, entry, rec, v1, write
++
++D = "d" * 40
++T1, T2, T3 = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"
++
++
++def r(run_id, attempts, tests, *, created=T1, key=None, commit=A, base=None, **kw):
++    return replace(
++        rec(run_id, attempts, tests, **kw),
++        created=created,
++        key=key or {"pr": 7},
++        commit=commit,
++        base=base,
++    )
++
++
++def test_usable_is_the_one_rule():
++    assert results.usable("a", "unknown", {A}, set())
++    assert results.usable(None, "real", {A}, {("a", A)})
++    for tag in ("flaky", "broken_base", "infra"):
++        assert not results.usable("a", tag, {A}, set())
++    assert not results.usable("a", "unknown", {A, B}, {("a", B)})
++    assert results.usable("a", "unknown", {A}, {("a", B)})
++
++
++def parity_dir(tmp_path):
++    d = tmp_path / "res"
++    # a flake by retry (one attempt fails and passes), a flake across attempts on one state
++    write(d, "a1.json", r("1", [attempt(1, A, ["retry", "x", "g"])], [
++        entry("retry", (1, F + P), new=True),
++        entry("x", (1, F), new=False),
++        entry("g", (1, F), new=False),
++    ], created=T1))  # fmt: skip
++    write(d, "a2.json", r("2", [attempt(1, A, ["x"]), attempt(2, A, ["x"])], [
++        entry("x", (1, F), (2, P), new=False),
++        entry("t", (1, F), tag="flaky"),
++        entry(None, (1, F)),
++    ], created=T2))  # fmt: skip
++    write(d, "a3.json", r("3", [attempt(1, B, ["g"])], [entry("g", (1, F), new=True)], created=T3))
++    write(d, "a4.json", r("4", [attempt(1, B, ["g"])], [entry("g", (1, F), new=True)], created=T3))
++    write(d, "a5.json", v1("5", [entry("old", (1, F)), entry("fl", (1, F), tag="flaky")]))
++    (d / "bad.json").write_text("{nope")
++    return d
++
++
++def test_usable_entries_equal_status(tmp_path):
++    d = parity_dir(tmp_path)
++    s = results.summarize(d)["usable"]
++    cs = measure.cases(None, d)
++    assert cs.counts["usable_entries"] == s["total"]
++    # retry/x are flakes, t is tagged; usable: g (a1), the unmapped one, g twice, old
++    assert s["total"] == 5 and cs.counts["unmapped"] == 1
++    ids = {lb.id for c in cs.cases for lb in c.labels}
++    assert ids == {"g", "old"}
++    assert cs.counts["records"] == 5 and len(cs.notes) == 1
++
++
++def test_cases_merge_across_records_and_have_groups(tmp_path):
++    cs = measure.cases(None, parity_dir(tmp_path))
++    by = {(c.state): c for c in cs.cases if c.state in (A, B)}
++    assert by[A].records == 1 and by[A].labels == (measure.Label("g", "existing"),)
++    assert by[B].records == 2 and by[B].labels == (measure.Label("g", "new"),)
++    old = [c for c in cs.cases if c.state.startswith("~")]
++    assert len(old) == 1 and old[0].labels == (measure.Label("old", "unknown"),)
++    assert [(c.created, c.key_text, c.state) for c in cs.cases] == sorted(
++        (c.created, c.key_text, c.state) for c in cs.cases
++    )
++    assert cs.counts["cases"] == 3 and cs.counts["keys"] == 1
++    assert cs.counts["labels"] == {"new": 1, "existing": 1, "unknown": 1}
++
++
++def test_an_entry_failing_in_two_states_is_a_label_of_both_or_neither(tmp_path):
++    d = tmp_path / "res"
++    write(d, "a.json", r("1", [attempt(1, A, ["y"]), attempt(2, B, ["y"])], [
++        entry("y", (1, F), (2, F)),
++    ]))  # fmt: skip
++    cs = measure.cases(None, d)
++    assert {c.state for c in cs.cases} == {A, B} and cs.counts["usable_entries"] == 1
++    write(d, "b.json", r("2", [attempt(1, B, ["y"]), attempt(2, B, ["y"])], [
++        entry("y", (1, F), (2, P)),
++    ], key={"pr": 8}))  # fmt: skip  # a flake on B: y is wholly unusable
++    cs = measure.cases(None, d)
++    assert cs.cases == () and cs.counts["usable_entries"] == 0
++
++
++def test_the_newest_flag_wins_by_created_not_by_name(tmp_path):
++    d = tmp_path / "res"
++    write(d, "z.json", r("1", [attempt(1, A, ["k"])], [entry("k", (1, F), new=True)], created=T1))
++    write(d, "a.json", r("2", [attempt(1, A, ["k"])], [entry("k", (1, F), new=False)], created=T2))
++    (c,) = measure.cases(None, d).cases
++    assert c.labels == (measure.Label("k", "existing"),) and c.created == T1 and c.records == 2
++
++
++def test_a_change_pairs_by_fingerprint_and_the_newest_wins(tmp_path):
++    d = tmp_path / "res"
++    ch1, h1, m1 = _stored(d, "one", fp=A)
++    ch2, h2, m2 = _stored(d, "two", fp=A)
++    other, _, _ = _stored(d, "three", fp=B)  # another state's change: not this one's
++    write(d, "z.json", r("1", [attempt(1, A)], [entry("k", (1, F))], change=ch1, created=T1))
++    write(d, "a.json", r("2", [attempt(1, A)], [entry("k", (1, F))], change=ch2, created=T2))
++    write(d, "m.json", r("3", [attempt(1, A)], [entry("k", (1, F))], change=other, created=T3))
++    cs = measure.cases(None, d)
++    (c,) = cs.cases
++    assert (c.stored, c.change_hash, c.manifest_hash, c.source) == ("diff", h2, m2, "a.json")
++    assert c.records == 3 and c.against == "head" and cs.counts["unpaired"] == 1
++    assert cs.counts["stored"]["diff"] == 1 and any("did not pair" in n for n in cs.notes)
++
++
++def test_a_change_without_a_fingerprint_pairs_with_one_failing_state(tmp_path):
++    d = tmp_path / "res"
++    ch, h, _ = _stored(d, "old", fp=None)
++    ch = replace(ch, manifest=None)
++    # two failing attempts with no fingerprint share one state: the change is paired
++    write(d, "a.json", r("1", [attempt(1, None), attempt(2, None)], [
++        entry("k", (1, F), (2, F)),
++    ], change=ch))  # fmt: skip
++    (c,) = measure.cases(None, d).cases
++    assert c.stored == "diff" and c.change_hash == h and c.manifest_hash is None
++    # two failing states: ambiguous, so unpaired (counted once per record and state)
++    d2 = tmp_path / "res2"
++    write(d2, "a.json", r("1", [attempt(1, A), attempt(2, B)], [
++        entry("k", (1, F)), entry("j", (2, F)),
++    ], change=ch))  # fmt: skip
++    cs = measure.cases(None, d2)
++    assert cs.counts["unpaired"] == 2 and {c.stored for c in cs.cases} == {"none"}
++
++
++def test_a_fingerprint_mismatch_supplies_nothing(tmp_path):
++    d = tmp_path / "res"
++    ch, _, _ = _stored(d, "x", fp=B)
++    write(d, "a.json", r("1", [attempt(1, A)], [entry("k", (1, F))], change=ch))
++    write(d, "b.json", r("2", [attempt(1, A)], [entry("k", (1, F))]))  # no change: not unpaired
++    cs = measure.cases(None, d)
++    assert cs.counts["unpaired"] == 1 and cs.cases[0].stored == "none" and cs.cases[0].source is None
++
++
++def test_unreadable_diffs_and_manifests(tmp_path):
++    d = tmp_path / "res"
++    ch, h, m = _stored(d, "x", fp=A)
++    (d / "changes" / f"{h}.diff").write_bytes(b"edited\n")
++    write(d, "a.json", r("1", [attempt(1, A)], [entry("k", (1, F))], change=ch))
++    cs = measure.cases(None, d)
++    assert cs.cases[0].stored == "none" and cs.counts["change_unreadable"] == 1
++    d2 = tmp_path / "res2"
++    ch, h, m = _stored(d2, "y", fp=A)
++    (d2 / "changes" / f"{m}.json").write_bytes(b"{}")
++    write(d2, "a.json", r("1", [attempt(1, A)], [entry("k", (1, F))], change=ch))
++    cs = measure.cases(None, d2)
++    c = cs.cases[0]
++    assert (c.stored, c.change_hash, c.manifest_hash) == ("diff", h, None)
++    assert cs.counts["manifest_unreadable"] == 1
++
++
++def test_over_budget_and_trace(tmp_path):
++    d = tmp_path / "res"
++    trace = Trace(("a.py", "b.py"), 3, 1, 0)
++    over = Change(None, 0, 0, 0, 0, "head", fingerprint=A, stored="over_budget")
++    write(d, "a.json", r("1", [attempt(1, A)], [entry("k", (1, F))], change=over, key={"pr": 1}))
++    write(d, "b.json", replace(r("2", [attempt(1, A)], [entry("k", (1, F))], key={"pr": 2}),
++                               trace=trace))  # fmt: skip
++    write(d, "c.json", replace(
+diff --git a/missions/02-learn-from-test-runs/flights/03-measure/flight-log.md b/missions/02-learn-from-test-runs/flights/03-measure/flight-log.md
+index 2990da5..3352fda 100644
+--- a/missions/02-learn-from-test-runs/flights/03-measure/flight-log.md
++++ b/missions/02-learn-from-test-runs/flights/03-measure/flight-log.md
+@@ -74,6 +74,38 @@ Spec approved by the owner on 2026-12-20. The flight is `ready`.
+ 
+ ## Leg Progress
+ 
++### Flight Director Notes
++- **2026-12-20, the flight starts** on `flight/03-measure`, from `main` at `dd4cbca`, after the
++  owner merged spec PR #9 and asked to "run agentic workflow". The status is now `in-flight`.
++  The crew file is `.flightops/agent-crews/leg-execution.md`, with Developer and Reviewer on
++  Sonnet.
++- **Leg 1 `cases`, designed.**
++  - Checked against the real records: every failing record has exactly one failing attempt.
++    The-one has 17 failing states, with 10 changes paired by fingerprint and 8 0.2.0 changes
++    with no fingerprint. doodlebug has 10 states, with 14 changes paired and 1 with no
++    fingerprint. No change is mismatched.
++  - **Refinement:** an attempt with no fingerprint takes status's `~<file name>` stand-in, so
++    it is one case per record, not per attempt. This matches how status groups flake evidence.
++  - **Risk tier: high.** It refactors `summarize`'s usable rule, which status's existing
++    consumers depend on, and adds a shared reader. A design review runs.
++- **Leg 1 design review, cycle 1** (Developer, Sonnet): **approve with changes**, with three
++  highs:
++  - "newest" was read order (by key), so it is now `created`;
++  - no-fingerprint pairing now counts states, not attempts;
++  - the entry list is shared through a `Failing` NamedTuple rather than recomputed.
++
++  All of them, and the mediums, are folded in. These were clarifications of the leg's own rules,
++  with no change to the flight's design, so there is no second cycle. The leg is `ready`.
++- **Leg 1 design review, cycle 1** (Developer, Sonnet): **approve with changes**, with three
++  highs:
++  - "newest" was read order (by key), so it is now `created`;
++  - no-fingerprint pairing now counts states, not attempts;
++  - the entry list is shared through a `Failing` NamedTuple rather than recomputed.
++
++  All of them, and the mediums, are folded in. These were clarifications of the leg's own rules,
++  with no change to the flight's design, so there is no second cycle. The leg is `ready`.
++
++
+ ## Decisions
+ 
+ ## Deviations
+diff --git a/missions/02-learn-from-test-runs/flights/03-measure/flight.md b/missions/02-learn-from-test-runs/flights/03-measure/flight.md
+index d3e6b80..9b02a84 100644
+--- a/missions/02-learn-from-test-runs/flights/03-measure/flight.md
++++ b/missions/02-learn-from-test-runs/flights/03-measure/flight.md
+@@ -1,6 +1,6 @@
+ # Flight: Measure
+ 
+-**Status**: ready
++**Status**: in-flight
+ **Mission**: [Learn from test runs](../../mission.md)
+ 
+ ## Contributing to Criteria
+diff --git a/missions/02-learn-from-test-runs/flights/03-measure/legs/01-cases.md b/missions/02-learn-from-test-runs/flights/03-measure/legs/01-cases.md
+new file mode 100644
+index 0000000..07d58b3
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/03-measure/legs/01-cases.md
+@@ -0,0 +1,129 @@
++# Leg: cases
++
++**Status**: in-flight
++**Flight**: [Measure](../flight.md)
++
++## Objective
++Turn a project's records into evaluation cases. Each case is one failing tested state, with
++these parts:
++- its usable labels, each in a group (new, existing or unknown);
++- the stored change or trace that belongs to that state;
++- the tree it will be ranked at.
++
++Usability is decided exactly as `dbug status` decides it, through one shared check. Measure's
++count of usable entries equals status's `usable.total`. This leg adds `src/doodlebug/measure.py`,
++with case building only, and no command yet. The queries, metric, ranking and report are later
++legs.
++
++## Context
++- **The design:** flight DD1 (module, imports, layering), DD2 (two-stage usability, the unit,
++  pairing a change to its state, groups) and DD4 (the tree). Read them first.
++- **How status decides usable** (`results.summarize`):
++  1. `_read_records` (newest file name first, bounded by `MAX_FILES` and `MAX_READ`);
++  2. `_Facts.add` for each record;
++  3. `facts.finish()`, which fills `facts.flakes` with `(id, state)` pairs;
++  4. a filter over `facts.failing`, which holds `(id, tag, new, states)` per failing entry.
++     The entry is not usable when its tag is `flaky`, `broken_base` or `infra`, or when `id` is
++     not None and any of its states is in `flakes`.
++
++  `states` is the set of states the entry failed in. A state is the attempt's `fingerprint`, or
++  the stand-in `~<file name>` for an attempt that has none (`_Facts.add`'s `state()`).
++- **What the real data looks like** (checked 2026-12-20 with `results.load_records`):
++
++  | Records | Total | Failing states | Failing attempts per failing record | Changes paired by fingerprint | Changes with no fingerprint (0.2.0) | Mismatched |
++  |---|---|---|---|---|---|---|
++  | the-one, `workspaces/rec/the-one/.doodlebug/results` | 73 | 17 distinct (18 failing records) | always 1 | 10 | 8 | 0 |
++  | doodlebug, `test-records/` | 54 | 10 distinct (15 failing records) | always 1 | 14 | 1 | 0 |
++
++  So the same state does recur across records, and the merge in AC4 is real. The stored kinds
++  are 10 diffs and 8 `over_budget` traces for the-one, and 7 diffs and 8 `over_budget` traces
++  for doodlebug.
++- **"Newest" means the latest `created`,** with ties broken by the later file name. The read
++  order (file name, newest first) is only a deterministic iteration order. File names are
++  `{key}-{run}.json`, so they are not chronological.
++
++  status reports 41 usable entries for the-one. Run `dbug status` to get the current number for
++  `test-records/`.
++- **Every record's `commit` exists in both repositories** (flight log, design review cycle 1).
++- **The layering rule** (CLAUDE.md): `results` imports no engine code, and `report.py` is today
++  the one module that joins the cache and the records. `measure.py` becomes the second in leg
++  `rank-and-report`. In this leg it imports only `results`, `git`, `config` and `errors`.
++
++## Inputs
++- `src/doodlebug/results.py`:
++  - `_read_records`, `_Scan`, `_Facts` (`add`, `finish`, `failing`, `flakes`) and `summarize`
++    (its usable filter loop, `for i, tag, new, states in facts.failing:`);
++  - `results_dir`, `Record`, `Attempt`, `Entry`, `Change` and `Trace`;
++  - `MAX_FILES` and `MAX_READ`.
++- `src/doodlebug/runstate.py`: `read_change`, `read_manifest` and `path_ok`.
++- `src/doodlebug/git.py`: `resolve_commit`, which raises `GitError` for an unknown revision.
++- Tests: `tests/test_summary.py`, which has the `summarize` tests and its hand-built directory
++  helpers (`fixture_dir`), and `tests/test_results.py`, which has record builders.
++
++## Outputs
++- In `results.py`:
++  - `usable(id, tag, states, flakes) -> bool`, the shared check;
++  - `collect(directory, *, max_files, max_bytes) -> Collected`, the two-stage reader;
++  - `read_change`, `read_manifest` and `path_ok`, thin wrappers over `runstate`'s.
++- `src/doodlebug/measure.py` with `Label`, `Case`, `CaseSet` and `cases(...)`.
++- `tests/test_measure.py`.
++
++## Acceptance Criteria
++- [ ] **AC1, one usable check.**
++  - `results.usable(id, tag, states, flakes)` returns False when `tag` is `flaky`,
++    `broken_base` or `infra`, or when `id` is not None and `(id, st) in flakes` for any `st` in
++    `states`. Otherwise it returns True.
++  - `summarize` calls it in its usable loop and keeps no copy of the rule.
++  - Every existing `summarize` test passes unchanged.
++- [ ] **AC2, the two-stage reader.** `results.collect(directory, *, max_files=MAX_FILES,
++  max_bytes=MAX_READ)` works in three steps:
++  1. it reads through `_read_records` (the same order and bounds as status);
++  2. it feeds every record to one `_Facts`;
++  3. it keeps a small per-record fact. It then calls `finish()`.
++
++  **One source of truth for entries.** `_Facts.failing` becomes a tuple of a NamedTuple
++  `Failing(id, tag, new, states, attempts)`. The first four fields are today's, and `attempts`
++  is the frozenset of attempt numbers the entry failed in. `summarize` reads the first four by
++  name, and its output is unchanged. `collect` does not recompute the entry loop. Each
++  `RecordFacts` names its slice of the shared list (`failing: range` of indexes) instead of
++  keeping a copy.
++
++  It returns a frozen `Collected` (tuples and frozensets, no lists) with these fields:
++  - `records`: a tuple of `RecordFacts`, in read order;
++  - `failing`: the shared tuple of `Failing`;
++  - `flakes`: the `frozenset` of `(id, state)` after `finish()`;
++  - `notes`: `_Scan.notes()`;
++  - `partial: bool`;
++  - `skipped: int`.
++
++  **`RecordFacts`** holds:
++  - `name` (the file name), `key` (the mapping), `created`, `commit`, `base`;
++  - `change` (the `Change` or None) and `trace` (the `Trace` or None);
++  - `attempts`: per attempt, its `n` and `state`. Factor the state into a module function,
++    `_attempt_state(attempt, v2, name)`, used by both `_Facts.add` and `collect`: the
++    fingerprint for a version 2 attempt that has one, else `~<file name>`;
++  - `failing`: a `range` into `Collected.failing`.
++
++  A record is not kept beyond these facts. **Memory is bounded:** at most `MAX_FILES` records,
++  a `Trace` at most `MAX_TRACE` bytes of paths, and a `Change` a few fields. `collect` raises nothing on a file's content: an
++  unreadable or invalid file is counted, exactly as status counts it.
++- [ ] **AC3, the wrappers.** `results.read_change`, `results.read_manifest` and
++  `results.path_ok` call `runstate`'s, with the same signatures (`read_manifest(directory, h,
++  diff_hash)`), and return the same results. `measure.py` never imports `runstate`. A new AST
++  test, modelled on `test_results_imports_no_engine_cache_or_semantic` in
++  `tests/test_results.py`, checks that `measure.py` imports none of `runstate`, `engine`,
++  `report` or `pipeline` in this leg. Leg `rank-and-report` relaxes it to allow `engine`.
++- [ ] **AC4, the cases.** `measure.cases(repo, directory, *, max_files=..., max_bytes=...) ->
++  CaseSet` builds on `collect`.
++  - **A usable entry** is one where `results.usable(...)` returns True.
++  - **A case is keyed by (key, state).** The key is canonical JSON of the record's key, as
++    `_Facts.over_keys` writes it. The state is the attempt's state. Cases are merged across
++    records.
++  - **Labels:** for every usable entry with an `id`, and every attempt it failed in, its id is
++    a label of the case for that attempt's state. An entry with no `id` (unmapped) is counted in
++    `CaseSet.counts["unmapped"]` and is never a label. A case with no labels does not exist.
++  - **Label groups:** `new` gives "new", False gives "existing", and None gives "unknown". When
++    records of one case disagree on an id's flag, the newest record's flag wins (latest
++    `created`, then file name).
++  - **The case's fields:**
++    - `key` (the mapping) and `key_text`;
+diff --git a/missions/02-learn-from-test-runs/flights/03-measure/legs/02-queries.md b/missions/02-learn-from-test-runs/flights/03-measure/legs/02-queries.md
+new file mode 100644
+index 0000000..0f5be0e
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/03-measure/legs/02-queries.md
+@@ -0,0 +1,136 @@
++# Leg: queries
++
++**Status**: ready
++**Flight**: [Measure](../flight.md)
++
++## Objective
++For each case from leg 1, build the queries the scorer will send and say what each could see.
++- **The diff query** is the stored diff text.
++- **The paths query** is the changed paths minus the test paths, one per line, so a label's own
++  file never leaks in.
++
++A query that cannot be built is a `no_query` with a reason. Each case also gets its coverage
++(flight DD8, except `pieces`, which comes from a search in leg `rank-and-report`). Nothing is
++ranked in this leg.
++
++## Context
++- **The design:** flight DD3 (queries) and DD8 (coverage). The cases, `Case` and `CaseSet`, are
++  leg 1's (`legs/01-cases.md`), in `src/doodlebug/measure.py`.
++- **How the engine reads a diff query** (`keyword.analyze(text, test_ids)`, called by
++  `engine.search` as `keyword.analyze(text, p.all_ids)`):
++  - diff-shaped text keeps only code files (`is_code`) that are not test ids;
++  - a diff with no such file is `no_query`, with reason "the diff changes no code files (only
++    tests, docs or support files)";
++  - a diff with no parseable file is "diff-shaped text with no file that could be parsed";
++  - plain text is a `text` query: all of its words are kept, and docs paths stay in it.
++- **Test ids are paths** (an id is the owner file's path). `discover.discover(repo, config,
++  rev)` lists the tests at a tree, and the config is read from the working tree, never from a
++  rev (CLAUDE.md).
++- **Where paths come from** (DD3):
++  - the manifest's entries (`change.Entry`: `path`, `kind` of `test`, `source` or `other`, and
++    `kept` of `whole`, `truncated` or `cut`);
++  - else the record's `Trace.paths`;
++  - else, for a 0.2.0 diff with no manifest, the paths in the diff's headers.
++- **Header paths are untrusted.** `keyword.parse_diff_signed` only reads `diff --git` lines
++  whose two halves are equal, plus `---`/`+++` pairs. A quoted path (`"a/..."`) is not unquoted.
++  `change._clean_path` rejects NUL, newline, CR, absolute paths and `..` or empty segments;
++  `runstate.path_ok` rejects deny-listed and secret-shaped names.
++- **Imports:** `measure.py` may also import `keyword` (pure: no cache, no model) and
++  `discover`. Only `runstate` and `results` may import `change` (CLAUDE.md), so a path check
++  reaches measure through a `results` wrapper.
++
++## Inputs
++- `src/doodlebug/measure.py` and `results.py` as leg 1 left them (`Case`, `CaseSet`, `cases`,
++  `results.read_change`, `results.read_manifest`, `results.path_ok`).
++- `src/doodlebug/keyword.py` (`analyze`, `is_code`, `parse_diff_signed`, `is_diff_shaped`),
++  `src/doodlebug/discover.py` (`discover`), `src/doodlebug/change.py` (`Entry`, `Manifest`,
++  `_clean_path`).
++- `tests/test_measure.py` from leg 1.
++
++## Outputs
++- `results.clean_path(path) -> bool`: True when `change._clean_path(path)` is None, the path
++  does not start with `"`, and `runstate.path_ok(path)` is True.
++- In `measure.py`:
++  - `test_ids_at(repo, config, tree) -> frozenset[str]`;
++  - `Queries`;
++  - `queries_for(case, directory, test_ids) -> Queries`;
++  - new `Case` fields: `change_files`, `change_cut` and `change_bytes`.
++- Tests in `tests/test_measure.py`.
++
++## Acceptance Criteria
++- [ ] **AC1, the tests at a tree.**
++  - `measure.test_ids_at(repo, config, tree)` returns the frozenset of ids
++    `discover.discover(repo, config, rev=tree)` finds. That is every discovered id, as the
++    engine's `p.all_ids`, whatever the scope.
++  - The caller caches the result per tree. `queries_for` never calls discovery itself.
++- [ ] **AC2, the change's size on the case.**
++  - `cases()` fills `change_files`, `change_cut` and `change_bytes` from the paired `Change`
++    (`files`, `cut`, `bytes`). They are None when the case has no paired change.
++  - Leg 1's tests still pass. Extend them only to check the new fields.
++- [ ] **AC3, the paths.** `queries_for` builds the case's changed paths, from the first source
++  that applies:
++  1. the manifest, when `manifest_hash` reads (`results.read_manifest(directory,
++     manifest_hash, change_hash)`): its entries' paths, plus `unlisted`;
++  2. else the `trace`: its `paths`, with `unlisted` from it;
++  3. else, when `stored == "diff"`: the header paths of the diff text
++     (`keyword.parse_diff_signed(text)[0]`'s keys).
++
++  Every path from source 3 goes through `results.clean_path`. One that fails is dropped and
++  counted in `unparsed`. Manifest and trace paths were checked when they were stored, so they
++  are used as read. `Queries.paths_from` says which source was used: `manifest`, `trace`,
++  `headers` or None.
++- [ ] **AC4, the test paths dropped** (no leak). A changed path is a test path when any of
++  these holds:
++  - it is in `test_ids`;
++  - its manifest entry has `kind == "test"`;
++  - it is one of the case's label ids. A label id is a test path by definition. This catches a
++    red-first test absent from the tree, which a trace or header source cannot mark.
++
++  The paths query is the remaining paths, sorted, joined by `\n`. If none remain, there is no
++  paths query: `paths_no_query = "test-only change"`. With no paths at all, it is `"no stored
++  change"`.
++- [ ] **AC5, the diff query.** When `stored == "diff"` and `results.read_change` returns the
++  text:
++  - `Queries.diff` is that text;
++  - `diff_no_query` is `keyword.analyze(text, test_ids).no_query`, or None.
++
++  This is the same function and the same id set the engine uses, so leg `rank-and-report` can
++  check that the engine agrees. When the diff cannot be read, `diff` is None, with
++  `diff_no_query = "change unreadable"`. With no stored diff, it is `"no stored diff"`.
++- [ ] **AC6, which query scores the case.**
++  - `Queries.source` is `"diff"` when `diff` is not None and `diff_no_query` is None.
++  - Else it is `"paths"` when `paths` is not None.
++  - Else it is None: the case is `no_query`, and the reason is the diff's, then the paths'.
++
++  A case whose diff is `no_query` but whose paths query exists has
++  `paths_rescue = True` (DD3: "no_query by diff yet scoreable by paths").
++- [ ] **AC7, labels in the change.** `Queries.labels_in_change` is the sorted tuple of the
++  case's label ids found among its changed paths, before the drop. This is the "free label"
++  count DD3 reports per group.
++- [ ] **AC8, coverage** (DD8, the parts known without a search). `Queries.coverage` has these
++  fields:
++  - `content_share`: `change_files / (change_files + change_cut)`, or None with no change or a
++    zero denominator;
++  - `source_present`, True when either holds:
++    - a manifest entry has `kind == "source"` and `kept` is not `cut`;
++    - with no manifest, a header path of a stored diff that is code (`keyword.is_code`) and
++      not a test path.
++
++    It is None when nothing is known;
++  - `stored_bytes`: `change_bytes`, or None;
++  - `over_budget`: `stored == "over_budget"`;
++  - `unlisted` and `unparsed`.
++- [ ] **AC9, bounds and safety.**
++  - `queries_for` reads at most one diff and one manifest, through the `results` wrappers.
++  - It writes nothing and starts no process.
++  - It returns the diff text only in the `Queries` it builds, for one case at a time. A `CaseSet`
++    never holds diff text.
++  - The layering test from leg 1 still passes. `measure.py` imports no `runstate`, `change`,
++    `engine`, `report` or `pipeline`.
++- [ ] **AC10, the checks.** `uv run pytest -m "not slow"` and ruff check and format pass.
++
++## Edge Cases
++- **A diff that changes only tests.** `diff_no_query` is the engine's "no code files" reason. The
++  paths query is also empty after the drop, so the case is `no_query`.
++- **A diff that changes only docs.** The diff query is `no_query`, but the paths query holds the
++  docs paths, so `paths_rescue` is True.

@@ -16,6 +16,7 @@ import signal
 import sys
 import time
 import warnings
+from datetime import UTC, datetime
 
 from doodlebug import (
     __version__,
@@ -24,6 +25,7 @@ from doodlebug import (
     git,
     junit,
     mapping,
+    measure,
     report,
     results,
     runstate,
@@ -220,6 +222,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("mcp", help="serve the query and status tools over MCP (stdio)")
     _common(c, rev=False)
+
+    ms = sub.add_parser(
+        "measure",
+        help="score the search on the results records' failures (read-only; may embed tests)",
+        description=(
+            "Rank each failing test of the results records' cases with the stock search and the "
+            "keyword search, at the case's own tree, and print the doodlebug.measure/1 report. "
+            "Needs a doodlebug.toml. It writes nothing into the repository; indexing writes the "
+            "per-user cache and may load the model."
+        ),
+    )
+    ms.add_argument(
+        "--all", action="store_true", help="rank every test, not only the expensive ones"
+    )
+    ms.add_argument("--keyword-only", action="store_true", help="skip the stock (fused) ranker")
+    ms.add_argument(
+        "--max-cases",
+        type=int,
+        default=measure.MAX_CASES,
+        metavar="N",
+        help=f"most cases to rank, by whole keys, newest first (default {measure.MAX_CASES})",
+    )
+    ms.add_argument(
+        "--html",
+        metavar="FILE",
+        help="also write the report as one self-contained page (not inside the repository "
+        "unless a .gitignore rule covers the path)",
+    )
+    _common(ms, rev=False)
 
     n = sub.add_parser(
         "init", help="write an annotated example doodlebug.toml (--print: just show it)"
@@ -486,6 +517,28 @@ def _run(args: argparse.Namespace) -> int:
         _dump(build())
     elif args.command == "status":
         _dump(report.status(repo=args.repo, config=args.config, rev=args.rev, scope=scope))
+    elif args.command == "measure":
+        repo = git.open_repo(args.repo)
+        page = results.check_page_path(repo, args.html) if args.html else None
+        cfg = config_mod.load(config_mod.locate(repo, args.config))
+        report_ = measure.measure(
+            repo, cfg, scope=scope, keyword_only=args.keyword_only, max_cases=args.max_cases
+        )
+        failure = None
+        if page is not None:
+            try:
+                text = measure.render_html(
+                    report_,
+                    project=repo.root.name,
+                    generated=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+                report_["run"]["html"] = str(results.write_page(page, text))
+            except (OSError, ValueError) as exc:
+                failure = UsageError(f"--html: could not write {page}: {exc}")
+        _dump(report_)  # the JSON is always printed, so a long ranking is never lost
+        if failure is not None:  # stdout stays the one report; the failure goes to stderr
+            print(f"doodlebug: error: {failure}", file=sys.stderr)
+            return 2
     elif args.command == "record":
         _dump(_record(args))
     elif args.command == "begin":

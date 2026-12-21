@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from doodlebug import __version__, git, runstate
@@ -1736,6 +1736,57 @@ def _contained(repo: git.Repo, path: Path) -> None:
         raise ConfigError(f"{where} must not be inside the git directory")
 
 
+def check_page_path(repo: git.Repo, path: Path | str) -> Path:
+    """Where ``dbug measure --html`` may write: the resolved path of ``path`` (relative paths
+    are taken against the current directory), or a UsageError. Refused: a symlink, a directory
+    or other non-regular file; anything in git's directory; anything inside the working tree
+    that is not ignored by a ``.gitignore`` rule. A path outside the working tree is allowed."""
+    if repo.bare:
+        raise UsageError("--html: a bare repository cannot be measured")
+    target = Path(os.path.abspath(path))
+    final = Path(os.path.realpath(target.parent)) / target.name
+    if final.is_symlink() or final.is_dir() or (final.exists() and not final.is_file()):
+        raise UsageError(f"--html: not a regular file path: {final}")
+    gitdir = git.git_dir(repo).resolve()
+    if final == gitdir or gitdir in final.parents:
+        raise UsageError(f"--html: inside the git directory: {final}")
+    try:
+        rel = final.relative_to(repo.root.resolve())
+    except ValueError:
+        return final
+    if rel.parts[0].lower() == ".git":
+        raise UsageError(f"--html: inside .git: {final}")
+    try:
+        ignored = git.is_ignored(repo, rel.as_posix())
+    except GitError:
+        raise UsageError("--html: inside a submodule or nested repository") from None
+    if not ignored:
+        raise UsageError(
+            f"--html: {final} is inside the repository and not ignored; "
+            "name a path outside it, or one a .gitignore rule covers"
+        )
+    return final
+
+
+def write_page(final: Path, text: str) -> Path:
+    """Write ``text`` to ``final`` atomically (a temporary file in the same directory, then a
+    rename), mode 0644; the parent directories are created."""
+    final.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=final.parent, prefix=final.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, final)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return final
+
+
 def results_dir(repo: git.Repo, config: config_mod.Config, out: Path | str | None) -> Path:
     """``out`` when given (anywhere), else ``[results] dir``, else ``<root>/.doodlebug/results``."""
     if out is not None:
@@ -2336,6 +2387,35 @@ def load_records(
     return records, scan.notes(), scan.skipped
 
 
+class Failing(NamedTuple):
+    """One failing entry of one record: its id (None when unmapped), tag, ``new`` flag (None for
+    version 1), the states it failed in and the attempt numbers it failed in."""
+
+    id: str | None
+    tag: str
+    new: bool | None
+    states: frozenset[str]
+    attempts: frozenset[int]
+
+
+def _attempt_state(attempt: Attempt, v2: bool, name: str) -> str:
+    """The tested state of an attempt: its fingerprint (version 2), else a per-file stand-in."""
+    fp = attempt.fingerprint if v2 else None
+    return fp if fp is not None else f"~{name}"
+
+
+def usable(
+    id: str | None, tag: str, states: Iterable[str], flakes: Iterable[tuple[str, str]]
+) -> bool:
+    """Whether a failing entry is usable: not tagged flaky, broken_base or infra, and (when it has
+    an id) not a verified flake in any state it failed in. The one rule status and measure share."""
+    if tag in ("flaky", "broken_base", "infra"):
+        return False
+    if id is not None and any((id, st) in flakes for st in states):
+        return False
+    return True
+
+
 class _Facts:
     """The small facts flake derivation and the summary need, reduced from each record as it is
     read (a record is not kept)."""
@@ -2350,7 +2430,7 @@ class _Facts:
         self.within: set[tuple[str, str]] = set()
         self.flakes: set[tuple[str, str]] = set()  # (id, state)
         self.across: set[str] = set()
-        self.failing: list[tuple] = []  # (id, tag, new, states) per failing entry
+        self.failing: list[Failing] = []
         self.hashes: set[str] = set()
         self.manifests: dict[str, str] = {}  # manifest hash -> the diff hash it names
         self.withheld: dict[tuple[str, str], tuple[Mapping[str, int], Mapping[str, int]]] = {}
@@ -2363,10 +2443,11 @@ class _Facts:
         self.attempts += len(rec.attempts)
         v2 = rec.version >= 2
         info = {a.n: (a.fingerprint if v2 else None, v2 and a.changed) for a in rec.attempts}
+        by_n = {a.n: a for a in rec.attempts}
 
         def state(n: int) -> str:
-            fp = info.get(n, (None, False))[0]
-            return fp if fp is not None else f"~{name}"
+            a = by_n.get(n)
+            return _attempt_state(a, v2, name) if a is not None else f"~{name}"
 
         def eligible(n: int) -> bool:
             fp, changed = info.get(n, (None, True))
@@ -2375,12 +2456,14 @@ class _Facts:
         per: dict[int, tuple[set[str], set[str]]] = {}
         for e in rec.tests:
             states: set[str] = set()
+            failed_in: set[int] = set()
             for o in e.outcomes:
                 failing = any(r in FAILING for r in o.results)
                 passed = "passed" in o.results
                 st = state(o.attempt)
                 if failing:
                     states.add(st)
+                    failed_in.add(o.attempt)
                 if e.id is None:
                     continue
                 fails, passes = per.setdefault(o.attempt, (set(), set()))
@@ -2394,7 +2477,11 @@ class _Facts:
                 if eligible(o.attempt):
                     self.expensive.setdefault((e.id, st), set()).add(e.expensive)
             if states:
-                self.failing.append((e.id, e.tag, e.new if v2 else None, frozenset(states)))
+                self.failing.append(
+                    Failing(
+                        e.id, e.tag, e.new if v2 else None, frozenset(states), frozenset(failed_in)
+                    )
+                )
         used = 0
         for a in rec.attempts:
             ran = a.ran if v2 else None
@@ -2474,6 +2561,93 @@ class _Facts:
             if tier == "all" or (tier == "expensive") == expensive:
                 return True
         return False
+
+
+class RecordFacts(NamedTuple):
+    """What measure keeps of one record: no tests, only these facts."""
+
+    name: str
+    key: Mapping[str, Any]
+    created: str
+    commit: str
+    base: str | None
+    change: Change | None
+    trace: Trace | None
+    attempts: tuple[tuple[int, str], ...]  # (n, state) per attempt
+    failing: range  # indexes into ``Collected.failing``
+
+
+@dataclass(frozen=True)
+class Collected:
+    records: tuple[RecordFacts, ...]
+    failing: tuple[Failing, ...]
+    flakes: frozenset[tuple[str, str]]
+    notes: tuple[str, ...]
+    partial: bool
+    skipped: int
+
+
+def collect(
+    directory: Path | str, *, max_files: int = MAX_FILES, max_bytes: int = MAX_READ
+) -> Collected:
+    """Read ``directory`` as status does (same order and bounds), feed every record to one
+    ``_Facts`` and keep a small fact per record. Never raises on a file's content."""
+    scan = _Scan()
+    facts = _Facts()
+    kept: list[RecordFacts] = []
+    for name, rec in _read_records(directory, scan, max_files, max_bytes):
+        start = len(facts.failing)
+        facts.add(rec, name)
+        v2 = rec.version >= 2
+        kept.append(
+            RecordFacts(
+                name=name,
+                key=dict(rec.key),
+                created=rec.created,
+                commit=rec.commit,
+                base=rec.base,
+                change=rec.change,
+                trace=rec.trace,
+                attempts=tuple((a.n, _attempt_state(a, v2, name)) for a in rec.attempts),
+                failing=range(start, len(facts.failing)),
+            )
+        )
+    facts.finish()
+    return Collected(
+        records=tuple(kept),
+        failing=tuple(facts.failing),
+        flakes=frozenset(facts.flakes),
+        notes=tuple(scan.notes()),
+        partial=scan.partial,
+        skipped=scan.skipped,
+    )
+
+
+def read_change(directory: Path | str, h: str) -> tuple[str | None, str | None]:
+    """``runstate.read_change``: ``(diff text, None)`` or ``(None, reason)``."""
+    return runstate.read_change(directory, h)
+
+
+def read_manifest(
+    directory: Path | str, h: str, diff_hash: str
+) -> tuple[change_mod.Manifest | None, str | None]:
+    """``runstate.read_manifest``: ``(Manifest, None)`` or ``(None, reason)``."""
+    return runstate.read_manifest(directory, h, diff_hash)
+
+
+def path_ok(path: str) -> bool:
+    """``runstate.path_ok``: whether a path may be recorded."""
+    return runstate.path_ok(path)
+
+
+def clean_path(path: object) -> bool:
+    """Whether a path read from a trace or a diff header may be used: a clean relative path
+    (``change._clean_path``), not a quoted one, and one ``path_ok`` allows."""
+    if not isinstance(path, str):
+        return False
+    return (
+        change_mod._clean_path(path) is None and not path.startswith('"') and runstate.path_ok(path)
+    )
 
 
 def derive_flakes(records: Iterable[Record]) -> dict[str, FlakeEvidence]:
@@ -2589,11 +2763,10 @@ def summarize(
     out["versions"] = dict(scan.versions)
     out["verified_flakes"] = len(flakes)
     usable_ids: set[str] = set()
-    for i, tag, new, states in facts.failing:
+    for f in facts.failing:
+        i, tag, new = f.id, f.tag, f.new
         out["failures"][tag if tag in TAGS else "unknown"] += 1
-        if tag in ("flaky", "broken_base", "infra"):
-            continue
-        if i is not None and any((i, st) in flake_keys for st in states):
+        if not usable(i, tag, f.states, flake_keys):
             continue
         u = out["usable"]
         u["total"] += 1
@@ -2677,6 +2850,15 @@ __all__ = [
     "FlakeEvidence",
     "derive_flakes",
     "load_records",
+    "Failing",
+    "RecordFacts",
+    "Collected",
+    "collect",
+    "usable",
+    "read_change",
+    "read_manifest",
+    "path_ok",
+    "clean_path",
     "summarize",
     "file_name",
     "new_record",

@@ -48,6 +48,7 @@ SOURCES = ("junit", "library")
 CAPTURED = runstate.CAPTURED  # when a state was captured: "begin", "record" or "commit"
 AGAINST = runstate.AGAINST
 
+# Size limits: see the table "The size limits" in docs/interface.md.
 MAX_ENTRIES = 500
 MAX_ATTEMPTS = 100
 MAX_RESULTS = 50  # results one identity keeps in one attempt
@@ -66,6 +67,7 @@ TIERS = ("all", "expensive", "cheap")  # the `ran.tier` shorthands, in precedenc
 MAX_EXCEPT = 100
 assert MAX_EXCEPT <= MAX_RAN
 
+# Size limits: see the table "The size limits" in docs/interface.md (their reasons and ties).
 # The paths a record's trace lists, in bytes (each path plus one) (DD10): about the first 15 of
 # sortie 31's 94 changed paths, which adds about 1.3 KB to a green record.
 MAX_TRACE = 1024
@@ -2268,6 +2270,7 @@ def _change_of(state: runstate.RunState) -> Change:
 # --- reading a directory, flakes and the summary --------------------------------------------
 MAX_FILES = 5000  # record files one status call reads
 MAX_READ = 256 * 1024 * 1024  # bytes one status call reads in all
+# Size limits: see the table "The size limits" in docs/interface.md.
 # What one key stores in `changes/` (DD9, in the flight's design): the first change always, then a
 # change only while the key's distinct diffs and manifests stay within this. Soft: nothing locks,
 # so racing recorders can overshoot. A module default, not a config key (a new `[results]` key

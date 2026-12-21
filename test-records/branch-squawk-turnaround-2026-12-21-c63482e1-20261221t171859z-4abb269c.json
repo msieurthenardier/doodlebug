@@ -1,0 +1,98 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.5.0",
+  "key": {
+    "branch": "squawk/turnaround-2026-12-21"
+  },
+  "run": {
+    "id": "20261221t171859z-4abb269c",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "-m",
+      "not slow",
+      "-x"
+    ]
+  },
+  "commit": "82cbb2d514844ea30ec8f23d52457b6f70c2d500",
+  "tree": "bfbdb474943d0a1f07c68d80cda3d8b79d7f7edd",
+  "target": "main",
+  "target_source": "config",
+  "base": "82cbb2d514844ea30ec8f23d52457b6f70c2d500",
+  "created": "2026-12-21T17:18:59Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 957,
+        "passed": 957,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 21,
+        "hash": "16a2ffd287d0630c40ac6f152040fae7e0e7f1fb009a53f232c62fc1f9298510",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_semantic.py"
+        ]
+      },
+      "fingerprint": "19d1f16d39e0e3fb43657fa9164288f742ed0c25",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "19d1f16d39e0e3fb43657fa9164288f742ed0c25",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/change.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/measure_html.py",
+      "src/doodlebug/pipeline/prepare.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/runstate.py",
+      "tests/test_config.py",
+      "tests/test_mcp_server.py",
+      "tests/test_measure.py",
+      "tests/test_measure_html.py",
+      "tests/test_recording.py",
+      "tests/test_render.py",
+      "CLAUDE.md",
+      "README.md",
+      "docs/interface.md",
+      "squawks/0004-test-background-build-from-mcp-server.md",
+      "squawks/0005-readme-mcp-operational-notes.md",
+      "squawks/0007-hook-test-with-inner-pytest-k.md",
+      "squawks/0008-trim-test-render-redundancy.md",
+      "squawks/0009-size-constants-table.md",
+      "squawks/0010-faster-runstate-tests.md",
+      "squawks/0012-split-measure-page-module.md",
+      "squawks/0013-one-scope-rule.md",
+      "squawks/0014-multi-label-recall-test.md"
+    ],
+    "total": 26,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

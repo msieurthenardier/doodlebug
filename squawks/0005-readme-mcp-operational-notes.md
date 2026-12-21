@@ -1,10 +1,10 @@
 # Squawk 0005: README notes for the MCP server: first index time, `repo` reach, one call at a time, upgrading
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-17
-**Completed**: —
+**Completed**: 2026-12-21
 
 ## Report
 Sortie 01's HAT and debrief found operational facts the README does not state:
@@ -24,8 +24,10 @@ Raised in Sortie 01's debrief.
 - The figures come from `sorties/01-doodlebug-on-a-real-project/flight-log.md`, Leg 3.
 
 ## Corrective Action
-*(written at completion)*
+Added an "Operational notes" block of four bullets to `README.md`, in "Use from a coding agent (MCP)" after the error paragraph: first index time (example measurement, about 8 minutes for about 260 test files, 3,487 chunks, CPU; no consumer named), `repo` reach, one call at a time (checked against the `threading.Lock` in `src/doodlebug/mcp_server.py`, `_guarded`), and upgrading with the README's install command rerun with `--force` and the new tag (`uv tool install --force --torch-backend cpu "doodlebug[semantic,mcp] @ git+...@vX.Y.Z"`; the README documents no other upgrade form) plus restarting Claude Code sessions.
 
 ## Verification
-*(written at completion)*: the README states the four points, and
-`tests/test_docs.py` still passes.
+The README states the four points. `uv run pytest tests/test_docs.py -q`: 4 passed. `pytest -m "not slow" -q -x`: all passed (957 executions), 71 s. `ruff check .` and `ruff format --check .`: clean.
+
+## Sign-Off
+Independent Reviewer (Sonnet), batch review of the 2026-12-21 turnaround: `[HANDOFF:confirmed]`. all four notes consistent with the code; the upgrade command is the install command plus `--force`. Branch `squawk/turnaround-2026-12-21`.

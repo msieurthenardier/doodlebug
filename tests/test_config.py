@@ -157,3 +157,18 @@ def test_results_exclude_is_read_and_empty_by_default():
     cfg = parse("version = 1\n[results]\nexclude = ['fixtures/**', 'data/*.json']\n")
     assert cfg.results_exclude == ("fixtures/**", "data/*.json")
     assert parse("version = 1\n[results]\nexclude = []\n").results_exclude == ()
+
+
+@pytest.mark.parametrize(
+    ("expensive", "scope", "want"),
+    [
+        (True, "all", "all"),
+        (False, None, "all"),
+        (False, "expensive", "all"),
+        (True, None, "expensive"),
+        (True, "expensive", "expensive"),
+    ],
+)
+def test_effective_scope(expensive, scope, want):
+    entry = config.TestEntry(paths=("a/**",), expensive=expensive)
+    assert config.effective_scope(config.Config(tests=(entry,)), scope) == want

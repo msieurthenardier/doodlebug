@@ -1,12 +1,16 @@
 """The MCP server: tools equal the commands, errors come back as data, stdio really works."""
 
 import asyncio
+import contextlib
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
+import time
+from pathlib import Path
 
 import pytest
 
@@ -245,6 +249,86 @@ def test_a_real_stdio_round_trip_under_the_offline_guard(repo, tmp_path):
         proc.wait()
     for line in raw:
         assert json.loads(line)["jsonrpc"] == "2.0"  # stdout carries only JSON-RPC
+    assert "Traceback" not in proc.stderr.read()
+
+
+def test_a_background_build_from_the_server_completes_without_touching_the_stream(semrepo):
+    """With automatic indexing on, `search_tests` starts a detached `dbug index` (tiny model,
+    scratch cache): it completes, stdout stays JSON-RPC and the child is not left a zombie."""
+    env = {**os.environ, "DOODLEBUG_AUTO_INDEX": "1"}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "doodlebug", "mcp", "--repo", str(semrepo)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )  # fmt: skip
+    lines: queue.Queue = queue.Queue()
+    raw: list[str] = []
+
+    def pump():
+        for line in proc.stdout:
+            raw.append(line)
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def rpc(i, method, params=None):
+        proc.stdin.write(_rpc(i, method, params))
+        proc.stdin.flush()
+        while True:
+            line = lines.get(timeout=60)
+            assert line is not None, "server closed stdout early"
+            msg = json.loads(line)
+            if msg.get("id") == i:
+                return msg
+
+    def search(i):
+        msg = rpc(i, "tools/call", {"name": "search_tests", "arguments": {"query": "cart"}})
+        assert not msg["result"].get("isError"), msg
+        return msg["result"]["structuredContent"]
+
+    pid = None
+    try:
+        rpc(1, "initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"}})  # fmt: skip
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        )
+        proc.stdin.flush()
+        first = search(2)
+        assert first["index"]["background"] == "started" and first["index"]["vectors"] == "none"
+        deadline = time.monotonic() + 60
+        again = first
+        while time.monotonic() < deadline and again["index"]["vectors"] != "complete":
+            time.sleep(0.5)
+            again = search(3)
+        assert again["index"]["vectors"] == "complete" and again["query"]["mode"] == "fused"
+        status = rpc(4, "tools/call", {"name": "index_status", "arguments": {}})
+        assert not status["result"].get("isError")
+        # The build's own record: it finished cleanly, and its process is gone, not a zombie.
+        autos = list(Path(os.environ["DOODLEBUG_CACHE"]).rglob("auto/*"))
+        states = [json.loads(f.read_text()) for f in autos if f.suffix == ".json"]
+        assert states and states[0]["exit"] == 0
+        pid = states[0]["pid"]
+        for _ in range(100):  # the server may reap it only on its next spawn: give it a moment
+            stat = Path(f"/proc/{pid}/stat")
+            if not stat.exists() or stat.read_text().rsplit(") ", 1)[1].split()[0] != "Z":
+                break
+            time.sleep(0.1)
+        assert not stat.exists() or stat.read_text().rsplit(") ", 1)[1].split()[0] != "Z", (
+            "the finished background build is a zombie child of the server"
+        )
+        proc.stdin.close()
+        assert proc.wait(timeout=30) == 0
+    finally:
+        proc.kill()
+        proc.wait()
+        if pid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+    for line in raw:
+        assert json.loads(line)["jsonrpc"] == "2.0"  # the build never wrote to the protocol stream
     assert "Traceback" not in proc.stderr.read()
 
 

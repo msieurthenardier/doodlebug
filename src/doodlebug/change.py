@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
+# Size limits: see the table "The size limits" in docs/interface.md (their reasons and ties).
 CAP = 64 * 1024
 PER_FILE = 8 * 1024
 TEST_RESERVE = 0.20

@@ -235,3 +235,52 @@ def test_the_hook_resolves_the_target_like_begin(tmp_path, monkeypatch):
         None,
         "head",
     )
+
+
+def test_a_real_pytest_k_session_records_deselected_files_as_partial(tmp_path):
+    """The glue in tests/conftest.py, driven by an inner pytest session with `-k` in a temporary
+    project: the inner conftest points the real hook at that project, so its record goes to the
+    project's own test-records and never to this repository's."""
+    import os
+    import sys
+
+    root = tmp_path / "inner"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    toml = 'version = 1\n[[tests]]\npaths = ["tests/test_*.py"]\n[results]\ndir = "test-records"\n'
+    hook = (
+        "from pathlib import Path\n"
+        "from tests import conftest as real\n"
+        "real.REPO_ROOT = Path(__file__).resolve().parent\n"
+        "pytest_configure = real.pytest_configure\n"
+    )
+    commit(
+        root,
+        {
+            "doodlebug.toml": toml,
+            "pytest.ini": "[pytest]\n",
+            "conftest.py": hook,
+            "tests/test_a.py": "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n",
+        },
+    )
+    before = sorted(p.name for p in (conftest.REPO_ROOT / "test-records").glob("*.json"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DOODLEBUG_")}
+    env["PYTHONPATH"] = str(conftest.REPO_ROOT)
+    env["DOODLEBUG_CACHE"] = str(tmp_path / "cache")
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-k", "one"],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        env=env,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    (path,) = (root / "test-records").glob("*.json")
+    r = results.read(path)
+    (a,) = r.attempts
+    assert r.run.selection == ("-k", "one")
+    assert a.ran.tier == "all" and a.ran.count == 1  # the one file ran
+    assert a.ran.partial == ("tests/test_a.py",)  # test_two was deselected
+    assert a.ran.complete is True  # a -k deselection is told by `partial`, not by `complete`
+    after = sorted(p.name for p in (conftest.REPO_ROOT / "test-records").glob("*.json"))
+    assert after == before

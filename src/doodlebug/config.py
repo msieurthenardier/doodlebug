@@ -67,6 +67,14 @@ class Config:
     results_exclude: tuple[str, ...] = ()  # [results] exclude: globs kept out of stored changes
 
 
+def effective_scope(config: Config, scope: str | None = None) -> str:
+    """``"all"`` or ``"expensive"``: the tests a search ranks. The expensive tier when the config
+    marks one, unless ``scope == "all"``; every test when no entry is expensive. The one copy of
+    the rule (``pipeline.prepare`` and ``measure`` both call it)."""
+    has_expensive = any(e.expensive for e in config.tests)
+    return "all" if scope == "all" or not has_expensive else "expensive"
+
+
 def parse_budget(value: object) -> Budget:
     """``20`` or ``"20"`` (a count, at least 1) or ``"5%"`` (above 0 up to 100)."""
     if isinstance(value, bool):

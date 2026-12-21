@@ -26,6 +26,7 @@ from doodlebug import (
     junit,
     mapping,
     measure,
+    measure_html,
     report,
     results,
     runstate,
@@ -527,7 +528,7 @@ def _run(args: argparse.Namespace) -> int:
         failure = None
         if page is not None:
             try:
-                text = measure.render_html(
+                text = measure_html.render_html(
                     report_,
                     project=repo.root.name,
                     generated=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),

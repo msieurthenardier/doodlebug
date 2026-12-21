@@ -1,0 +1,998 @@
+diff --git a/src/doodlebug/cli.py b/src/doodlebug/cli.py
+index 8d37380..9d8ebd0 100644
+--- a/src/doodlebug/cli.py
++++ b/src/doodlebug/cli.py
+@@ -26,6 +26,7 @@ from doodlebug import (
+     junit,
+     mapping,
+     measure,
++    measure_html,
+     report,
+     results,
+     runstate,
+@@ -527,7 +528,7 @@ def _run(args: argparse.Namespace) -> int:
+         failure = None
+         if page is not None:
+             try:
+-                text = measure.render_html(
++                text = measure_html.render_html(
+                     report_,
+                     project=repo.root.name,
+                     generated=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+diff --git a/src/doodlebug/config.py b/src/doodlebug/config.py
+index d7065b4..0f47f36 100644
+--- a/src/doodlebug/config.py
++++ b/src/doodlebug/config.py
+@@ -67,6 +67,14 @@ class Config:
+     results_exclude: tuple[str, ...] = ()  # [results] exclude: globs kept out of stored changes
+ 
+ 
++def effective_scope(config: Config, scope: str | None = None) -> str:
++    """``"all"`` or ``"expensive"``: the tests a search ranks. The expensive tier when the config
++    marks one, unless ``scope == "all"``; every test when no entry is expensive. The one copy of
++    the rule (``pipeline.prepare`` and ``measure`` both call it)."""
++    has_expensive = any(e.expensive for e in config.tests)
++    return "all" if scope == "all" or not has_expensive else "expensive"
++
++
+ def parse_budget(value: object) -> Budget:
+     """``20`` or ``"20"`` (a count, at least 1) or ``"5%"`` (above 0 up to 100)."""
+     if isinstance(value, bool):
+diff --git a/src/doodlebug/measure.py b/src/doodlebug/measure.py
+index 1516a43..a7470ea 100644
+--- a/src/doodlebug/measure.py
++++ b/src/doodlebug/measure.py
+@@ -12,7 +12,6 @@ repository; only the engine's calls write the per-user cache, and only ``measure
+ 
+ from __future__ import annotations
+ 
+-import html
+ import json
+ import math
+ import random
+@@ -25,7 +24,7 @@ from pathlib import Path
+ from typing import Any
+ 
+ from doodlebug import discover, engine, git, keyword, results, versions
+-from doodlebug.config import Budget, Config
++from doodlebug.config import Budget, Config, effective_scope
+ from doodlebug.errors import DoodlebugError, GitError, UsageError
+ 
+ GROUPS = ("new", "existing", "unknown")
+@@ -246,19 +245,11 @@ def cases(
+     return CaseSet(tuple(built), counts, tuple(sorted(notes)), col.partial)
+ 
+ 
+-def effective_scope(config: Config, scope: str | None = None) -> str:
+-    """``"all"`` or ``"expensive"``: what the engine ranks (``prepare._prepare``'s rule): the
+-    expensive tier when the config marks one, unless ``scope == "all"``."""
+-    has_expensive = any(e.expensive for e in config.tests)
+-    return "all" if scope == "all" or not has_expensive else "expensive"
+-
+-
+ def test_ids_at(
+     repo: git.Repo, config: Config, tree: str, scope: str | None = None
+ ) -> tuple[frozenset[str], frozenset[str]]:
+     """``(all_ids, in_scope_ids)`` of one discovery at ``tree``: every id discovery finds, and
+-    those the engine ranks under ``scope`` (``prepare._prepare``'s rule, replicated here: the
+-    expensive tier when the config marks one, unless ``scope == "all"``). The config is the
++    those the engine ranks under ``scope`` (``config.effective_scope``). The config is the
+     working tree's, as the engine reads it. The caller caches this per tree."""
+     tests = discover.discover(repo, config, rev=tree).tests
+     effective = effective_scope(config, scope)
+diff --git a/src/doodlebug/measure_html.py b/src/doodlebug/measure_html.py
+new file mode 100644
+index 0000000..72b2c48
+--- /dev/null
++++ b/src/doodlebug/measure_html.py
+@@ -0,0 +1,219 @@
++"""The `dbug measure --html` page: a pure function of the doodlebug.measure/1 report (DD9)."""
++
++from __future__ import annotations
++
++import html
++import json
++from collections.abc import Mapping
++from typing import Any
++
++from doodlebug.measure import (
++    GROUP_NAMES,
++    MIN_KEYS,
++    RANKERS,
++    RESAMPLES,
++    VERDICT_EVAL_CASES,
++    VERDICT_EVAL_KEYS,
++    VERDICT_TRAIN_LABELS,
++    budget_notes,
++    budgets,
++)
++
++_CSS = """
++body{font:15px/1.45 system-ui,sans-serif;margin:1.5rem auto;max-width:72rem}
++body{padding:0 1rem;color:#222}
++h1{font-size:1.5rem}h2{font-size:1.2rem;margin-top:2rem;border-bottom:1px solid #ccc}
++h3{font-size:1rem;margin:1.2rem 0 .3rem}
++.scroll{overflow-x:auto;margin:.3rem 0 .8rem}
++table{border-collapse:collapse;font-size:.9rem}
++th,td{border:1px solid #ccc;padding:.2rem .5rem;text-align:left;vertical-align:top}
++th{background:#f2f2f2}td.n{text-align:right;white-space:nowrap}
++.small{background:#fff4d6;border:1px solid #e0b84a;padding:.5rem .8rem}
++.ok{background:#e4f4e4;border:1px solid #7bb87b;padding:.5rem .8rem}
++.muted{color:#666}code{font-size:.85rem}
++dl.defs{display:grid;grid-template-columns:max-content 1fr;gap:.5rem 1.2rem;margin:.6rem 0 1rem;
++padding:.7rem 1rem;background:#f7f8fa;border:1px solid #d5d8de;border-radius:4px}
++dl.defs dt{font-weight:700}dl.defs dd{margin:0}
++"""
++
++
++def _e(value: object) -> str:
++    return html.escape(str(value))
++
++
++def _r2(x: float | None) -> str:
++    return "-" if x is None else f"{x:.2f}"
++
++
++def _pct(x: float | None) -> str:
++    return "-" if x is None else f"{round(x * 100)}%"
++
++
++def _sr2(x: float | None) -> str:
++    return "-" if x is None else f"{x:+.2f}"
++
++
++def _spct(x: float | None) -> str:
++    return "-" if x is None else f"{round(x * 100):+d}%"
++
++
++def _kv(d: Mapping[str, Any] | None) -> str:
++    if not d:
++        return "none"
++    return ", ".join(f"{_e(k)}: {_e(v)}" for k, v in d.items())
++
++
++def _table(head: list[str], rows: list[list[str]], numeric: bool = False) -> str:
++    """A table whose cells are already escaped HTML; wrapped so it scrolls sideways."""
++    out = ["<div class=scroll><table><thead><tr>"]
++    out += [f"<th>{h}</th>" for h in head]
++    out.append("</tr></thead><tbody>")
++    for row in rows:
++        out.append("<tr>")
++        for i, cell in enumerate(row):
++            cls = " class=n" if numeric and i > 0 else ""
++            out.append(f"<td{cls}>{cell}</td>")
++        out.append("</tr>")
++    out.append("</tbody></table></div>")
++    return "".join(out)
++
++
++def _columns(report: Mapping[str, Any]) -> tuple[list[list[str]], list[int], bool]:
++    """The budget columns: groups of budget names, each group titled with every name in it.
++    Two budgets share a column only when they have the same k for every scored tree's size.
++    Returns (groups, the sizes seen, whether any budgets were merged)."""
++    sizes = sorted(
++        {c["suite"] for c in report.get("cases", []) if c.get("suite") and c.get("scored", True)}
++    )
++    if not sizes:
++        sizes = sorted(
++            {t["tests_in_scope"] for t in report.get("trees", []) if t.get("tests_in_scope")}
++        )
++    names = [name for name, _ in budgets(1)]
++    if not sizes:
++        return [[n] for n in names], sizes, False
++    ks = {n: tuple(dict(budgets(s))[n] for s in sizes) for n in names}
++    groups: list[list[str]] = []
++    for n in names:
++        for g in groups:
++            if ks[g[0]] == ks[n]:
++                g.append(n)
++                break
++        else:
++            groups.append([n])
++    return groups, sizes, any(len(g) > 1 for g in groups)
++
++
++def _bname(name: str) -> str:
++    """A budget's column title: the short name with a gloss, "1% (top 1% of suite)" or
++    "@10 (top 10 tests)". The JSON keeps the short names."""
++    if name.startswith("@"):
++        return f"{name} (top {name[1:]} tests)"
++    return f"{name} (top {name} of suite)"
++
++
++_DEFS = (
++    (
++        "Ranker",
++        "A method that orders the suite's tests for a change, best guess first. This page "
++        "compares two rankers on the same cases.",
++    ),
++    (
++        "stock",
++        "doodlebug's default ranker: keyword (BM25) plus semantic (embedding) scores, fused.",
++    ),
++    ("keyword", "The same ranker with keyword scores only, no model."),
++    (
++        "Random expectation (baseline)",
++        "What a ranker ordering tests by chance would score, on average.",
++    ),
++    ("@k (top k)", "@K"),
++    (
++        "Recall@k",
++        "Of a case's failing tests (its labels), the share ranked within the top k, averaged "
++        "over cases.",
++    ),
++    ("Hit@k", "The share of cases with at least one label within the top k."),
++    (
++        "Label",
++        "A test that failed in the case: what the ranker should have put near the top.",
++    ),
++    (
++        "Primary query",
++        "What the ranker was given: the change's stored diff when usable, else the list of "
++        "changed paths.",
++    ),
++    (
++        "95% bootstrap confidence interval",
++        "The range the mean would plausibly take on other samples, estimated by resampling "
++        f"whole changes {RESAMPLES:,} times. Shown only with at least {MIN_KEYS} "
++        "changes.",
++    ),
++    (
++        "Training set / evaluation set",
++        "An older and a newer slice of the records, split by date with whole changes on one "
++        "side, so a trained ranker can be scored on changes it never saw.",
++    ),
++)
++
++
++def _atk_def(report: Mapping[str, Any]) -> str:
++    sizes = [t["tests_in_scope"] for t in report.get("trees", []) if t.get("tests_in_scope")]
++    eg = ""
++    if sizes:
++        n = max(sizes)
++        eg = f"; on this page's suite of {_n(n, 'test')}, 5% is the first {dict(budgets(n))['5%']}"
++    return (
++        f"The first k tests of a ranking. k is a share of the suite (1%, 5%, 10%, 25%{eg}) or "
++        "a fixed count (@10, @25). It asks: had you run only those tests, would you have "
++        "caught the failure?"
++    )
++
++
++def _defs_html(report: Mapping[str, Any]) -> str:
++    items = "".join(
++        f"<dt>{_e(t)}</dt><dd>{_e(_atk_def(report) if d == '@K' else d)}</dd>" for t, d in _DEFS
++    )
++    return f"<dl class=defs>{items}</dl>"
++
++
++def _n(n: int, word: str, plural: str | None = None) -> str:
++    """A count with its noun, singular or plural: "1 change", "2 changes"."""
++    return f"{n} {word if n == 1 else (plural or word + 's')}"
++
++
++def _change_html(key_text: str) -> str:
++    """A change's key, readable ("branch: x", "pr: 12") and escaped; the raw text if it is not
++    a JSON object."""
++    try:
++        key = json.loads(key_text)
++    except ValueError:
++        return _e(key_text)
++    if isinstance(key, dict) and key:
++        return _e(", ".join(f"{k}: {v}" for k, v in sorted(key.items())))
++    return _e(key_text)
++
++
++def _verdict_html(report: Mapping[str, Any]) -> str:
++    v = report["verdict"]
++    cs = report["counts"]
++    sp = report["split"]
++    run = report.get("run", {})
++    if run.get("scope") == "all":
++        scope = "all tests (`--all`)"
++    elif run.get("effective_scope") == "all":
++        scope = "all tests (the config marks none expensive)"
++    else:
++        scope = "the default scope, the expensive tests only (`--all` ranks every test)"
++    changes = len({c["key_text"] for c in report["cases"] if c.get("scored", True)})
++    n = (
++        f"{_n(cs['scored'], 'scored case')} from {_n(changes, 'change')} (branches or PRs). "
++        f"Tests ranked: {_e(scope)}."
++    )
++    rule = (
++        "<p class=muted>Records are split by date, whole changes only, into an older training "
++        "set and a newer evaluation set. A comparison needs at least "
++        f"{VERDICT_EVAL_CASES} cases from at least {VERDICT_EVAL_KEYS} changes in the "
++        f"evaluation set, and at least {VERDICT_TRAIN_LABELS} failing tests (labels) in the "
++        "training set.</p>"
++    )
+diff --git a/src/doodlebug/pipeline/prepare.py b/src/doodlebug/pipeline/prepare.py
+index c3176af..f094256 100644
+--- a/src/doodlebug/pipeline/prepare.py
++++ b/src/doodlebug/pipeline/prepare.py
+@@ -7,7 +7,7 @@ from pathlib import Path
+ 
+ from doodlebug import git
+ from doodlebug.cache import Cache
+-from doodlebug.config import Config, load, locate
++from doodlebug.config import Config, effective_scope, load, locate
+ from doodlebug.discover import FoundTest, discover
+ from doodlebug.errors import ConfigError, UsageError
+ from doodlebug.git import Repo
+@@ -51,7 +51,7 @@ def _prepare(
+     disc = discover(repo, cfg, rev)
+ 
+     has_expensive = any(e.expensive for e in cfg.tests)
+-    effective = "all" if scope == "all" or not has_expensive else "expensive"
++    effective = effective_scope(cfg, scope)
+     notes = []
+     if scope != "all" and cfg.tests and not has_expensive:
+         notes.append(note("no_expensive"))
+diff --git a/tests/test_config.py b/tests/test_config.py
+index 0fceb70..96aa3f1 100644
+--- a/tests/test_config.py
++++ b/tests/test_config.py
+@@ -157,3 +157,18 @@ def test_results_exclude_is_read_and_empty_by_default():
+     cfg = parse("version = 1\n[results]\nexclude = ['fixtures/**', 'data/*.json']\n")
+     assert cfg.results_exclude == ("fixtures/**", "data/*.json")
+     assert parse("version = 1\n[results]\nexclude = []\n").results_exclude == ()
++
++
++@pytest.mark.parametrize(
++    ("expensive", "scope", "want"),
++    [
++        (True, "all", "all"),
++        (False, None, "all"),
++        (False, "expensive", "all"),
++        (True, None, "expensive"),
++        (True, "expensive", "expensive"),
++    ],
++)
++def test_effective_scope(expensive, scope, want):
++    entry = config.TestEntry(paths=("a/**",), expensive=expensive)
++    assert config.effective_scope(config.Config(tests=(entry,)), scope) == want
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 1fcf61f..a9dfb39 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -1,12 +1,16 @@
+ """The MCP server: tools equal the commands, errors come back as data, stdio really works."""
+ 
+ import asyncio
++import contextlib
+ import json
+ import os
+ import queue
++import signal
+ import subprocess
+ import sys
+ import threading
++import time
++from pathlib import Path
+ 
+ import pytest
+ 
+@@ -248,6 +252,86 @@ def test_a_real_stdio_round_trip_under_the_offline_guard(repo, tmp_path):
+     assert "Traceback" not in proc.stderr.read()
+ 
+ 
++def test_a_background_build_from_the_server_completes_without_touching_the_stream(semrepo):
++    """With automatic indexing on, `search_tests` starts a detached `dbug index` (tiny model,
++    scratch cache): it completes, stdout stays JSON-RPC and the child is not left a zombie."""
++    env = {**os.environ, "DOODLEBUG_AUTO_INDEX": "1"}
++    proc = subprocess.Popen(
++        [sys.executable, "-m", "doodlebug", "mcp", "--repo", str(semrepo)],
++        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++        text=True, env=env,
++    )  # fmt: skip
++    lines: queue.Queue = queue.Queue()
++    raw: list[str] = []
++
++    def pump():
++        for line in proc.stdout:
++            raw.append(line)
++            lines.put(line)
++        lines.put(None)
++
++    threading.Thread(target=pump, daemon=True).start()
++
++    def rpc(i, method, params=None):
++        proc.stdin.write(_rpc(i, method, params))
++        proc.stdin.flush()
++        while True:
++            line = lines.get(timeout=60)
++            assert line is not None, "server closed stdout early"
++            msg = json.loads(line)
++            if msg.get("id") == i:
++                return msg
++
++    def search(i):
++        msg = rpc(i, "tools/call", {"name": "search_tests", "arguments": {"query": "cart"}})
++        assert not msg["result"].get("isError"), msg
++        return msg["result"]["structuredContent"]
++
++    pid = None
++    try:
++        rpc(1, "initialize", {
++            "protocolVersion": "2025-06-18", "capabilities": {},
++            "clientInfo": {"name": "t", "version": "0"}})  # fmt: skip
++        proc.stdin.write(
++            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
++        )
++        proc.stdin.flush()
++        first = search(2)
++        assert first["index"]["background"] == "started" and first["index"]["vectors"] == "none"
++        deadline = time.monotonic() + 60
++        again = first
++        while time.monotonic() < deadline and again["index"]["vectors"] != "complete":
++            time.sleep(0.5)
++            again = search(3)
++        assert again["index"]["vectors"] == "complete" and again["query"]["mode"] == "fused"
++        status = rpc(4, "tools/call", {"name": "index_status", "arguments": {}})
++        assert not status["result"].get("isError")
++        # The build's own record: it finished cleanly, and its process is gone, not a zombie.
++        autos = list(Path(os.environ["DOODLEBUG_CACHE"]).rglob("auto/*"))
++        states = [json.loads(f.read_text()) for f in autos if f.suffix == ".json"]
++        assert states and states[0]["exit"] == 0
++        pid = states[0]["pid"]
++        for _ in range(100):  # the server may reap it only on its next spawn: give it a moment
++            stat = Path(f"/proc/{pid}/stat")
++            if not stat.exists() or stat.read_text().rsplit(") ", 1)[1].split()[0] != "Z":
++                break
++            time.sleep(0.1)
++        assert not stat.exists() or stat.read_text().rsplit(") ", 1)[1].split()[0] != "Z", (
++            "the finished background build is a zombie child of the server"
++        )
++        proc.stdin.close()
++        assert proc.wait(timeout=30) == 0
++    finally:
++        proc.kill()
++        proc.wait()
++        if pid is not None:
++            with contextlib.suppress(ProcessLookupError, PermissionError):
++                os.killpg(pid, signal.SIGKILL)
++    for line in raw:
++        assert json.loads(line)["jsonrpc"] == "2.0"  # the build never wrote to the protocol stream
++    assert "Traceback" not in proc.stderr.read()
++
++
+ def test_without_the_extra_the_command_says_so(repo):
+     code = (
+         "import sys\n"
+diff --git a/tests/test_measure.py b/tests/test_measure.py
+index ebf29a4..bc791d1 100644
+--- a/tests/test_measure.py
++++ b/tests/test_measure.py
+@@ -1,13 +1,11 @@
+ """Evaluation cases (``doodlebug.measure``): hand-built record directories, no model."""
+ 
+ import ast
+-import html as html_mod
+-import re
+ import subprocess
+ from dataclasses import replace
+ from pathlib import Path
+ 
+-from doodlebug import git, measure, results
++from doodlebug import git, measure, measure_html, results
+ from doodlebug.results import Change, Trace
+ from tests.conftest import commit as commit_
+ from tests.test_summary import A, B, C, F, P, _stored, attempt, entry, rec, v1, write
+@@ -250,17 +248,21 @@ def test_wrappers_match_runstate(tmp_path):
+     assert results.path_ok(".env") == runstate.path_ok(".env")
+ 
+ 
+-def test_measure_imports_no_runstate_change_report_or_pipeline():
+-    names = set()
+-    for node in ast.walk(ast.parse(Path(measure.__file__).read_text())):
+-        if isinstance(node, ast.Import):
+-            names |= {a.name for a in node.names}
+-        elif isinstance(node, ast.ImportFrom):
+-            base = node.module or ""
+-            names.add(base)
+-            names |= {f"{base}.{a.name}" for a in node.names}
+-    for n in names:
+-        assert not any(p in ("runstate", "change", "report", "pipeline") for p in n.split(".")), n
++def test_measure_and_its_page_import_no_runstate_change_report_or_pipeline():
++    for module, forbidden in (
++        (measure, ("runstate", "change", "report", "pipeline")),
++        (measure_html, ("engine", "runstate", "change", "report", "pipeline")),
++    ):
++        names = set()
++        for node in ast.walk(ast.parse(Path(module.__file__).read_text())):
++            if isinstance(node, ast.Import):
++                names |= {a.name for a in node.names}
++            elif isinstance(node, ast.ImportFrom):
++                base = node.module or ""
++                names.add(base)
++                names |= {f"{base}.{a.name}" for a in node.names}
++        for n in names:
++            assert not any(p in forbidden for p in n.split(".")), (module.__name__, n)
+ 
+ 
+ # --- queries (leg 2) -----------------------------------------------------------------------------
+@@ -528,6 +530,20 @@ def test_case_scores_worked_example():
+     assert set(sc) == {"1%", "5%", "10%", "25%", "@10", "@25"}
+ 
+ 
++def test_recall_and_hit_differ_on_a_case_with_two_returned_labels():
++    n = 25
++    k = dict(measure.budgets(n))["@10"]  # the code's own k, not a hard-coded one
++    case = rk("k", "s", T1, n, (k, "new"), (k + 1, "new"))  # one label inside k, one outside
++    sc = measure.case_scores(case)["@10"]
++    assert sc["recall"] == 0.5 and sc["hit"] == 1.0
++    s = measure.group_summary([case], "new")["budgets"]["@10"]
++    assert s["recall"] == 0.5 and s["hit"] == 1.0
++    # with one label per case the two are the same number
++    one = rk("k", "s2", T2, n, (k, "new"))
++    both = measure.group_summary([one, rk("j", "s", T3, n, (k + 1, "new"))], "new")
++    assert both["budgets"]["@10"]["recall"] == both["budgets"]["@10"]["hit"] == 0.5
++
++
+ def test_case_scores_groups_and_unrankable():
+     r1 = rk("k", "s", T1, 25, (1, "new"), (20, "existing"), (None, "existing", "outside scope"))
+     assert measure.case_scores(r1, "new")["1%"]["recall"] == 1.0
+@@ -978,7 +994,7 @@ def test_the_command_needs_a_config(tmp_path, capsys):
+     assert os.path.exists(root / ".git")
+ 
+ 
+-# --- the page and --html (leg 5) ---------------------------------------------------------------
++# --- --html (leg 5; the page itself is tested in test_measure_html.py) ---------------------------
+ 
+ from doodlebug.errors import UsageError  # noqa: E402
+ 
+diff --git a/tests/test_measure_html.py b/tests/test_measure_html.py
+new file mode 100644
+index 0000000..4267af0
+--- /dev/null
++++ b/tests/test_measure_html.py
+@@ -0,0 +1,215 @@
++"""The ``--html`` page (``doodlebug.measure_html``): a pure function of the report."""
++
++import html as html_mod
++import re
++
++from doodlebug import measure, measure_html
++
++
++def _budget_block(n, recall=0.5):
++    return {
++        b: {"recall": recall, "hit": recall, "random_recall": 0.1, "random_hit": 0.1}
++        for b, _ in measure.budgets(n)
++    }
++
++
++def _boot(computed, keys=2):
++    if not computed:
++        return {"computed": False, "keys": keys}
++    names = [b for b, _ in measure.budgets(10)]
++    return {
++        "computed": True,
++        "keys": keys,
++        "low": dict.fromkeys(names, 0.1),
++        "high": dict.fromkeys(names, 0.9),
++    }
++
++
++def _ranker(n, computed=False):
++    out = {}
++    for g in measure.GROUP_NAMES:
++        e = {
++            "summary": {
++                "cases": 3 if g == "all" else 0,
++                "keys": 2 if g == "all" else 0,
++                "labels": 3,
++                "unrankable": {},
++                "budgets": _budget_block(n),
++            },
++            "bootstrap": {"recall": _boot(computed), "hit": _boot(computed)},
++        }
++        if not computed:
++            e["per_key"] = [
++                {
++                    "key_text": "<k>",
++                    "first": "2026-01-01T00:00:00Z",
++                    "last": "2026-01-02T00:00:00Z",
++                    "cases": 2,
++                    "budgets": {b: {"recall": 0.5, "hit": 1.0} for b, _ in measure.budgets(n)},
++                }
++            ]
++        out[g] = e
++    return {"primary": out, "diff": out, "paths": out}
++
++
++def _paired_block(computed=False):
++    names = [b for b, _ in measure.budgets(10)]
++    d = {
++        "pairs": 3,
++        "keys": 2,
++        "recall": dict.fromkeys(names, 0.1),
++        "hit": dict.fromkeys(names, 0.0),
++        "bootstrap": {"recall": _boot(computed), "hit": _boot(computed)},
++    }
++    return {g: d for g in measure.GROUP_NAMES}
++
++
++def _case(suite, cid="tests/<script>x</script>.py"):
++    return {
++        "key_text": '{"pr":1}',
++        "state": "s",
++        "created": "2026-01-01T00:00:00Z",
++        "tree": "a" * 40,
++        "tree_from": "commit",
++        "against": "head",
++        "labels": [
++            {
++                "id": cid,
++                "group": "new",
++                "ranks": {"stock": {"diff": 2}, "keyword": {"diff": None}},
++                "unrankable": None,
++            },
++            {"id": "t/gone.py", "group": "existing", "ranks": {}, "unrankable": "absent at tree"},
++        ],
++        "query_source": "diff",
++        "paths_rescue": False,
++        "no_query": {"diff": None, "paths": None},
++        "suite": suite,
++        "excluded_from_stock": {"paths": {"reason": "no vectors", "notes": []}},
++        "pieces": 16,
++        "at_cap": True,
++        "coverage": {"content_share": 0.5},
++    }
++
++
++def fake_report(n=100, keyword_only=False, computed=False):
++    cov = {
++        "cases": 3,
++        "content_share_mean": 0.5,
++        "content_share_mean_diff_cases": 0.9,
++        "source_present": {"yes": 1, "no": 1, "unknown": 1},
++        "over_budget": 0,
++        "unparsed": 0,
++        "unlisted": 1,
++        "labels_in_change": 2,
++        "pieces": {"queries": 2, "mean": 8.0, "max": 16},
++        "at_cap": 1,
++    }
++    side = {
++        "keys": [
++            {
++                "key_text": '{"pr":1}',
++                "first": "2026-01-01T00:00:00Z",
++                "last": "2026-01-02T00:00:00Z",
++                "cases": 3,
++            }
++        ],
++        "cases": 3,
++        "labels": 3,
++        "first": "2026-01-01T00:00:00Z",
++        "last": "2026-01-02T00:00:00Z",
++    }
++    rankers = {"keyword": _ranker(n, computed)}
++    paired = {"diff_minus_paths": {"ranker": "keyword", **_paired_block(computed)}}
++    if not keyword_only:
++        rankers["stock"] = _ranker(n, computed)
++        paired["stock_minus_keyword"] = _paired_block(computed)
++    report = {
++        "schema": "doodlebug.measure/1",
++        "verdict": {"verdict": "small", "missing": ["eval side: 5 cases of the 20 needed"]},
++        "split": {"train": side, "eval": side},
++        "rankers": rankers,
++        "paired": paired,
++        "coverage": {g: cov for g in measure.GROUP_NAMES},
++        "counts": {
++            "cases": 3, "cases_total": 3, "scored": 3, "ranked_unscored": 0,
++            "no_query": {"no changed files": 2}, "unrankable": {"absent at tree": 1},
++            "excluded_from_stock": {"no vectors": 1}, "keyword_failed": {},
++            "skipped_no_tree": 0, "skipped_tree_error": 0, "skipped_empty_tree": 0,
++            "unparsed": 0, "no_query_mismatch": {"diff": 0, "paths": 0}, "paths_rescue": 1,
++        },
++        "trees": [{"tree": "a" * 40, "cases": 3, "tests_in_scope": n}],
++        "cases": [_case(n)],
++        "notes": ["a <note> & more"],
++        "run": {"seconds": 1.5, "searches": 4, "model_loads": 0, "scope": "default",
++                "effective_scope": "expensive", "keyword_only": keyword_only},
++    }  # fmt: skip
++    if not keyword_only:
++        report["fused_share"] = 0.5
++    return report
++
++
++def _page(report=None, **kw):
++    return measure_html.render_html(
++        report or fake_report(**kw), project="proj", generated="2026-01-01"
++    )
++
++
++def test_the_page_has_every_section_and_is_self_contained():
++    page = _page()
++    assert page.startswith("<!DOCTYPE html>")
++    for text in (
++        "Verdict", "Not enough data yet to compare rankers.",
++        "3 scored cases from 1 change (branches or PRs)",
++        "Evaluation set: 3 cases of the 20 needed",
++        "Training set: 3 failing tests of the 20 needed",
++        "Failing tests: new", "random expectation", "Paired differences", "Stock minus keyword",
++        "The split", "What the queries could see", "Cases", "Notes", "proj", "2026-01-01",
++        "fused share", "model loads", "no changed files", "absent at tree", "not returned",
++        "at cap", "stock excluded", "1.50 seconds".replace("1.50", "1.5"),
++    ):  # fmt: skip
++        assert text in page, text
++    assert "<script" not in page and "http" not in page and "<img" not in page
++    assert "<p>none</p>" in page  # an empty label group
++
++
++def test_the_page_escapes_every_report_value():
++    page = _page()
++    assert "<script>x</script>" not in page
++    assert html_mod.escape("tests/<script>x</script>.py") in page
++    assert "a &lt;note&gt; &amp; more" in page
++    assert "&lt;k&gt;" in page
++
++
++def test_the_page_merges_budgets_that_coincide_and_otherwise_notes_them():
++    big = _page(n=1000)
++    assert "1% (top 1% of suite) / 5%" not in big and "@10 (top 10 tests) / @25" not in big
++    assert "capped" not in big
++    small = _page(n=10)  # 1%, 5% and 10% are all 1 test; @10 and @25 are 10
++    assert "1% (top 1% of suite) / 5% (top 5% of suite) / 10%" in small
++    assert "@10 (top 10 tests) / @25 (top 25 tests)" in small
++    assert "same number of tests" in small
++    # a second scored tree whose k differs un-merges the columns, and the notes appear
++    r = fake_report(n=10)
++    r["cases"].append(_case(100))
++    r["trees"].append({"tree": "b" * 40, "cases": 1, "tests_in_scope": 100})
++    page = _page(r)
++    assert "1% (top 1% of suite) / 5%" not in page and "same number of tests" not in page
++    assert "N = 10:" in page
++
++
++def test_the_page_states_intervals_and_unscored_groups():
++    page = _page()
++    assert (
++        f"95% bootstrap confidence interval not computed. It needs at least {measure.MIN_KEYS} "
++        "changes, and there are 2 changes here. Per-change results are below."
++    ) in page
++    assert "&lt;k&gt;" in page
++    page = _page(computed=True)
++    assert "95% bootstrap CI: low\u2013high" in page and "not computed" not in page
++
++
++def test_the_page_defines_its_terms_and_headers():
++    page = _page(n=1000)
++    dl = page[page.index("<dl") : page.index("</dl>")]
++    terms = (
+diff --git a/tests/test_recording.py b/tests/test_recording.py
+index 9e12316..48134de 100644
+--- a/tests/test_recording.py
++++ b/tests/test_recording.py
+@@ -235,3 +235,52 @@ def test_the_hook_resolves_the_target_like_begin(tmp_path, monkeypatch):
+         None,
+         "head",
+     )
++
++
++def test_a_real_pytest_k_session_records_deselected_files_as_partial(tmp_path):
++    """The glue in tests/conftest.py, driven by an inner pytest session with `-k` in a temporary
++    project: the inner conftest points the real hook at that project, so its record goes to the
++    project's own test-records and never to this repository's."""
++    import os
++    import sys
++
++    root = tmp_path / "inner"
++    root.mkdir()
++    git(root, "init", "-q", "-b", "main")
++    toml = 'version = 1\n[[tests]]\npaths = ["tests/test_*.py"]\n[results]\ndir = "test-records"\n'
++    hook = (
++        "from pathlib import Path\n"
++        "from tests import conftest as real\n"
++        "real.REPO_ROOT = Path(__file__).resolve().parent\n"
++        "pytest_configure = real.pytest_configure\n"
++    )
++    commit(
++        root,
++        {
++            "doodlebug.toml": toml,
++            "pytest.ini": "[pytest]\n",
++            "conftest.py": hook,
++            "tests/test_a.py": "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n",
++        },
++    )
++    before = sorted(p.name for p in (conftest.REPO_ROOT / "test-records").glob("*.json"))
++    env = {k: v for k, v in os.environ.items() if not k.startswith("DOODLEBUG_")}
++    env["PYTHONPATH"] = str(conftest.REPO_ROOT)
++    env["DOODLEBUG_CACHE"] = str(tmp_path / "cache")
++    run = subprocess.run(
++        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "-k", "one"],
++        capture_output=True,
++        text=True,
++        cwd=root,
++        env=env,
++    )
++    assert run.returncode == 0, run.stdout + run.stderr
++    (path,) = (root / "test-records").glob("*.json")
++    r = results.read(path)
++    (a,) = r.attempts
++    assert r.run.selection == ("-k", "one")
++    assert a.ran.ids == ("tests/test_a.py",) and a.ran.count == 1
++    assert a.ran.partial == ("tests/test_a.py",)  # test_two was deselected
++    assert a.ran.complete is True  # a -k deselection is told by `partial`, not by `complete`
++    after = sorted(p.name for p in (conftest.REPO_ROOT / "test-records").glob("*.json"))
++    assert after == before
+diff --git a/CLAUDE.md b/CLAUDE.md
+index f8b8d4a..ab0b951 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -65,6 +65,9 @@ function of the report). It imports only `discover`, `engine`, `git`, `keyword`,
+ `cli.py` imports it. It writes only the per-user cache (through the engine's indexing); the
+ `--html` page goes through `results.check_page_path` (never inside the measured repository
+ unless a `.gitignore` rule covers it) and `results.write_page`.
++`src/doodlebug/measure_html.py` holds the page (`render_html` and its helpers), a pure function of the
++report; it imports only the standard library and names from `doodlebug.measure`, never `engine`,
++`runstate`, `change`, `report` or `pipeline`, and only `cli.py` imports it.
+ Each version 2 attempt stores the `fingerprint` of its tested state and `changed`; verified flakes
+ (`results.derive_flakes`) group evidence by (id, attempt fingerprint), never across versions.
+ `dbug record` and `dbug tag` never open the cache or load the model; `tag` needs no repository
+diff --git a/docs/interface.md b/docs/interface.md
+index aaf61b6..0bdecab 100644
+--- a/docs/interface.md
++++ b/docs/interface.md
+@@ -931,6 +931,8 @@ for that k. Intervals are a bootstrap over **keys** (all cases of a key are draw
+ 2000 resamples, seed 20261220, the 2.5th and 97.5th percentiles; with fewer than 8 keys no
+ interval is computed, and the per-key means are given instead. Budgets that are the same k for
+ every tree are shown as one column on the page.
++Recall and hit coincide when every case has one label; they differ only for a case with
++several rankable labels, some ranked within k and some not.
+ 
+ **The split and the verdict.** Keys are ordered by earliest creation; whole keys, newest first,
+ go to the eval side until it holds at least a third of the scored cases, and the rest is the
+diff --git a/squawks/0004-test-background-build-from-mcp-server.md b/squawks/0004-test-background-build-from-mcp-server.md
+index 6df20c0..279a3f7 100644
+--- a/squawks/0004-test-background-build-from-mcp-server.md
++++ b/squawks/0004-test-background-build-from-mcp-server.md
+@@ -1,6 +1,6 @@
+ # Squawk 0004: Test a background index build started from the MCP server
+ 
+-**Status**: open
++**Status**: in-progress
+ **Type**: servicing
+ **Severity**: routine
+ **Reported**: 2026-12-17
+@@ -24,11 +24,15 @@ contention. Raised in Sortie 01's debrief.
+   default `close_fds`.
+ 
+ ## Corrective Action
+-*(written at completion)*
++Added `tests/test_mcp_server.py::test_a_background_build_from_the_server_completes_without_touching_the_stream`
++(plus imports `contextlib`, `signal`, `time`, `Path`). It runs a real `dbug mcp` stdio subprocess on
++`semrepo` (tiny model, scratch cache) with `DOODLEBUG_AUTO_INDEX=1`; no source change.
+ 
+ ## Verification
+-*(written at completion)*: one fast test runs `dbug mcp` over stdio on `semrepo` with
+-`DOODLEBUG_AUTO_INDEX=1`, using the tiny model and a scratch cache.
+-- `search_tests` reports `index.background` `started`.
+-- The build then completes, and a later call reports vectors present.
+-- Every stdout line stays JSON-RPC throughout.
++- New test: passes, about 5.5 s call (the CLI sibling is unmarked, so this one is too). It asserts:
++  the first `search_tests` reports `index.background` `started` with vectors `none`; later calls
++  reach vectors `complete` in `fused` mode; `index_status` works; the build's state file has
++  `exit` 0; the child pid is not a zombie (checked in `/proc`); every stdout line is JSON-RPC; no
++  traceback on stderr; clean exit on stdin EOF.
++- `DOODLEBUG_RUN_LABEL=agent:developer uv run pytest -m "not slow" -q -x`: all passed (957 executions), 1m15s.
++- `uv run ruff check .` and `ruff format --check .`: clean.
+diff --git a/squawks/0007-hook-test-with-inner-pytest-k.md b/squawks/0007-hook-test-with-inner-pytest-k.md
+index 890f555..55b2231 100644
+--- a/squawks/0007-hook-test-with-inner-pytest-k.md
++++ b/squawks/0007-hook-test-with-inner-pytest-k.md
+@@ -1,6 +1,6 @@
+ # Squawk 0007: test the recording hook through a real `pytest -k` session
+ 
+-**Status**: open
++**Status**: in-progress
+ **Type**: servicing
+ **Severity**: routine
+ **Reported**: 2026-12-18
+diff --git a/squawks/0012-split-measure-page-module.md b/squawks/0012-split-measure-page-module.md
+index 3de881f..f5e7447 100644
+--- a/squawks/0012-split-measure-page-module.md
++++ b/squawks/0012-split-measure-page-module.md
+@@ -1,6 +1,6 @@
+ # Squawk 0012: Move the measure page into its own module
+ 
+-**Status**: open
++**Status**: in-progress
+ **Type**: servicing
+ **Severity**: routine
+ **Reported**: 2026-12-21
+@@ -23,9 +23,29 @@ Recommendation 3).
+ - CLAUDE.md's `measure.py` paragraph names its imports. Add a line for the new module.
+ 
+ ## Corrective Action
+-*(written at completion)*
++- New `src/doodlebug/measure_html.py`: the page code moved verbatim out of `measure.py` (`_CSS`,
++  the `_e`/`_r2`/`_pct`/... helpers, `_DEFS`, `_verdict_html`, `_numbers_html`, `_paired_html`,
++  `_split_html`, `_coverage_html`, `_case_row`, and `render_html`). It imports the standard
++  library plus `GROUP_NAMES`, `MIN_KEYS`, `RANKERS`, `RESAMPLES`, `VERDICT_EVAL_CASES`,
++  `VERDICT_EVAL_KEYS`, `VERDICT_TRAIN_LABELS`, `budget_notes` and `budgets` from `doodlebug.measure`.
++- `src/doodlebug/measure.py`: page section removed (1,834 lines down to about 1,260); the unused
++  `html` import dropped. No re-export.
++- `src/doodlebug/cli.py`: imports `measure_html` and calls `measure_html.render_html`.
++- `tests/test_measure_html.py` (new): the page helpers and render tests moved from
++  `tests/test_measure.py`; the one `render_html` call left in `test_measure.py` points at the new module.
++- `tests/test_measure.py`: the layering test now checks both modules (renamed
++  `test_measure_and_its_page_import_no_runstate_change_report_or_pipeline`; the page module is
++  also barred from `engine`).
++- `CLAUDE.md`: one sentence on `measure_html.py` in the `measure.py` paragraph.
++
++## Verification (results)
++- `uv run pytest --collect-only -q`: 952 tests before and after.
++- `DOODLEBUG_RUN_LABEL=agent:developer uv run pytest -m "not slow" -q -x`: all passed (950 executions recorded).
++- `uv run ruff check . && uv run ruff format --check .`: clean.
++- `render_html` on four hand-built reports (the test fake report, keyword-only, computed, n=7) gives byte-identical output before and after (`diff` empty).
++- `uv run dbug measure --keyword-only --html <file>` wrote a page (exit 0).
+ 
+-## Verification
++## Verification (plan)
+ - `uv run pytest -m "not slow"` with the same test count, and `uv run ruff check . && uv run ruff
+   format --check .`.
+ - `dbug measure --html` on doodlebug gives the same page text.
+diff --git a/squawks/0013-one-scope-rule.md b/squawks/0013-one-scope-rule.md
+index a020979..13309ee 100644
+--- a/squawks/0013-one-scope-rule.md
++++ b/squawks/0013-one-scope-rule.md
+@@ -1,6 +1,6 @@
+ # Squawk 0013: One copy of the "which tests are in scope" rule
+ 
+-**Status**: open
++**Status**: in-progress
+ **Type**: servicing
+ **Severity**: routine
+ **Reported**: 2026-12-21
+@@ -24,11 +24,17 @@ From the Flight 03 debrief ([debrief](../missions/02-learn-from-test-runs/flight
+   `prepare._prepare`'s rule.
+ 
+ ## Corrective Action
+-*(written at completion)*
++`config.effective_scope(config, scope)` is the one copy of the rule. `pipeline/prepare._prepare` now calls it (it still computes `has_expensive` for the `no_expensive` note). `measure.py` lost its own `effective_scope` and imports the config one, so `measure.effective_scope` still resolves for `test_ids_at` and the `run.effective_scope` field; no JSON or engine contract change.
+ 
+ ## Verification
+ - The new direct test, plus the existing scope and measure tests.
+ - `uv run pytest -m "not slow"`, ruff check and format.
+ 
++Results:
++- New `tests/test_config.py::test_effective_scope`: 5 parametrised cases (all, no expensive with None/"expensive", expensive with None/"expensive"), passing.
++- `uv run pytest -m "not slow" -q -x`: all passed, 73 s.
++- `uv run ruff check .` clean; `uv run ruff format --check .` clean.
++
++
+ ## Sign-Off
+ *(written at completion)*
+diff --git a/squawks/0014-multi-label-recall-test.md b/squawks/0014-multi-label-recall-test.md
+index ec243f7..2919267 100644
+--- a/squawks/0014-multi-label-recall-test.md
++++ b/squawks/0014-multi-label-recall-test.md
+@@ -1,6 +1,6 @@
+ # Squawk 0014: A test where recall@k and hit@k differ
+ 
+-**Status**: open
++**Status**: in-progress
+ **Type**: servicing
+ **Severity**: routine
+ **Reported**: 2026-12-21
+@@ -23,9 +23,16 @@ when each case has one label. From the Flight 03 debrief ([debrief](../missions/
+   returned, at ranks either side of k, to pin the divergence at the group level.
+ 
+ ## Corrective Action
+-*(written at completion)*
++- `tests/test_measure.py`: new `test_recall_and_hit_differ_on_a_case_with_two_returned_labels`.
++  It takes k from `measure.budgets(25)` for `@10` (no hard-coded k), builds a case with labels at
++  ranks k and k+1, and asserts recall 0.5 and hit 1.0 in `case_scores` and in `group_summary`;
++  it also shows the two equal (0.5) when each case has one label.
++- `docs/interface.md` (`dbug measure`, The metric): one sentence saying recall and hit coincide
++  when every case has one label. No metric code changed.
+ 
+ ## Verification
++- `uv run pytest -m "not slow" -q -x`: all passed, 956 executions recorded, 67 s wall.
++- `uv run ruff check .`: all checks passed; `ruff format --check .`: 154 files already formatted.
+ - `uv run pytest tests/test_measure.py`, then ruff check and format.
+ 
+ ## Sign-Off

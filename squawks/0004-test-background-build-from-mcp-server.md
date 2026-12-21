@@ -1,10 +1,10 @@
 # Squawk 0004: Test a background index build started from the MCP server
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-17
-**Completed**: —
+**Completed**: 2026-12-21
 
 ## Report
 `dbug mcp` passes the CLI's background hook to `engine.search`, so with automatic indexing on, a
@@ -24,11 +24,18 @@ contention. Raised in Sortie 01's debrief.
   default `close_fds`.
 
 ## Corrective Action
-*(written at completion)*
+Added `tests/test_mcp_server.py::test_a_background_build_from_the_server_completes_without_touching_the_stream`
+(plus imports `contextlib`, `signal`, `time`, `Path`). It runs a real `dbug mcp` stdio subprocess on
+`semrepo` (tiny model, scratch cache) with `DOODLEBUG_AUTO_INDEX=1`; no source change.
 
 ## Verification
-*(written at completion)*: one fast test runs `dbug mcp` over stdio on `semrepo` with
-`DOODLEBUG_AUTO_INDEX=1`, using the tiny model and a scratch cache.
-- `search_tests` reports `index.background` `started`.
-- The build then completes, and a later call reports vectors present.
-- Every stdout line stays JSON-RPC throughout.
+- New test: passes, about 5.5 s call (the CLI sibling is unmarked, so this one is too). It asserts:
+  the first `search_tests` reports `index.background` `started` with vectors `none`; later calls
+  reach vectors `complete` in `fused` mode; `index_status` works; the build's state file has
+  `exit` 0; the child pid is not a zombie (checked in `/proc`); every stdout line is JSON-RPC; no
+  traceback on stderr; clean exit on stdin EOF.
+- `DOODLEBUG_RUN_LABEL=agent:developer uv run pytest -m "not slow" -q -x`: all passed (957 executions), 1m15s.
+- `uv run ruff check .` and `ruff format --check .`: clean.
+
+## Sign-Off
+Independent Reviewer (Sonnet), batch review of the 2026-12-21 turnaround: `[HANDOFF:confirmed]`. real stdio server test; no leak or write outside temp dirs; about 5.5 s unmarked, like its CLI sibling. Branch `squawk/turnaround-2026-12-21`.

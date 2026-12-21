@@ -7,7 +7,7 @@ from pathlib import Path
 
 from doodlebug import git
 from doodlebug.cache import Cache
-from doodlebug.config import Config, load, locate
+from doodlebug.config import Config, effective_scope, load, locate
 from doodlebug.discover import FoundTest, discover
 from doodlebug.errors import ConfigError, UsageError
 from doodlebug.git import Repo
@@ -51,7 +51,7 @@ def _prepare(
     disc = discover(repo, cfg, rev)
 
     has_expensive = any(e.expensive for e in cfg.tests)
-    effective = "all" if scope == "all" or not has_expensive else "expensive"
+    effective = effective_scope(cfg, scope)
     notes = []
     if scope != "all" and cfg.tests and not has_expensive:
         notes.append(note("no_expensive"))

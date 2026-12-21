@@ -1,10 +1,10 @@
 # Squawk 0014: A test where recall@k and hit@k differ
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-21
-**Completed**: —
+**Completed**: 2026-12-21
 
 ## Report
 Every scored case on real data has exactly one label, so recall@k equals hit@k everywhere. The
@@ -23,10 +23,17 @@ when each case has one label. From the Flight 03 debrief ([debrief](../missions/
   returned, at ranks either side of k, to pin the divergence at the group level.
 
 ## Corrective Action
-*(written at completion)*
+- `tests/test_measure.py`: new `test_recall_and_hit_differ_on_a_case_with_two_returned_labels`.
+  It takes k from `measure.budgets(25)` for `@10` (no hard-coded k), builds a case with labels at
+  ranks k and k+1, and asserts recall 0.5 and hit 1.0 in `case_scores` and in `group_summary`;
+  it also shows the two equal (0.5) when each case has one label.
+- `docs/interface.md` (`dbug measure`, The metric): one sentence saying recall and hit coincide
+  when every case has one label. No metric code changed.
 
 ## Verification
+- `uv run pytest -m "not slow" -q -x`: all passed, 956 executions recorded, 67 s wall.
+- `uv run ruff check .`: all checks passed; `ruff format --check .`: 154 files already formatted.
 - `uv run pytest tests/test_measure.py`, then ruff check and format.
 
 ## Sign-Off
-*(written at completion)*
+Independent Reviewer (Sonnet), batch review of the 2026-12-21 turnaround: `[HANDOFF:confirmed]`. the group-level divergence is new coverage; the `case_scores` assertion partly repeats the worked example (non-blocking). Branch `squawk/turnaround-2026-12-21`.

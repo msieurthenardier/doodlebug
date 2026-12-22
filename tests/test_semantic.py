@@ -616,3 +616,23 @@ def test_real_model_vectors_do_not_depend_on_the_batch(real_model):
     together = model.encode(texts, 512)
     alone = [model.encode([t], 512)[0] for t in texts]
     assert all(a.tobytes() == b.tobytes() for a, b in zip(alone, together, strict=True))
+
+
+def test_hub_kernels_are_off_before_the_model_is_built_and_an_operator_value_wins(
+    tiny, monkeypatch
+):
+    from transformers import AutoModel
+
+    seen = []
+    real = AutoModel.from_pretrained
+    monkeypatch.setattr(
+        AutoModel,
+        "from_pretrained",
+        lambda *a, **kw: seen.append(os.environ.get("USE_HUB_KERNELS")) or real(*a, **kw),
+    )
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+    semantic.load(TINY_REPO, TINY_REV)
+    assert seen == ["NO"]
+    monkeypatch.setenv("USE_HUB_KERNELS", "YES")
+    semantic.load(TINY_REPO, TINY_REV)
+    assert seen == ["NO", "YES"]

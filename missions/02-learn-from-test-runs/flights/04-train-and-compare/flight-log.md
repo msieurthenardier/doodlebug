@@ -420,3 +420,84 @@ JSON/HTML under `/tmp/claude-1000/s/473987944388/scratchpad/f4/leg4/`.
     - `measure.measure` has grown large (the eval filtering could become a helper).
   - Legs 1–4 are marked `completed` and checked off in the flight. Next: one commit and a
     draft PR. Leg 5 (HAT) follows.
+- **Commit `004a939`** (legs 1–4), pushed; **draft PR #13** opened.
+- **Leg 5 `hat-train-and-compare`** is designed as a lightweight guided leg, `in-flight`. The
+  owner is walked through the page one step at a time.
+- **HAT step 1** (the Training section): the owner said "looks good". Passed.
+- **The owner approved the CUDA torch download.** A Developer was spawned for the GPU cost row:
+  - the venv is `workspaces/gpu/.venv`, installed with `--no-sources --torch-backend auto`;
+  - `dbug train --device cuda` runs on the-one's clone;
+  - the docs' cost table is updated.
+- **HAT step 2** (the scored side and the side column): passed ("yes").
+- **HAT step 3** (the summaries and trained minus stock): passed. The owner was told that the +0.54 at 1% is entirely the one key's new tests (+1.00 over 7 pairs, existing 0).
+- **HAT step 4** (the verdict, small: 12 of 20 eval cases, 2 of 5 keys, 17 of 20 train labels): passed.
+- **HAT step 5** (the case rows: basis, side, ranks per ranker): passed.
+- **HAT step 6:** the owner accepted the page as is. Leg 5 is `completed`. The flight lands once the GPU row is in.
+
+## Leg 4 follow-up: GPU cost
+
+The owner approved the CUDA torch download. `workspaces/gpu/.venv` (gitignored) was installed with
+`--no-sources -e ".[semantic]" --torch-backend auto`: torch 2.11.0+cu130, `cuda.is_available()` True,
+NVIDIA GeForce RTX 4060 Laptop GPU (8 GB; 1038 MiB in use before). `uv.lock` and the repository were
+untouched; no model was fetched.
+
+- **First attempt failed** at the first fit: with CUDA, transformers' hub-kernels hook
+  (`kernels-community/rotary`) made a network call as the model went into training mode, and the
+  offline guard blocked it (`ValueError`, log kept as `attempt1.err`). Re-run with the environment
+  variable `USE_HUB_KERNELS=0` (no source change). The docs note this. Worth a squawk or a
+  product decision: whether `dbug train` should set it itself.
+- **Run:** `dbug train --repo workspaces/rec/the-one --all --device cuda`, exit 0,
+  `comparison_valid` true. 23 examples (13 train, 10 eval).
+  - Compare fit 15.0 s (13.6 s in the loop), 12 steps, batch used 13, peak 1.31 GB (CUDA max allocated).
+  - Shipped fit 12.2 s (11.5 s in the loop), 16 steps, batch 16, peak 1.74 GB.
+  - Example build 79.9 s; scoring 1597.2 s; prune 0.003 s; end to end 1711.8 s.
+  - Load average 1 min: 7.76 before, 7.78 after (host shared).
+  - New revisions: compare `8fc70b65`, shipped `66889075` (both differ from the CPU run's, as the
+    device is part of the key). Prune removed nothing; 4 models remain for the project; no
+    `.tmp-*` or `.tomb-*`.
+- **Eval side** (12 pairs, 2 keys), recall at 1/5/10/25%: trained 0.583/0.625/0.625/0.625,
+  stock 0.042/0.625/0.625/0.625, keyword 0.500/0.625/0.625/0.708. Trained minus stock:
+  +0.542 at 1% and 0 elsewhere (same as the CPU run). Verdict "small".
+- **Against the CPU row:** fits are about 5 times (compare) and 12 times (shipped) faster on the
+  GPU, and use 1.3 and 1.7 GB of GPU memory against 2.8 and 5.1 GB of RAM. End to end is not
+  shorter than the CPU's first-index run (1712 s against about 1950 s, not a like-for-like
+  comparison) because re-indexing on new revisions is CPU-only and dominates; with vectors
+  reused the CPU run took 391 s, which is faster than this GPU run. The GPU helps only when the
+  fit is the bottleneck.
+- `workspaces/rec/the-one` stays clean.
+
+### 2026-12-22: GPU row measured; a CUDA defect fixed in flight
+- **The GPU row is measured** (RTX 4060 Laptop, torch 2.11.0+cu130):
+  - fits of 15.0 s and 12.2 s (CUDA peak 1.31 and 1.74 GB), against 72.4 s and 147.4 s on the
+    CPU;
+  - scoring re-indexed on the CPU (1597 s), because GPU revisions are new;
+  - the eval side is the same as on the CPU (+0.542 at 1%).
+- **Defect:** `dbug train --device cuda` failed as shipped. On CUDA, transformers' hub-kernels
+  hook reaches for the network when training starts, and the offline guard blocks it. The
+  measured run used `USE_HUB_KERNELS=0` set by hand.
+  - **The Flight Director's call:** this breaks the flight's own GPU path (DD11), so it is
+    fixed before landing as a flight-review fix, not a squawk. A Developer fixes it with a
+    GPU fit check, and a scoped Reviewer follows.
+
+## Flight review fix: hub kernels on CUDA
+
+- **Cause:** with the model in training mode on CUDA, transformers 5.27's hub-kernels integration
+  (`kernels-community/rotary`) reaches for the hub; the CLI's offline guard blocked it and the first
+  fit failed. transformers reads `USE_HUB_KERNELS` at call time (`hub_kernels._kernels_enabled`), not
+  at import.
+- **Fix:** `semantic.no_hub_kernels()` does `os.environ.setdefault("USE_HUB_KERNELS", "NO")`; it is
+  called just before transformers is imported in `semantic.Model.__init__` and `train._fit_once`.
+  `setdefault` is enough because the read is at call time, and it respects an operator's value. No
+  non-environment switch exists (`use_kernels` only opts in). The offline guard is unchanged.
+- **Tests:** `test_semantic.py` and `test_train.py` pin that the variable is `NO` when
+  `from_pretrained` runs and that an operator's `YES` survives.
+- **GPU check:** with `USE_HUB_KERNELS` unset and the offline guard installed, `train.fit` on the
+  real base model, 3 synthetic examples, device cuda, finished (4 steps, loss 1.10 to 0.74), no
+  network attempt. `docs/interface.md` now says doodlebug disables hub kernels itself.
+- **Hub-kernels fix review** (Reviewer, Sonnet, scoped): **`[HANDOFF:confirmed]`**, with no
+  issues. The transformers paths were checked: `USE_HUB_KERNELS` is read at call time, and
+  "NO" disables both `from_pretrained`'s `use_kernels` and `lazy_load_kernel`.
+  - **Candidate squawk for the debrief:** the fix depends on transformers' `USE_HUB_KERNELS`
+    name. A version note, or a GPU-gated test, would catch a rename.
+- **Flight landed.** All 5 legs are completed; the flight is `landed` and checked off in the
+  mission. `[COMPLETE:flight]`

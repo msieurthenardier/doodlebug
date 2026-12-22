@@ -423,6 +423,8 @@ def _checkpointing(model, on: bool) -> bool:
 
 def _fit_once(examples: list[Example], path, device: str, batch: int, out_dir) -> dict:
     import torch
+
+    semantic.no_hub_kernels()
     from transformers import AutoModel, AutoTokenizer
 
     torch.manual_seed(SEED)

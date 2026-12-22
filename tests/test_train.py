@@ -4,6 +4,7 @@ Every model here is the tiny random one; the loop runs for one or two epochs."""
 
 import ast
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -508,3 +509,18 @@ def test_drop_vectors_is_called_only_through_models_prune():
         if ".drop_vectors(" in p.read_text() and p.name != "cache.py"
     }
     assert callers == {"models.py"}
+
+
+def test_training_turns_hub_kernels_off_before_the_model_is_built(tiny, tmp_path, monkeypatch):
+    from transformers import AutoModel
+
+    seen = []
+    real = AutoModel.from_pretrained
+    monkeypatch.setattr(
+        AutoModel,
+        "from_pretrained",
+        lambda *a, **kw: seen.append(os.environ.get("USE_HUB_KERNELS")) or real(*a, **kw),
+    )
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+    train.fit(_examples(), TINY_REPO, TINY_REV, "cpu", tmp_path / "o")
+    assert seen and set(seen) == {"NO"}

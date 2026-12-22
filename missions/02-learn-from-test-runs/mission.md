@@ -258,7 +258,7 @@ labelled as such.
   - It runs the time split and scores the stock model, with N, before any training exists.
   - It answers whether the data can support a comparison, before the training machinery is
     built.
-- [ ] Flight 4: **Train and compare.** *(Split from "Train and switch" on 2026-12-21, at
+- [x] Flight 4: **Train and compare.** *(Split from "Train and switch" on 2026-12-21, at
   Flight 4 planning.)*
   - The ranking suite: each failure is ranked against its commit plus the tests its branch's
     merge added, so red-first failures can be scored.

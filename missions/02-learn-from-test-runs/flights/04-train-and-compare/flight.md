@@ -1,6 +1,6 @@
 # Flight: Train and compare
 
-**Status**: in-flight
+**Status**: landed
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -450,7 +450,7 @@ training are Flight 5.
   `doodlebug.train/1` report with `--html` (DD6, DD7, DD9, DD10).
 - [x] `train-cost-release`: real training on both projects, GPU and CPU cost, docs, and 0.6.0
   (DD11).
-- [ ] `hat-train-and-compare`: the owner reads the-one's comparison page; fixes inline.
+- [x] `hat-train-and-compare`: the owner reads the-one's comparison page; fixes inline.
 
 ---
 

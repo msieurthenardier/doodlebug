@@ -1195,7 +1195,17 @@ number). Peak memory is the process's resident-set high-water mark since the fit
 | the-one (`--all`) | CPU | 23 / 13 | 72.4, 12, 2.8 GB | 147.4, 16, 5.1 GB | 74.4 | 79.9 (vectors reused) | 391 | 2.47 / 19.91 |
 | the-one (`--all`), Leg 3 run | CPU | 23 / 13 | 83, 12, 2.8 GB | 131, 16, 5.2 GB | not recorded | 1647 (first index under the new key) | about 1950 | about 21 |
 | doodlebug | CPU | 25 / 8 | 46.1, 12, 2.1 GB | 129.5, 24, 4.0 GB | 88.2 | 169.0 | 453 | 7.82 / 10.32 |
-| the-one | GPU (CUDA) | not measured (owner approval pending) | | | | | | |
+| the-one (`--all`) | GPU (CUDA) | 23 / 13 | 15.0, 12, 1.3 GB (CUDA) | 12.2, 16, 1.7 GB (CUDA) | 79.9 | 1597.2 (first index under the new keys) | 1711.8 | 7.76 / 7.78 |
+
+The GPU row ran on an NVIDIA GeForce RTX 4060 Laptop GPU (8 GB) with torch 2.11.0+cu130; its peak is
+CUDA `max_memory_allocated`, not the resident set, so it is not comparable with the CPU peaks. The GPU
+revisions are new (the device is part of the training key), so scoring re-indexed every suite on the
+CPU: the GPU shortened only the fits (15.0 s against 72.4 s and 12.2 s against 147.4 s), and the run
+took 1712 s, almost all of it re-indexing. That run needed `USE_HUB_KERNELS=0` set by hand:
+transformers' hub-kernels hook tries to reach the network when a model is put in training mode on
+CUDA, and the offline guard refused it. doodlebug now disables hub kernels itself
+(`semantic.no_hub_kernels` sets `USE_HUB_KERNELS=NO` before it loads a model, unless the operator
+set the variable), so no environment setting is needed.
 
 What dominates depends on whether the vectors exist. The first run under a new model revision
 re-indexes every suite under that revision's vector key (search encoding is CPU-only, so a GPU

@@ -239,6 +239,15 @@ def fetch(repo: str, revision: str) -> dict:
     }
 
 
+def no_hub_kernels() -> None:
+    """Keep transformers from fetching hub kernels (e.g. `kernels-community/rotary`, loaded when a
+    model is put in training mode on CUDA): selection and training are offline. transformers reads
+    `USE_HUB_KERNELS` at call time, so setting it before the model is built or `train()` is called
+    is enough; an operator's explicit value is respected. Call it just before importing
+    transformers."""
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
+
+
 @contextlib.contextmanager
 def _quiet() -> Iterator[None]:
     """Silence the model libraries' warnings, logging and progress bars around our own calls, and
@@ -293,6 +302,8 @@ class Model:
         with _quiet():
             import numpy as np
             import torch
+
+            no_hub_kernels()
             from transformers import AutoModel, AutoTokenizer
 
             if is_local(repo):

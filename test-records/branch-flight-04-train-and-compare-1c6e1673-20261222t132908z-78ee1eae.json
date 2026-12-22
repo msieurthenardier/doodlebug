@@ -1,0 +1,103 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.6.0",
+  "key": {
+    "branch": "flight/04-train-and-compare"
+  },
+  "run": {
+    "id": "20261222t132908z-78ee1eae",
+    "url": null,
+    "label": null,
+    "selection": [
+      "tests/test_semantic.py",
+      "tests/test_train.py"
+    ]
+  },
+  "commit": "004a93971f0d2c9ea2520b62413d10be7c968a5c",
+  "tree": "42198b853115a4561c797696b2dff51299b9d568",
+  "target": "main",
+  "target_source": "config",
+  "base": "50eef1b1b997de7334fec8cb31cea9756bc712f9",
+  "created": "2026-12-22T13:29:08Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 56,
+        "passed": 56,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 2,
+        "hash": "dbf29f69e349949be51b72193b413b58f5065d065f652677365393dcc6f07ced",
+        "ids": [
+          "tests/test_semantic.py",
+          "tests/test_train.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "c9745be7bb5163b19c2055588588dc80cd23e678",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "c9745be7bb5163b19c2055588588dc80cd23e678",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/semantic.py",
+      "src/doodlebug/train.py",
+      "src/doodlebug/__init__.py",
+      "src/doodlebug/cache.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/engine.py",
+      "src/doodlebug/git.py",
+      "src/doodlebug/keyword.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/measure_html.py",
+      "src/doodlebug/models.py",
+      "src/doodlebug/pipeline/prepare.py",
+      "src/doodlebug/pipeline/refresh.py",
+      "src/doodlebug/pipeline/text.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/versions.py",
+      "tests/test_semantic.py",
+      "tests/test_train.py",
+      "tests/test_measure.py",
+      "tests/test_measure_html.py",
+      "tests/test_models.py",
+      "tests/test_query.py",
+      "tests/test_results.py",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/05-hat-train-and-compare.md",
+      "CLAUDE.md",
+      "README.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/01-ranking-suite.md"
+    ],
+    "total": 34,
+    "unlisted": 3,
+    "withheld": 0
+  }
+}

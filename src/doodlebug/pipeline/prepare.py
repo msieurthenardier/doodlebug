@@ -3,6 +3,7 @@ helpers here are shared by the entry points, so they are not private to ``engine
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from doodlebug import git
@@ -41,6 +42,8 @@ def _prepare(
     rev: str | None,
     scope: str | None,
     cache: Cache | None,
+    *,
+    extra_tests: Sequence[FoundTest] | None = None,
 ) -> Prepared:
     if scope not in (None, *SCOPES):
         raise UsageError(f"bad scope {scope!r}: use 'expensive' or 'all'")
@@ -48,6 +51,9 @@ def _prepare(
     cfg = _resolve_config(repo, config)
     if not cfg.tests:
         raise ConfigError(f"no tests configured: edit [[tests]] in {_config_name(repo, cfg)}")
+    for t in extra_tests or ():
+        if any(m.source != "git" for m in t.members):
+            raise ValueError(f"extra test {t.id!r} has a member that is not read from git")
     disc = discover(repo, cfg, rev)
 
     has_expensive = any(e.expensive for e in cfg.tests)
@@ -56,6 +62,15 @@ def _prepare(
     if scope != "all" and cfg.tests and not has_expensive:
         notes.append(note("no_expensive"))
     in_scope = [t for t in disc.tests.values() if effective == "all" or t.expensive]
+    all_ids = list(disc.tests)
+    seen: set[str] = set()
+    for t in extra_tests or ():
+        if t.id in disc.tests or t.id in seen:
+            continue  # the tree wins, then the first of a repeated id
+        seen.add(t.id)
+        all_ids.append(t.id)
+        if effective == "all" or t.expensive:
+            in_scope.append(t)
 
     wanted = {m.blob for t in in_scope for m in t.members if m.source == "git"}
     cached = cache.have(wanted) if cache else set()
@@ -75,7 +90,7 @@ def _prepare(
         rev,
         effective,
         kept,
-        list(disc.tests),
+        all_ids,
         disc,
         skipped_tests,
         skipped_members,

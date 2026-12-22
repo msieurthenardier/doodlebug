@@ -55,6 +55,11 @@ def cache_dir() -> Path:
     return (Path(xdg) if xdg else Path.home() / ".cache") / "doodlebug"
 
 
+def models_dir() -> Path:
+    """Where trained models live: ``<cache root>/models/<project>/<revision>/`` (``models.py``)."""
+    return cache_dir() / "models"
+
+
 def cache_filename() -> str:
     return f"doodlebug-cache-v{versions.CACHE_FORMAT}.sqlite"
 
@@ -229,6 +234,34 @@ class Cache:
         except sqlite3.OperationalError:
             self._degrade()
             return -1
+
+    def drop_vectors(self, spec: VectorSpec) -> int | None:
+        """Delete a vector key's rows (chunks, done rows, then the key: ids are reused) in one
+        transaction; the number of rows deleted. None, touching nothing, when the cache is
+        degraded, the key is absent or the file is locked past the busy timeout (never degrades)."""
+        if self.degraded or self._vdone != "main.vec_done":
+            return None
+        conn = self.conn
+        try:
+            key = self.vector_key(spec)
+            if key is None:
+                return None
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error:
+            return None
+        try:
+            n = 0
+            for table in ("main.vec_chunk", "main.vec_done", "main.vec_key"):
+                col = "id" if table.endswith("vec_key") else "key"
+                n += conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (key,)).rowcount
+            conn.execute("COMMIT")
+            return n
+        except sqlite3.Error:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return None
 
     def vector_scope(self, members: Iterable[Member]) -> None:
         """Set the (blob, path) members the next vector reads are about."""

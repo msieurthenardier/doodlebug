@@ -1,6 +1,6 @@
 # Flight: Train and compare
 
-**Status**: ready
+**Status**: in-flight
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -440,15 +440,15 @@ training are Flight 5.
 > **Note:** These are tentative suggestions, not commitments. Legs are planned and created one
 > at a time as the flight progresses.
 
-- [ ] `ranking-suite`: the git helpers, the engine overlay, measure's suites and `overlay`
+- [x] `ranking-suite`: the git helpers, the engine overlay, measure's suites and `overlay`
   field, and the frozen set (`--until`, `case_ids`, `cases_digest`); real runs on both projects
   (DD2, DD3, DD5).
-- [ ] `local-models`: shared pooling, `local/` models (storage, resolver, load check, config
+- [x] `local-models`: shared pooling, `local/` models (storage, resolver, load check, config
   refusal, retention), `drop_vectors`, the `trained` ranker, `dbug measure --model`, and the
   page's trained row (DD7's encoding path, DD8, DD10).
-- [ ] `train`: `train.py` (examples, anchors, negatives, loop), the minimum, and the
+- [x] `train`: `train.py` (examples, anchors, negatives, loop), the minimum, and the
   `doodlebug.train/1` report with `--html` (DD6, DD7, DD9, DD10).
-- [ ] `train-cost-release`: real training on both projects, GPU and CPU cost, docs, and 0.6.0
+- [x] `train-cost-release`: real training on both projects, GPU and CPU cost, docs, and 0.6.0
   (DD11).
 - [ ] `hat-train-and-compare`: the owner reads the-one's comparison page; fixes inline.
 

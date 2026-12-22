@@ -284,3 +284,87 @@ def test_the_page_uses_the_singular_and_plain_terms():
     text = re.sub(r"<dl.*?</dl>", " ", page, flags=re.S)
     text = re.sub(r"<[^>]*>", " ", text).replace("failing tests (labels)", "failing tests")
     assert not re.search(r"\b(keys?|labels?|eval side|train side)\b", text, re.I)
+
+
+def _with_trained(n=100):
+    rep = fake_report(n)
+    rep["rankers"]["trained"] = _ranker(n)
+    rep["paired"]["trained_minus_stock"] = _paired_block()
+    rep["counts"]["excluded_from_trained"] = {"error": 1}
+    rep["fused_share_trained"] = 1.0
+    rep["cases"][0]["excluded_from_trained"] = {"diff": {"reason": "error", "notes": []}}
+    rep["run"]["model"] = {
+        "repo": "local/" + "b" * 40,
+        "revision": "abcdef0123" + "0" * 54,
+        "meta": {"side": "compare", "examples": {"new": 4, "existing": 6}},
+    }
+    return rep
+
+
+def test_the_page_takes_its_rankers_from_the_report():
+    plain = _page()
+    for gone in ("<dt>trained</dt>", "trained excluded", "Trained minus stock", "<td>trained</td>"):
+        assert gone not in plain
+    assert "compares two rankers" in plain
+    page = _page(_with_trained())
+    assert "compares three rankers" in page
+    assert "<dt>trained</dt>" in page
+    assert "trained on the train side&#x27;s records only" in page
+    assert "model abcdef01" in page and "existing: 6, new: 4 examples" in page
+    assert "Trained minus stock" in page
+    assert "<th>trained excluded</th>" in page and "excluded from trained, by reason" in page
+    assert "fused share of trained searches" in page
+    assert "<td>trained</td>" in page
+
+
+# --- the Training section and the trained definition (flight 4, leg 3) ---------------------------
+def _training():
+    ex = {"total": 3, "new": 1, "existing": 2}
+    return {
+        "examples": {
+            "all": ex,
+            "train": ex,
+            "eval": {"total": 1, "new": 0, "existing": 1},
+            "skipped": {"no query": 2},
+            "minimum": 20,
+        },
+        "minimum": 20,
+        "compare": "abcd1234",
+        "shipped": "3 of 20 examples",
+        "overlap": 1,
+        "cost": {
+            "device": "cpu",
+            "seconds": {"compare_fit": 1.5, "shipped_fit": 0, "total": 9},
+            "peak_memory": {"compare": {"bytes": 2_000_000_000, "kind": "cpu"}, "shipped": None},
+            "steps": {"compare": 4, "shipped": None},
+        },
+        "comparison_valid": True,
+    }
+
+
+def test_a_page_without_training_is_unchanged_and_with_it_has_the_section():
+    rep = _with_trained()
+    plain = measure_html.render_html(rep, project="p", generated="g")
+    assert plain == measure_html.render_html(rep, project="p", generated="g", training=None)
+    assert "Training</h2>" not in plain
+    page = measure_html.render_html(rep, project="p", generated="g", training=_training())
+    assert page.index("<h2>Training</h2>") < page.index("<h2>Verdict</h2>")
+    for word in ("<dt>example</dt>", "<dt>comparison model</dt>", "<dt>shipped model</dt>"):
+        assert word in page
+    assert "3 of 20 examples" in page and "abcd1234" in page and "2.00 GB" in page
+    bad = _training() | {"comparison_valid": False}
+    assert "This comparison is not valid" in measure_html.render_html(
+        rep, project="p", generated="g", training=bad
+    )
+
+
+def test_the_trained_definition_follows_the_models_side():
+    def text(meta):
+        rep = _with_trained()
+        rep["run"]["model"]["meta"] = meta
+        return measure_html._trained_def(rep)
+
+    assert "train side's records only" in text({"side": "compare"})
+    assert "trained on every record, including the cases scored here" in text({"side": "shipped"})
+    assert "every record" in text({"sides": ["compare", "shipped"]})
+    assert "train side" not in text({}) and "every record" not in text({})

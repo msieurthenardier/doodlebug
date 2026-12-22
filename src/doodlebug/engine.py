@@ -9,6 +9,7 @@ through their module names, so a test can patch a stage function where it is def
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from doodlebug.config import (
     load,
     parse_budget,
 )
+from doodlebug.discover import FoundTest
 from doodlebug.errors import GitError
 from doodlebug.pipeline import notes as notes_mod
 from doodlebug.pipeline import prepare, rank, refresh, render, vectors
@@ -65,17 +67,22 @@ def search(
     keyword_only: bool = False,
     refresh_budget: float | str | None = None,
     background: BackgroundHook | None = None,
+    extra_tests: Sequence[FoundTest] | None = None,
 ) -> SearchResult:
     """Rank the project's tests for a query: words, identifiers, paths or pasted diff text.
     Ranks by keywords and, when the `semantic` extra and the model are present and the tests have
     vectors, by meaning too (``keyword_only=True`` skips that). ``background`` is the CLI's hook
-    for automatic indexing; the library passes none and never starts a process."""
+    for automatic indexing; the library passes none and never starts a process. ``extra_tests``
+    is for ``measure`` (and training) only: tests discovered elsewhere, joined to the suite; the
+    query path never passes it, and a ``background`` hook is ignored when it is given."""
+    if extra_tests is not None:
+        background = None
     shape = prepare._check_shape(shape)
     budget_spec = parse_budget(budget) if budget is not None else None
     explicit_refresh = prepare._check_refresh_budget(refresh_budget)
     cache = Cache.open()
     try:
-        p = prepare._prepare(repo, config, rev, scope, cache)
+        p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
         refresh_limit = (
             explicit_refresh if explicit_refresh is not None else p.config.refresh_budget
         )
@@ -142,6 +149,7 @@ def index(
     scope: str | None = None,
     keyword_only: bool = False,
     background: bool = False,
+    extra_tests: Sequence[FoundTest] | None = None,
 ) -> dict:
     """Prewarm keyword entries and, unless ``keyword_only``, the vectors of every test in scope
     (no time budget). ``background`` is the detached build's mode: a locked cache write waits
@@ -149,7 +157,7 @@ def index(
     already unwritable), and units embedded meanwhile by queries are skipped."""
     cache = Cache.open(busy_timeout=bg_mod.CHILD_BUSY_TIMEOUT if background else BUSY_TIMEOUT)
     try:
-        p = prepare._prepare(repo, config, rev, scope, cache)
+        p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
         tokenized, keyword_seconds = refresh._refresh(p.repo, cache, p.tests)
         vs = vectors._vector_state(p, cache)
         notes: list[Note] = []

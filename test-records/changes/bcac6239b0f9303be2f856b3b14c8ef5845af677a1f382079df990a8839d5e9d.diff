@@ -1,0 +1,821 @@
+diff --git a/src/doodlebug/cli.py b/src/doodlebug/cli.py
+index 9d8ebd0..e3f2c81 100644
+--- a/src/doodlebug/cli.py
++++ b/src/doodlebug/cli.py
+@@ -245,6 +245,12 @@ def build_parser() -> argparse.ArgumentParser:
+         metavar="N",
+         help=f"most cases to rank, by whole keys, newest first (default {measure.MAX_CASES})",
+     )
++    ms.add_argument(
++        "--until",
++        metavar="TIME",
++        help="rank only records created at or before TIME (UTC): YYYY-MM-DD or "
++        "YYYY-MM-DDTHH:MM:SSZ",
++    )
+     ms.add_argument(
+         "--html",
+         metavar="FILE",
+@@ -521,9 +527,19 @@ def _run(args: argparse.Namespace) -> int:
+     elif args.command == "measure":
+         repo = git.open_repo(args.repo)
+         page = results.check_page_path(repo, args.html) if args.html else None
++        until = measure.parse_until(args.until) if args.until is not None else None
+         cfg = config_mod.load(config_mod.locate(repo, args.config))
++        target, target_source, target_note = runstate.resolve_target(repo, cfg, None)
+         report_ = measure.measure(
+-            repo, cfg, scope=scope, keyword_only=args.keyword_only, max_cases=args.max_cases
++            repo,
++            cfg,
++            scope=scope,
++            keyword_only=args.keyword_only,
++            max_cases=args.max_cases,
++            target=target,
++            target_source=target_source,
++            target_note=target_note,
++            until=until,
+         )
+         failure = None
+         if page is not None:
+diff --git a/src/doodlebug/engine.py b/src/doodlebug/engine.py
+index e3d4393..33976e7 100644
+--- a/src/doodlebug/engine.py
++++ b/src/doodlebug/engine.py
+@@ -9,6 +9,7 @@ through their module names, so a test can patch a stage function where it is def
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Sequence
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+@@ -25,6 +26,7 @@ from doodlebug.config import (
+     load,
+     parse_budget,
+ )
++from doodlebug.discover import FoundTest
+ from doodlebug.errors import GitError
+ from doodlebug.pipeline import notes as notes_mod
+ from doodlebug.pipeline import prepare, rank, refresh, render, vectors
+@@ -65,17 +67,22 @@ def search(
+     keyword_only: bool = False,
+     refresh_budget: float | str | None = None,
+     background: BackgroundHook | None = None,
++    extra_tests: Sequence[FoundTest] | None = None,
+ ) -> SearchResult:
+     """Rank the project's tests for a query: words, identifiers, paths or pasted diff text.
+     Ranks by keywords and, when the `semantic` extra and the model are present and the tests have
+     vectors, by meaning too (``keyword_only=True`` skips that). ``background`` is the CLI's hook
+-    for automatic indexing; the library passes none and never starts a process."""
++    for automatic indexing; the library passes none and never starts a process. ``extra_tests``
++    is for ``measure`` (and training) only: tests discovered elsewhere, joined to the suite; the
++    query path never passes it, and a ``background`` hook is ignored when it is given."""
++    if extra_tests is not None:
++        background = None
+     shape = prepare._check_shape(shape)
+     budget_spec = parse_budget(budget) if budget is not None else None
+     explicit_refresh = prepare._check_refresh_budget(refresh_budget)
+     cache = Cache.open()
+     try:
+-        p = prepare._prepare(repo, config, rev, scope, cache)
++        p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
+         refresh_limit = (
+             explicit_refresh if explicit_refresh is not None else p.config.refresh_budget
+         )
+@@ -142,6 +149,7 @@ def index(
+     scope: str | None = None,
+     keyword_only: bool = False,
+     background: bool = False,
++    extra_tests: Sequence[FoundTest] | None = None,
+ ) -> dict:
+     """Prewarm keyword entries and, unless ``keyword_only``, the vectors of every test in scope
+     (no time budget). ``background`` is the detached build's mode: a locked cache write waits
+@@ -149,7 +157,7 @@ def index(
+     already unwritable), and units embedded meanwhile by queries are skipped."""
+     cache = Cache.open(busy_timeout=bg_mod.CHILD_BUSY_TIMEOUT if background else BUSY_TIMEOUT)
+     try:
+-        p = prepare._prepare(repo, config, rev, scope, cache)
++        p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
+         tokenized, keyword_seconds = refresh._refresh(p.repo, cache, p.tests)
+         vs = vectors._vector_state(p, cache)
+         notes: list[Note] = []
+diff --git a/src/doodlebug/git.py b/src/doodlebug/git.py
+index b717a39..009e9d7 100644
+--- a/src/doodlebug/git.py
++++ b/src/doodlebug/git.py
+@@ -23,6 +23,7 @@ from doodlebug.errors import GitError, NotAvailableOffline, UsageError
+ MIN_GIT = (2, 43)  # where GIT_NO_LAZY_FETCH is honoured
+ MODE_SYMLINK = "120000"
+ MODE_GITLINK = "160000"
++HISTORY_TIMEOUT = 60.0  # seconds for a history read (``first_add``, ``added_paths``)
+ 
+ _BASE = [
+     "git",
+@@ -277,6 +278,68 @@ def is_ancestor(repo: Repo, a: str, b: str) -> bool:
+     return _run_status(repo.root, "merge-base", "--is-ancestor", a, b, ok=(0, 1))[1] == 0
+ 
+ 
++def first_add(
++    repo: Repo, ref: str, paths: Iterable[str], *, timeout: float = HISTORY_TIMEOUT
++) -> str | None:
++    """The full id of the oldest commit on ``ref``'s first-parent chain that adds any of
++    ``paths`` (a merge commit counts for what it brings in), or None. One read-only call."""
++    if not isinstance(ref, str) or not ref or ref.startswith("-") or "\n" in ref or "\0" in ref:
++        raise GitError(f"bad revision: {ref!r}")
++    specs = [f":(literal){p}" for p in paths]
++    if not specs:
++        return None
++    out = _text(
++        run(
++            repo.root,
++            "log",
++            "--no-renames",
++            "--diff-filter=A",
++            "--first-parent",
++            "--format=%H",
++            "--end-of-options",
++            ref,
++            "--",
++            *specs,
++            timeout=timeout,
++        )
++    )
++    lines = [ln for ln in out.splitlines() if ln.strip()]
++    return lines[-1].strip() if lines else None
++
++
++def added_paths(repo: Repo, commit: str, *, timeout: float = HISTORY_TIMEOUT) -> list[str]:
++    """The paths ``commit`` adds against its first parent (a root commit: against the empty
++    tree)."""
++    if not isinstance(commit, str) or not commit or commit.startswith("-") or "\n" in commit:
++        raise GitError(f"bad revision: {commit!r}")
++    parent = _text(
++        run(
++            repo.root,
++            "rev-parse",
++            "--verify",
++            "--quiet",
++            "--end-of-options",
++            f"{commit}^1",
++            ok=(0, 1),
++            timeout=timeout,
++        )
++    ).strip()
++    base = parent or empty_tree(repo)
++    out = run(
++        repo.root,
++        "diff-tree",
++        "-r",
++        "--no-renames",
++        "--diff-filter=A",
++        "--name-only",
++        "-z",
++        base,
++        commit,
++        timeout=timeout,
++    )
++    return [_text(x) for x in out.split(b"\0") if x]
++
++
+ def is_ignored(repo: Repo, path: str) -> bool:
+     """Whether ``path`` (relative to the working tree's root) is ignored by a ``.gitignore``
+     rule. Asked of a path that need not exist yet; no ``--no-index``."""
+diff --git a/src/doodlebug/measure.py b/src/doodlebug/measure.py
+index a7470ea..865d7d9 100644
+--- a/src/doodlebug/measure.py
++++ b/src/doodlebug/measure.py
+@@ -12,6 +12,7 @@ repository; only the engine's calls write the per-user cache, and only ``measure
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import math
+ import random
+@@ -19,12 +20,14 @@ import re
+ import time
+ from collections.abc import Mapping
+ from dataclasses import dataclass
++from datetime import datetime
+ from fractions import Fraction
+ from pathlib import Path
+ from typing import Any
+ 
+ from doodlebug import discover, engine, git, keyword, results, versions
+ from doodlebug.config import Budget, Config, effective_scope
++from doodlebug.discover import FoundTest
+ from doodlebug.errors import DoodlebugError, GitError, UsageError
+ 
+ GROUPS = ("new", "existing", "unknown")
+@@ -101,9 +104,11 @@ def cases(
+     *,
+     max_files: int = results.MAX_FILES,
+     max_bytes: int = results.MAX_READ,
++    until: str | None = None,
+ ) -> CaseSet:
+-    """The cases of the records in ``directory``; ``repo`` (or None) resolves each case's tree."""
+-    col = results.collect(directory, max_files=max_files, max_bytes=max_bytes)
++    """The cases of the records in ``directory``; ``repo`` (or None) resolves each case's tree.
++    With ``until``, only records created at or before it are read."""
++    col = results.collect(directory, max_files=max_files, max_bytes=max_bytes, until=until)
+     counts: dict[str, Any] = {
+         "usable_entries": 0,
+         "unmapped": 0,
+@@ -257,6 +262,123 @@ def test_ids_at(
+     return frozenset(tests), in_scope
+ 
+ 
++def parse_until(value: str) -> str:
++    """``--until`` as ``YYYY-MM-DDTHH:MM:SSZ``: that form, or ``YYYY-MM-DD`` meaning the end of
++    that day (UTC). Anything else is a UsageError naming both forms."""
++    bad = UsageError(
++        f"bad --until {value!r}: use YYYY-MM-DD (UTC, end of that day) or YYYY-MM-DDTHH:MM:SSZ"
++    )
++    if not isinstance(value, str):
++        raise bad
++    try:
++        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
++            datetime.strptime(value, "%Y-%m-%d")
++            return value + "T23:59:59Z"
++        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
++            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
++            return value
++    except ValueError:
++        pass
++    raise bad
++
++
++def _check_until(value: str | None) -> str | None:
++    """``measure``'s own check: a normalised ``until`` or None."""
++    if value is None:
++        return None
++    if not isinstance(value, str) or parse_until(value) != value:
++        raise UsageError(f"bad until {value!r}: use YYYY-MM-DDTHH:MM:SSZ")
++    return value
++
++
++@dataclass(frozen=True)
++class Overlay:
++    """The tests a key's merge commit added: ``commit`` is ``M`` and ``tests`` the in-scope tests
++    discovered there whose id ``M`` added."""
++
++    commit: str
++    tests: tuple[FoundTest, ...]
++
++
++def _target_ref(repo: git.Repo, target: str) -> str | None:
++    """The commit of ``refs/remotes/origin/<target>``, else ``refs/heads/<target>``, or None."""
++    if git.branch_name_problem(target):
++        return None
++    for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
++        try:
++            return git.resolve_commit(repo, ref)
++        except (GitError, UsageError):
++            continue
++    return None
++
++
++def overlays(
++    repo: git.Repo,
++    config: Config,
++    cs: list[Case],
++    target: str | None,
++    scope: str | None,
++    ids_of,
++) -> dict[str, Overlay | str]:
++    """One overlay (or the note saying why there is none) for each key with a failing test absent
++    at one of its cases' trees. ``ids_of(tree)`` is the caller's cached ``test_ids_at`` (it may
++    raise a DoodlebugError, and that tree is then left to the caller to skip)."""
++    absent: dict[str, set[str]] = {}
++    for c in cs:
++        if c.tree is None:
++            continue
++        try:
++            all_ids = ids_of(c.tree)[0]
++        except DoodlebugError:
++            continue
++        miss = {lb.id for lb in c.labels if lb.id not in all_ids}
++        if miss:
++            absent.setdefault(c.key_text, set()).update(miss)
++    out: dict[str, Overlay | str] = {}
++    if not absent:
++        return out
++    tip: str | None = None
++    shallow = False
++    if target is not None:
++        try:
++            tip = _target_ref(repo, target)
++            shallow = tip is not None and git.is_shallow(repo)
++        except DoodlebugError:
++            tip = None
++    found: dict[str, Overlay | str] = {}
++    for kt in sorted(absent):
++        if target is None:
++            out[kt] = "no target"
++            continue
++        if tip is None:
++            out[kt] = "target ref not found"
++            continue
++        if shallow:
++            out[kt] = "history is shallow"
++            continue
++        try:
++            m = git.first_add(repo, tip, sorted(absent[kt]))
++            if m is None:
++                out[kt] = "no merge commit found"
++                continue
++            if m not in found:
++                added = set(git.added_paths(repo, m))
++                effective = effective_scope(config, scope)
++                tests = discover.discover(repo, config, rev=m).tests
++                found[m] = Overlay(
++                    m,
++                    tuple(
++                        t
++                        for i, t in sorted(tests.items())
++                        if i in added and (effective == "all" or t.expensive)
++                    ),
++                )
++            out[kt] = found[m]
++        except DoodlebugError as exc:
++            out[kt] = "overlay failed: " + (str(exc).splitlines() or ["error"])[0][:120]
++    return out
++
++
+ # a test directory or a test file name, for a path no tree or label names as a test
+ TEST_SHAPE = re.compile(
+     r"(?:^|/)(?:test|tests|spec|specs|__tests__|e2e)/"
+@@ -745,6 +867,12 @@ class _Tree:
+     all_ids: frozenset[str]
+     in_scope: frozenset[str]
+     index_notes: tuple[str, ...]
++    suite: str = ""
++    overlay: Overlay | None = None
++
++
++def _plus(ov: Overlay | None) -> str:
++    return f" (+{ov.commit[:12]})" if ov else ""
+ 
+ 
+ def _cap(all_cases: tuple[Case, ...], max_cases: int) -> tuple[list[Case], list[str]]:
+@@ -797,6 +925,7 @@ def _search(
+             keyword_only=not stock,
+             refresh_budget=0,
+             background=None,
++            extra_tests=tr.overlay.tests if tr.overlay and tr.overlay.tests else None,
+         )
+         d = res.to_dict()
+     except DoodlebugError as exc:
+@@ -876,16 +1005,26 @@ def measure(
+     keyword_only: bool = False,
+     max_cases: int = MAX_CASES,
+     directory: Path | str | None = None,
++    target: str | None = None,
++    target_source: str | None = None,
++    target_note: str | None = None,
++    until: str | None = None,
+ ) -> dict:
+     """Rank every case's labels with the stock and keyword searches and score them: the
+-    ``doodlebug.measure/1`` report. Writes nothing into the repository."""
++    ``doodlebug.measure/1`` report. Writes nothing into the repository. A case with a failing
++    test absent at its tree is ranked against a suite that holds the tests the key's merge commit
++    on ``target`` added (the ``merged`` basis); ``until`` keeps only records created at or before
++    it."""
+     started = time.perf_counter()
+     if not isinstance(max_cases, int) or isinstance(max_cases, bool) or max_cases < 1:
+         raise UsageError(f"bad --max-cases {max_cases!r}: use a whole number of at least 1")
++    until = _check_until(until)
+     directory = results.results_dir(repo, config, None) if directory is None else directory
+-    cs = cases(repo, directory)
++    cs = cases(repo, directory, until=until)
+     taken, notes = _cap(cs.cases, max_cases)
+     notes = list(cs.notes) + notes
++    if target_note:
++        notes.append(target_note)
+     if cs.partial:
+         notes.append("the records directory was read only in part (a read limit was reached)")
+     counts: dict[str, Any] = {
+diff --git a/src/doodlebug/measure_html.py b/src/doodlebug/measure_html.py
+index 72b2c48..435d345 100644
+--- a/src/doodlebug/measure_html.py
++++ b/src/doodlebug/measure_html.py
+@@ -138,6 +138,14 @@ _DEFS = (
+         "Label",
+         "A test that failed in the case: what the ranker should have put near the top.",
+     ),
++    (
++        "Ranking suite",
++        "The tests a case is ranked against. Normally the project's tests at the recorded "
++        "commit (basis commit, or base when that commit is gone). A test added by a merge "
++        "commit after the recorded commit is added to the suite when a failing test was not "
++        "there yet (basis merged, with that merge commit and the tests it added); such a test is "
++        "scored as merged, which may include edits made after the fix.",
++    ),
+     (
+         "Primary query",
+         "What the ranker was given: the change's stored diff when usable, else the list of "
+@@ -443,6 +451,7 @@ def _coverage_html(report: Mapping[str, Any]) -> str:
+     items = [
+         ("cases ranked or skipped", _e(f"{cs['cases']} of {cs['cases_total']} in the records")),
+         ("scored", _e(cs["scored"])),
++        ("ranking suite, cases by basis", _kv(cs.get("bases"))),
+         ("ranked but not scored", _e(cs["ranked_unscored"])),
+         ("no query, by reason", _kv(cs["no_query"])),
+         ("unrankable failing tests (all ranked cases), by reason", _kv(cs["unrankable"])),
+@@ -487,6 +496,11 @@ def _state_short(state: str) -> str:
+ 
+ def _case_row(c: Mapping[str, Any]) -> list[str]:
+     tree = f"{_e((c['tree'] or '')[:10])} ({_e(c['tree_from'])})"
++    ov = c.get("overlay")
++    if ov:
++        tree += f"<br>merged: + {_e(ov['commit'][:10])}, {_n(ov['tests'], 'test')} added"
++    if c.get("overlay_note"):
++        tree += f"<br>{_e(c['overlay_note'])}"
+     if c["query_source"]:
+         query = _e(c["query_source"])
+         if c.get("paths_rescue"):
+diff --git a/src/doodlebug/pipeline/prepare.py b/src/doodlebug/pipeline/prepare.py
+index f094256..1f9c713 100644
+--- a/src/doodlebug/pipeline/prepare.py
++++ b/src/doodlebug/pipeline/prepare.py
+@@ -3,6 +3,7 @@ helpers here are shared by the entry points, so they are not private to ``engine
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Sequence
+ from pathlib import Path
+ 
+ from doodlebug import git
+@@ -41,6 +42,8 @@ def _prepare(
+     rev: str | None,
+     scope: str | None,
+     cache: Cache | None,
++    *,
++    extra_tests: Sequence[FoundTest] | None = None,
+ ) -> Prepared:
+     if scope not in (None, *SCOPES):
+         raise UsageError(f"bad scope {scope!r}: use 'expensive' or 'all'")
+@@ -48,6 +51,9 @@ def _prepare(
+     cfg = _resolve_config(repo, config)
+     if not cfg.tests:
+         raise ConfigError(f"no tests configured: edit [[tests]] in {_config_name(repo, cfg)}")
++    for t in extra_tests or ():
++        if any(m.source != "git" for m in t.members):
++            raise ValueError(f"extra test {t.id!r} has a member that is not read from git")
+     disc = discover(repo, cfg, rev)
+ 
+     has_expensive = any(e.expensive for e in cfg.tests)
+@@ -56,6 +62,13 @@ def _prepare(
+     if scope != "all" and cfg.tests and not has_expensive:
+         notes.append(note("no_expensive"))
+     in_scope = [t for t in disc.tests.values() if effective == "all" or t.expensive]
++    all_ids = list(disc.tests)
++    for t in extra_tests or ():
++        if t.id in disc.tests:
++            continue  # the tree wins
++        all_ids.append(t.id)
++        if effective == "all" or t.expensive:
++            in_scope.append(t)
+ 
+     wanted = {m.blob for t in in_scope for m in t.members if m.source == "git"}
+     cached = cache.have(wanted) if cache else set()
+@@ -75,7 +88,7 @@ def _prepare(
+         rev,
+         effective,
+         kept,
+-        list(disc.tests),
++        all_ids,
+         disc,
+         skipped_tests,
+         skipped_members,
+diff --git a/src/doodlebug/results.py b/src/doodlebug/results.py
+index 5c1f054..53ee1ca 100644
+--- a/src/doodlebug/results.py
++++ b/src/doodlebug/results.py
+@@ -2591,14 +2591,22 @@ class Collected:
+ 
+ 
+ def collect(
+-    directory: Path | str, *, max_files: int = MAX_FILES, max_bytes: int = MAX_READ
++    directory: Path | str,
++    *,
++    max_files: int = MAX_FILES,
++    max_bytes: int = MAX_READ,
++    until: str | None = None,
+ ) -> Collected:
+     """Read ``directory`` as status does (same order and bounds), feed every record to one
+-    ``_Facts`` and keep a small fact per record. Never raises on a file's content."""
++    ``_Facts`` and keep a small fact per record. Never raises on a file's content. With ``until``
++    (``YYYY-MM-DDTHH:MM:SSZ``), a record created later is read (it counts against the bounds) but
++    skipped, so flakes and usability are as of ``until``."""
+     scan = _Scan()
+     facts = _Facts()
+     kept: list[RecordFacts] = []
+     for name, rec in _read_records(directory, scan, max_files, max_bytes):
++        if until is not None and rec.created > until:
++            continue
+         start = len(facts.failing)
+         facts.add(rec, name)
+         v2 = rec.version >= 2
+diff --git a/tests/test_measure.py b/tests/test_measure.py
+index bc791d1..6cc669f 100644
+--- a/tests/test_measure.py
++++ b/tests/test_measure.py
+@@ -6,6 +6,7 @@ from dataclasses import replace
+ from pathlib import Path
+ 
+ from doodlebug import git, measure, measure_html, results
++from doodlebug.errors import GitError, UsageError
+ from doodlebug.results import Change, Trace
+ from tests.conftest import commit as commit_
+ from tests.test_summary import A, B, C, F, P, _stored, attempt, entry, rec, v1, write
+@@ -979,7 +980,15 @@ def test_the_command_maps_all_and_max_cases(world, monkeypatch, capsys):
+ 
+     monkeypatch.setattr(measure, "measure", fake)
+     cli.main(["measure", "--repo", str(repo.root), "--all", "--max-cases", "7"])
+-    assert seen == {"scope": "all", "keyword_only": False, "max_cases": 7}
++    assert seen == {
++        "scope": "all",
++        "keyword_only": False,
++        "max_cases": 7,
++        "target": None,
++        "target_source": None,
++        "target_note": None,
++        "until": None,
++    }
+     cli.main(["measure", "--repo", str(repo.root)])
+     assert seen["scope"] is None and seen["max_cases"] == measure.MAX_CASES
+     capsys.readouterr()
+diff --git a/tests/test_results.py b/tests/test_results.py
+index 0d5dc24..e055296 100644
+--- a/tests/test_results.py
++++ b/tests/test_results.py
+@@ -2228,3 +2228,88 @@ def test_a_path_that_fails_path_ok_is_not_refused_on_read():
+     # privacy is enforced when a trace is written; a tightened deny list must not orphan records
+     rec = _traced(paths=(".env", "b.py"))
+     assert results.from_json(json.loads(results.dumps(rec))).trace.paths == (".env", "b.py")
++
++
++# --- the history helpers and `until` (Mission 02, Flight 4, Leg 1) ----------------------------
++def _history_repo(tmp_path):
++    """main: a root commit, then a true merge of a side branch (adding two files), then a
++    squash-style commit; the side branch's own commit is not on main's first-parent chain."""
++    r = tmp_path / "hist"
++    r.mkdir()
++    git_(r, "init", "-q", "-b", "main")
++    commit_(r, {"a.txt": "1"}, msg="root")
++    git_(r, "checkout", "-q", "-b", "side")
++    commit_(r, {"t/side_one.py": "1", "t/side_two.py": "2"}, msg="side")
++    git_(r, "checkout", "-q", "main")
++    commit_(r, {"m.txt": "m"}, msg="main moves on")
++    git_(r, "merge", "-q", "--no-ff", "-m", "merge side", "side")
++    commit_(r, {"t/squashed.py": "3", "t/star[1]*.py": "4"}, msg="squash")
++    return r
++
++
++def test_first_add_finds_the_merge_commit_not_the_side_branch(tmp_path):
++    r = _history_repo(tmp_path)
++    repo = git.open_repo(r)
++    merge = git_(r, "rev-parse", "HEAD~1").strip()
++    side = git_(r, "rev-parse", "side").strip()
++    assert git.first_add(repo, "main", ["t/side_two.py", "t/side_one.py"]) == merge != side
++    squash = git_(r, "rev-parse", "HEAD").strip()
++    assert git.first_add(repo, "main", ["t/squashed.py"]) == squash
++    # the oldest over several paths, and none for a path never added
++    assert git.first_add(repo, "main", ["t/squashed.py", "t/side_one.py"]) == merge
++    assert git.first_add(repo, "main", ["nope.py"]) is None
++    assert git.first_add(repo, "main", []) is None
++    assert git.first_add(repo, "main", ["t/star[1]*.py"]) == squash  # literal, not a pattern
++    assert git.first_add(repo, "main", ["t/star*.py"]) is None
++    for bad in ("-x", "a\nb", ""):
++        with pytest.raises(GitError):
++            git.first_add(repo, bad, ["a.txt"])
++
++
++def test_first_add_sees_an_add_through_a_rename_setting(tmp_path):
++    r = tmp_path / "ren"
++    r.mkdir()
++    git_(r, "init", "-q", "-b", "main")
++    git_(r, "config", "diff.renames", "true")
++    commit_(r, {"old.py": "line\n" * 20}, msg="root")
++    git_(r, "mv", "old.py", "new.py")
++    git_(r, "commit", "-q", "-m", "rename")
++    renamed = git_(r, "rev-parse", "HEAD").strip()
++    repo = git.open_repo(r)
++    assert git.first_add(repo, "main", ["new.py"]) == renamed
++    assert git.added_paths(repo, renamed) == ["new.py"]
++
++
++def test_added_paths_of_a_merge_a_normal_commit_and_a_root(tmp_path):
++    r = _history_repo(tmp_path)
++    repo = git.open_repo(r)
++    merge = git_(r, "rev-parse", "HEAD~1").strip()
++    assert sorted(git.added_paths(repo, merge)) == ["t/side_one.py", "t/side_two.py"]
++    assert sorted(git.added_paths(repo, "HEAD")) == ["t/squashed.py", "t/star[1]*.py"]
++    root = git_(r, "rev-list", "--max-parents=0", "HEAD").strip()
++    assert git.added_paths(repo, root) == ["a.txt"]
++    with pytest.raises(GitError):
++        git.added_paths(repo, "-x")
++
++
++def test_collect_until_skips_later_records_before_the_flake_check(tmp_path):
++    from tests.test_summary import A, F, P, attempt, entry, rec, write
++
++    d = tmp_path / "res"
++    early = replace(
++        rec("1", [attempt(1, A, ["k"])], [entry("k", (1, F))]), created="2026-01-01T00:00:00Z"
++    )
++    later = replace(
++        rec("2", [attempt(1, A, ["k"])], [entry("k", (1, P))]), created="2026-01-03T00:00:00Z"
++    )
++    write(d, "a.json", early)
++    write(d, "b.json", later)
++    # a pass on the same state later: k is a verified flake and not usable
++    full = results.collect(d)
++    assert len(full.records) == 2 and ("k", A) in full.flakes
++    cut = results.collect(d, until="2026-01-02T00:00:00Z")
++    assert len(cut.records) == 1 and not cut.flakes
++    assert results.usable(cut.failing[0].id, cut.failing[0].tag, cut.failing[0].states, cut.flakes)
++    # skipped records still count against the read bounds
++    small = results.collect(d, max_files=1, until="2026-01-02T00:00:00Z")
++    assert small.partial is True
+diff --git a/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md b/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md
+index aa09d46..79f4494 100644
+--- a/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md
++++ b/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md
+@@ -90,3 +90,30 @@ Spec approved by the owner on 2026-12-21. The flight is `ready`.
+     - `model_source` gains `"local"`;
+     - `excluded_from_trained` is added;
+     - the GPU venv never rewrites `uv.lock`.
++
++### 2026-12-21: execution start
++- **Spec merged** (PR #12, `50eef1b`). Branch `flight/04-train-and-compare`, and the flight is
++  `in-flight`. Crew file: `.flightops/agent-crews/leg-execution.md` (Developer and Reviewer on
++  Sonnet).
++- **Leg 1 `ranking-suite`: tiered high.** It changes the shared interface `engine.search` and
++  `index` (DD3, consumed by `cli`, `mcp_server`, `report` and `measure`), changes measure's unit
++  of indexing, and adds `results.collect(until=)`, shared with `status`. It gets a Developer
++  design review.
++- **Leg 1 design review** (Developer, Sonnet): **approve with changes**, with 2 high issues,
++  both folded in:
++  - **`case_ids` did not pin labels.** Entries now carry the sorted label ids, so a late record
++    that adds a label changes the digest.
++  - **Putting the note in `not_scored` would break `test_measure.py:1164` and `:1177`.** The
++    per-label reason and `not_scored` stay as in 0.5.0; the note lives only in `overlay_note`.
++  - **Mediums folded in:**
++    - `first_add` takes all of a key's paths in one call (the last line is the oldest);
++    - `overlay incomplete: N` and `overlay failed: <reason>` notes;
++    - `counts.bases` is over ranked cases, and `case_ids` over scored cases after the caps;
++    - `overlay.tests` is defined;
++    - `index_seconds` per suite, tested;
++    - an AST test pins the callers of the new git helpers;
++    - `collect(until=)`'s semantics and a flake test;
++    - the background hook is dropped when `extra_tests` is set;
++    - `--until` is checked in `cli` and `measure`.
++  - A second review was skipped: the changes tighten and clarify within the same design, with
++    no new surface. The leg is `ready`.
+diff --git a/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md b/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md
+index 2776ae0..cf0dbd5 100644
+--- a/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md
++++ b/missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md
+@@ -1,6 +1,6 @@
+ # Flight: Train and compare
+ 
+-**Status**: ready
++**Status**: in-flight
+ **Mission**: [Learn from test runs](../../mission.md)
+ 
+ ## Contributing to Criteria
+diff --git a/missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/01-ranking-suite.md b/missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/01-ranking-suite.md
+new file mode 100644
+index 0000000..b39e1db
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/01-ranking-suite.md
+@@ -0,0 +1,128 @@
++# Leg: ranking-suite
++
++**Status**: ready
++**Flight**: [Train and compare](../flight.md)
++
++## Objective
++`dbug measure` ranks each case against a suite that holds its failing tests: the case's tree,
++plus the tests its key's merge commit `M` added (the `merged` basis). Each case reports its
++overlay, the counts give cases per basis, and the record set can be frozen with `--until`,
++checked by `case_ids` and `cases_digest`.
++
++## Context
++- **Flight DD2, DD3 and DD5.** Read the flight spec's DD2 ("Each case is ranked against a suite
++  that holds its failing tests"), DD3 ("The engine takes an overlay") and DD5 ("The evaluation
++  set can be frozen") in full before starting.
++- **Planning data, from the flight log, measured with a throwaway script over 0.5.0 output:**
++  - **the-one** (clone `workspaces/rec/the-one`, at `657a2323`): 29 cases, 17 scored today.
++    With the overlay, 29 of 29 have every label rankable. The three merge commits add 16
++    (`8cec1e34`), 6 (`4c7f4e38`) and 10 (`4b573043`) tests.
++  - **doodlebug:** 32 of 32 (15 today).
++  - The script is `/tmp/claude-1000/s/473987944388/scratchpad/f4/option_e2.py`. It is a
++    reference for the rule, not code to copy.
++- **Measure's import rule holds** (CLAUDE.md): measure never imports `runstate`, `report`,
++  `change` or `pipeline`. `cli.py` resolves the target and passes it in.
++- **This leg changes no ranker and loads no new model.** The trained ranker is Leg 2.
++
++## Inputs
++- `src/doodlebug/measure.py`:
++  - `cases()` builds one `Case` per (key, state). Its tree is resolved by `resolve(commit)`,
++    else the base (`measure.py:cases` — `tree, tree_from = resolve(commit), "commit"`).
++  - `measure()` groups by tree: `by_tree`, one `engine.index(rev=tree)` per tree, and
++    `_Tree(tree, n, vectors, all_ids, in_scope, index_notes)`.
++  - `build()` labels a missing id "absent at tree", and one not in scope "outside scope".
++  - The report's `trees` rows and `run.index_seconds` are keyed by tree.
++- `src/doodlebug/engine.py`: `search(...)` and `index(...)` call
++  `prepare._prepare(repo, config, rev, scope, cache)`.
++- `src/doodlebug/pipeline/prepare.py:_prepare`:
++  - in-scope tests come from `discover(repo, cfg, rev)`;
++  - git-sourced member blobs are checked by `git.present_blobs`;
++  - `Prepared.all_ids` is `list(disc.tests)`.
++- `src/doodlebug/discover.py`: `Member(path, blob, source)` and `FoundTest(id, expensive,
++  members)`.
++- `src/doodlebug/git.py`: `run(..., timeout=...)`, `resolve_commit`, `is_ancestor`,
++  `is_shallow`, `empty_tree`, and the `--end-of-options` pattern in `resolve_tree`.
++- `src/doodlebug/results.py:collect(directory, *, max_files, max_bytes)`. `RecordFacts.created`
++  matches `_CREATED` (`YYYY-MM-DDTHH:MM:SSZ`).
++- `src/doodlebug/cli.py`:
++  - the `measure` command (`elif args.command == "measure":`);
++  - `runstate.resolve_target(repo, cfg, flag)`, already imported by `cli.py` for `begin`.
++
++## Outputs
++- **`git.py`:** two read-only helpers, `first_add` and `added_paths`, each with a timeout.
++- **`engine.search`, `engine.index` and `prepare._prepare`** take a keyword-only `extra_tests`.
++- **`results.collect`** takes a keyword-only `until`.
++- **`measure.py`:**
++  - the overlay pass;
++  - suites in place of trees;
++  - `--until`, `case_ids` and `cases_digest`;
++  - the case `overlay` and `overlay_note` fields;
++  - `counts.bases`;
++  - suite rows in `trees`.
++- **`measure_html.py`:** each case's basis on the page, and the counts per basis.
++- **`cli.py`:** `dbug measure --until TIME`, with the target passed in.
++- **Tests,** **`docs/interface.md`** (the `dbug measure` section) and a **CLAUDE.md** line on
++  `extra_tests`.
++- **Real runs** of both projects, logged in the flight log.
++
++## Acceptance Criteria
++- [ ] **`git.first_add(repo, ref, paths, *, timeout)`** returns the full id of the oldest
++  commit on `ref`'s first-parent chain that adds any of `paths`, or None.
++  - It is one call:
++    `git log --no-renames --diff-filter=A --first-parent --format=%H --end-of-options <ref> --
++    :(literal)<p1> :(literal)<p2> ...`, taking the last line.
++  - Every hit sits on one first-parent chain, so the last line is the oldest. No `is_ancestor`
++    loop is needed.
++  - A test proves that a repository with `diff.renames=true` and a renamed path still finds the
++    add.
++  - A test proves that a path added only on a merged side branch (a true merge, not a squash) is
++    found at the merge commit, not on the side branch.
++- [ ] **`git.added_paths(repo, commit, *, timeout)`** returns the paths `commit` adds against
++  its first parent (`diff-tree -r --no-renames --diff-filter=A --name-only -z`). The parent probe
++  uses `--end-of-options`. A root commit is diffed against `git.empty_tree`, and a test covers
++  it.
++- [ ] **The git-helper tests live in `tests/test_results.py`,** beside
++  `test_merge_base_and_shallow` and `test_is_ancestor_answers_both_ways`, using its `gitrepo`
++  fixture.
++- [ ] **`engine.search` and `engine.index`** accept `extra_tests: Sequence[FoundTest] | None =
++  None`, passed to `prepare._prepare`. Inside `_prepare`:
++  - an extra test whose id discovery already found is dropped (the tree wins);
++  - the others go through the same scope filter (`effective == "all" or t.expensive`) and
++    `present_blobs` check as discovered tests;
++  - their ids are appended to `Prepared.all_ids`;
++  - a member whose `source` is not `"git"` raises `ValueError`;
++  - `engine.search` ignores a `background` hook when `extra_tests` is given. The hook would pin
++    a background build to `p.rev` and miss the overlay. Measure passes none anyway.
++- [ ] **The query path is unchanged.** `cli.py`'s `query`, `index` and `status`,
++  `mcp_server.py` and `report.py` never pass `extra_tests`.
++  - `tests/test_query.py` and `tests/test_mcp_server.py` pass unmodified.
++  - A new test shows that `engine.search` with `extra_tests=None` returns the same `to_dict()`
++    as with the argument omitted, except for timing fields.
++- [ ] **An overlay test is searchable.** In a temporary repository, a test present only at
++  another commit, given as `extra_tests`:
++  - is returned by `engine.search` at the first commit;
++  - is counted in `tests_in_scope` by `engine.index`;
++  - is recognised as a test id when the query names its path (`keyword.analyze` against
++    `all_ids`).
++- [ ] **`results.collect(..., until=None)`:** with `until` set, records whose `created` is later
++  are skipped before `facts.add`, so flakes, usability and `records` are as of `until`.
++  - Skipped records still count against the read bounds (`max_files`, `max_bytes`), because
++    they are read before they are skipped.
++  - `status` and `report.py` never pass `until`, and their tests pass unmodified.
++  - A test shows that a record after `until` that would verify a flake leaves the earlier
++    failure usable.
++  - `cases()`'s `counts.records` is the count after `until`.
++- [ ] **The overlay pass in `measure`:**
++  - **When it runs:** for each key with at least one label absent at a case's tree (not in
++    `test_ids_at(tree)`'s all ids), after `cases()`.
++  - **The ref:** `refs/remotes/origin/<target>`, else `refs/heads/<target>`, the first that
++    resolves.
++  - **`M`:** `first_add(ref, <all the key's absent label paths>)`.
++  - **The overlay:** the tests discovered at `M` (`discover.discover(repo, config, rev=M)`, with
++    the working tree's config, as `test_ids_at` uses) whose id is in `added_paths(M)`, within
++    the effective scope.
++  - **No overlay:** the case keeps its tree and gains `overlay_note`, one of:
++    - `no target` (no target was given);
++    - `target ref not found`;
++    - `history is shallow` (`git.is_shallow`);
++    - `no merge commit found`;

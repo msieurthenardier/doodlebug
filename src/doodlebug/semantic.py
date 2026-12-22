@@ -14,22 +14,29 @@ did not normalise.
 padding and batch shape change float results (measured on the real model: 33 of 40 float16 rows
 differ under padded batches of 8). ``Model.encode`` therefore runs every text alone, unpadded
 (batch size 1). A cold build and an incremental refresh then store identical bytes.
+
+**Local models.** A repo ``local/<project>`` names a model trained by doodlebug, stored by
+``models.py`` under ``cache.models_dir()``; ``model_path`` is the one resolver, and a local model
+never falls through to the hub. Its weights are checked against the revision (their SHA-256) once
+per process before loading.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import logging
 import os
+import re
 import warnings
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from doodlebug import versions
-from doodlebug.cache import VectorSpec
+from doodlebug import keyword, versions
+from doodlebug.cache import VectorSpec, models_dir
 
 REQUIRED_MODULES = ("torch", "transformers", "huggingface_hub", "safetensors", "numpy")
 # Files fetched (and the definition of "complete"): weights as safetensors, config, tokenizer.
@@ -64,10 +71,81 @@ def snapshot_dir(repo: str, revision: str) -> Path:
     return hub_cache() / ("models--" + repo.replace("/", "--")) / "snapshots" / revision
 
 
+LOCAL_PREFIX = "local/"
+LOCAL_META = "doodlebug-train.json"
+_PROJECT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_REVISION = re.compile(r"[0-9a-f]{64}")
+# (path, size, mtime_ns) of a local model's weights already hashed to their revision this process.
+_VERIFIED: set[tuple[str, int, int]] = set()
+
+
+def is_local(repo: str) -> bool:
+    return repo.startswith(LOCAL_PREFIX)
+
+
+def model_path(repo: str, revision: str) -> Path | None:
+    """The one resolver: the directory of a model. A ``local/<project>`` model is
+    ``models_dir()/<project>/<revision>`` (None when either part is not lowercase hex of the right
+    length: a bad value never forms a path, and never falls through to the hub); any other repo
+    is its hub snapshot."""
+    if not is_local(repo):
+        return snapshot_dir(repo, revision)
+    project = repo[len(LOCAL_PREFIX) :]
+    if not _PROJECT.fullmatch(project) or not _REVISION.fullmatch(revision):
+        return None
+    return (models_dir() / project / revision).absolute()
+
+
+def _local_meta(d: Path) -> dict | None:
+    try:
+        meta = json.loads((d / LOCAL_META).read_text())
+    except (OSError, ValueError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _local_problem(d: Path) -> str | None:
+    """Why a local model directory cannot be loaded (cheap: no hashing), else None."""
+    meta = _local_meta(d)
+    weights = d / "model.safetensors"
+    if meta is None or not weights.is_file() or (d / "model.safetensors.index.json").exists():
+        return "incomplete"
+    try:
+        size = weights.stat().st_size
+    except OSError:
+        return "incomplete"
+    if meta.get("size") != size:
+        return "its weights changed size"
+    return None
+
+
+def _verify_local(path: Path) -> None:
+    """Refuse (ValueError) a local model whose weights are not the revision they are named by:
+    a size different from the metadata at once, else a hash, once per (path, size, mtime_ns)."""
+    problem = _local_problem(path)
+    if problem:
+        raise ValueError(f"the trained model {path.name[:8]} is unusable: {problem}")
+    st = (path / "model.safetensors").stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key in _VERIFIED:
+        return
+    h = hashlib.sha256()
+    with open(path / "model.safetensors", "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != path.name:
+        raise ValueError(f"the trained model {path.name[:8]} does not match its revision")
+    _VERIFIED.add(key)
+
+
 def snapshot_files(repo: str, revision: str) -> list[str] | None:
     """The files of a complete local snapshot, or None when it is incomplete or absent: a config,
     at least one safetensors weight (every shard, if there is an index) and a tokenizer."""
-    d = snapshot_dir(repo, revision)
+    d = model_path(repo, revision)
+    if d is None:
+        return None
+    if is_local(repo) and _local_problem(d):
+        return None
     if not (d / "config.json").is_file():
         return None
     weights = sorted(p.name for p in d.glob("*.safetensors") if p.is_file())
@@ -94,6 +172,11 @@ def available(repo: str, revision: str) -> str | None:
     if missing:
         return NOT_INSTALLED
     if snapshot_files(repo, revision) is None:
+        if is_local(repo):
+            return (
+                f"the trained model {repo}@{revision[:8]} is missing or incomplete "
+                "(it cannot be fetched); ranked on keywords only"
+            )
         return (
             f"the model {repo}@{revision[:8]} is not in the local cache; "
             "run `dbug model fetch`; ranked on keywords only"
@@ -118,6 +201,8 @@ def fetch(repo: str, revision: str) -> dict:
     Returns without touching the hub when the local snapshot is already complete."""
     from doodlebug.errors import DoodlebugError, UsageError
 
+    if is_local(repo):
+        raise UsageError(f"{repo} is a trained model: nothing to fetch")
     files = snapshot_files(repo, revision)
     fetched = False
     if files is None:
@@ -194,6 +279,13 @@ def _quiet() -> Iterator[None]:
 
 
 # --- the model ---------------------------------------------------------------------------------
+def pool(hidden):
+    """CLS pooling, L2 normalised in float32: the one encoding step (the search and the trainer)."""
+    import torch
+
+    return torch.nn.functional.normalize(hidden[:, 0].float(), dim=-1)
+
+
 class Model:
     """A loaded tokenizer and encoder: CPU, float32, safetensors, no remote code, local files."""
 
@@ -203,15 +295,24 @@ class Model:
             import torch
             from transformers import AutoModel, AutoTokenizer
 
-            kw = dict(
-                revision=revision,
-                cache_dir=str(hub_cache()),
-                local_files_only=True,
-                trust_remote_code=False,
-            )
-            self.tok = AutoTokenizer.from_pretrained(repo, **kw)
+            if is_local(repo):
+                path = model_path(repo, revision)
+                if path is None:
+                    raise ValueError(f"{repo}@{revision[:8]} is not a valid trained model")
+                _verify_local(path)
+                where = str(path)
+                kw = dict(local_files_only=True, trust_remote_code=False)
+            else:
+                where = repo
+                kw = dict(
+                    revision=revision,
+                    cache_dir=str(hub_cache()),
+                    local_files_only=True,
+                    trust_remote_code=False,
+                )
+            self.tok = AutoTokenizer.from_pretrained(where, **kw)
             self.model = AutoModel.from_pretrained(
-                repo, dtype=torch.float32, use_safetensors=True, **kw
+                where, dtype=torch.float32, use_safetensors=True, **kw
             ).eval()
         self._torch, self._np = torch, np
 
@@ -229,7 +330,7 @@ class Model:
                 hidden = self.model(
                     input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]
                 ).last_hidden_state
-                vec = torch.nn.functional.normalize(hidden[:, 0].float(), dim=-1)
+                vec = pool(hidden)
                 out.append(vec[0].numpy().astype(np.float16))
         if not out:
             return np.zeros((0, 1), dtype=np.float16)
@@ -282,6 +383,12 @@ def chunk(path: str, text: str, tok) -> list[Chunk]:
         if s + win >= len(offs) or len(out) >= most:
             break
     return out
+
+
+def document_chunks(path: str, data: bytes, tok) -> list[Chunk]:
+    """The chunks of one member's bytes: the one place a document's text is shaped (the index and
+    the trainer both call it)."""
+    return chunk(keyword.json_text(path), keyword.normalize(data) or "", tok)
 
 
 def _file_block(path: str, lines: Sequence[str]) -> str:

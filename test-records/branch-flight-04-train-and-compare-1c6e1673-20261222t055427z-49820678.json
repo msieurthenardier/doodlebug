@@ -1,0 +1,134 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.5.0",
+  "key": {
+    "branch": "flight/04-train-and-compare"
+  },
+  "run": {
+    "id": "20261222t055427z-49820678",
+    "url": null,
+    "label": null,
+    "selection": [
+      "tests/test_models.py"
+    ]
+  },
+  "commit": "50eef1b1b997de7334fec8cb31cea9756bc712f9",
+  "tree": "0378367e9e2ccf957faa5b66f95ba7890e85b0d0",
+  "target": "main",
+  "target_source": "config",
+  "base": "50eef1b1b997de7334fec8cb31cea9756bc712f9",
+  "created": "2026-12-22T05:54:27Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 27,
+        "passed": 26,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "0adb667cd397bd56edce10eec11e1b10821740a10d72bd148b09645fc9108968",
+        "ids": [
+          "tests/test_models.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "6a02e811a116e1d364b2e63be445739b54ce4c35",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_models.py",
+      "class": null,
+      "case": "test_identical_weights_add_a_side_and_a_lost_race_does_too",
+      "file": "tests/test_models.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.007,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": true
+    }
+  ],
+  "state": {
+    "fingerprint": "6a02e811a116e1d364b2e63be445739b54ce4c35",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": null,
+    "bytes": 0,
+    "files": 0,
+    "withheld": 0,
+    "cut": 22,
+    "against": "base",
+    "fingerprint": "6a02e811a116e1d364b2e63be445739b54ce4c35",
+    "truncated": 0,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "test": 0,
+      "source": 0,
+      "other": 0
+    },
+    "stored": "over_budget"
+  },
+  "trace": {
+    "paths": [
+      "src/doodlebug/cache.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/engine.py",
+      "src/doodlebug/git.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/measure_html.py",
+      "src/doodlebug/models.py",
+      "src/doodlebug/pipeline/prepare.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/semantic.py",
+      "tests/test_measure.py",
+      "tests/test_models.py",
+      "tests/test_query.py",
+      "tests/test_results.py",
+      "CLAUDE.md",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/01-ranking-suite.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/02-local-models.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/03-train.md"
+    ],
+    "total": 22,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

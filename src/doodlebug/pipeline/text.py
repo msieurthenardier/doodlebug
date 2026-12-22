@@ -1,16 +1,16 @@
-"""Leaf helpers for printing numbers, terms and paths. Imports nothing from the package, so
+"""Leaf helpers for printing numbers, terms and paths. Imports only ``keyword``, so
 ``refresh``, ``notes`` and ``render`` can all use it."""
 
 from __future__ import annotations
+
+from doodlebug import keyword
 
 
 def _r(x: float) -> float:
     return float(f"{x:.6g}")
 
 
-def _json_text(s: str) -> str:
-    """Paths are carried as surrogate-escaped text; make them printable for JSON."""
-    return s.encode("utf-8", "backslashreplace").decode("utf-8")
+_json_text = keyword.json_text  # moved to ``keyword`` (a leaf both layers may import)
 
 
 def _term_label(term: str, cap: int | None = None) -> str:

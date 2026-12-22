@@ -55,7 +55,7 @@ class Config:
     tests: tuple[TestEntry, ...] = ()
     model_repo: str = DEFAULT_MODEL_REPO
     model_revision: str = DEFAULT_MODEL_REVISION
-    model_source: str = "default"  # "config" | "default"
+    model_source: str = "default"  # "config" | "default" | "local" (trained; set by measure only)
     refresh_budget: float = DEFAULT_REFRESH_BUDGET
     budget: Budget = field(default_factory=lambda: Budget("count", DEFAULT_BUDGET))
     path: Path | None = None
@@ -168,6 +168,11 @@ def parse(text: str, path: Path | None = None) -> Config:
         repo, revision = model.get("repo"), model.get("revision")
         if not isinstance(repo, str) or not repo:
             raise ConfigError("[model] needs `repo`")
+        if repo.startswith("local/"):
+            raise ConfigError(
+                "[model] repo: trained models (local/...) are not used by searches yet; "
+                "compare one with `dbug measure --model`"
+            )
         if not _MODEL_REPO.fullmatch(repo) or ".." in repo.split("/"):
             raise ConfigError("[model] `repo` must look like `owner/name`")
         if not isinstance(revision, str) or not _HEX.fullmatch(revision):

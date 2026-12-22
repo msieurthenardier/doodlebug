@@ -24,7 +24,8 @@ uv run dbug init --print                  # annotated example config (init write
 uv run dbug begin --out-state "$(mktemp)"     # capture the tested state before a run (a state file outside the repo)
 uv run dbug record junit.xml --key pr:1 --run-id 1   # a CI run's failures into a results record (JUnit XML); --state FILE uses begin's
 uv run dbug tag .doodlebug/results/F.json TEST --as flaky --reason "..."   # triage one (see docs/ci-recipe.md)
-uv run dbug measure [--keyword-only] [--html FILE]   # score the search on the records' failures (the stock row loads the model)
+uv run dbug measure [--keyword-only] [--model REV] [--html FILE]   # score the search on the records' failures (the stock row loads the model)
+uv run dbug train [--all] [--until T] [--device auto|cuda|cpu] [--html FILE]   # train the comparison and shipped models on the records, score the comparison (foreground; slow on a CPU)
 uv run dbug model fetch                   # the pinned model into the Hugging Face cache (network)
 uv run dbug mcp                           # stdio MCP server: search_tests and index_status (the mcp extra)
 ```
@@ -32,7 +33,7 @@ uv run dbug mcp                           # stdio MCP server: search_tests and i
 `doodlebug.toml` (the project config, read with `--config`, `DOODLEBUG_CONFIG` or the working tree's
 root, never from a `--rev` tree) names the tests. The offline guard lives in the CLI only; the
 library (`doodlebug.search`) never patches `socket`, except that `model fetch` runs without it.
-`torch`, `transformers` and `numpy` are imported only inside `doodlebug/semantic.py`'s functions
+`torch`, `transformers` and `numpy` are imported only inside `doodlebug/semantic.py`'s and `doodlebug/train.py`'s functions
 (the `semantic` extra is optional): the core must import and answer keyword-only without them, and
 a query whose vector state is `none` must not load the model. `dbug query --keyword-only` skips
 vectors. `mcp` (and `anyio`, `pydantic`) are imported only in `doodlebug/mcp_server.py` (the `mcp`
@@ -62,9 +63,41 @@ the cache and the records: it ranks each recorded failure's labels with the stoc
 searches at the case's own tree, and builds the report that `measure_html.py` renders as one page.
 It imports only `discover`, `engine`, `git`, `keyword`, `results`,
 `versions`, `config` and `errors`, never `report`, `runstate`, `change` or `pipeline`, and only
-`cli.py` imports it. It writes only the per-user cache (through the engine's indexing); the
+`cli.py` and `train.py` import it (and `measure_html.py`, for names). It finds a key's merge commit `M` through `git.first_add` and `git.added_paths` (only `git.py` and
+`measure.py` reference them) and ranks a case against its tree plus the tests `M` added (`merged`
+basis, `extra_tests`); `cli.py` resolves the target and passes it in, so measure never imports
+`runstate`. `engine.search` and `engine.index` take the keyword-only `extra_tests` for measure
+and train only: `cli.py`'s `query`, `index` and `status`, `mcp_server.py` and
+`report.py` never pass it, and a `background` hook is ignored when it is given.
+`results.collect(until=)` (used only by measure) keeps records created at or before a time.
+It writes only the per-user cache (through the engine's indexing); the
 `--html` page goes through `results.check_page_path` (never inside the measured repository
 unless a `.gitignore` rule covers it) and `results.write_page`.
+`dbug measure --model REV` adds a third ranker, `trained` (a (repo, revision) pair that `cli.py`
+resolves; measure never imports `models`).
+`measure.measure(score_side="all"|"eval")` counts only the eval side's cases in every summary,
+paired difference and coverage when `"eval"` (report: `run.score_side`, `counts.scored_eval`,
+`eval_case_ids`, a case row's `side`); counts, `case_ids`, `cases_digest` and the verdict stay
+run-wide. `train` and `cli.py`'s `measure --model` (for a model with a `compare` side) pass `"eval"`.
+`src/doodlebug/models.py` stores trained models (`local/<project>@<sha256 of the weights>`) under
+`cache.models_dir()` (`<cache root>/models/<project>/<revision>/`, never in a repository): `save`
+copies an explicit file allowlist into a `.tmp-*` directory and renames it, `resolve` takes a
+revision or an 8+ character prefix, `prune` keeps the newest 2 of each side and drops their vector
+rows (`Cache.drop_vectors`). `<project>` is the first sorted root commit (a shallow clone is
+refused). `semantic.model_path` is the one resolver; a local model never falls through to the hub,
+its size is checked on load and its weights hashed once per process (`semantic._VERIFIED`);
+`available()` never hashes. It imports only `cache`, `git`, `errors` and `semantic`, loads no
+torch, and only `cli.py` and `train.py` import it. Searches do not use trained
+models until Flight 5 (`[model] repo = "local/..."` is refused).
+`src/doodlebug/train.py` (`dbug train`, `doodlebug.train/1`) builds the training examples from the
+records (the anchor shaped as the search shapes it, `semantic.query_pieces`; the positive and the
+hard negative from `semantic.document_chunks`), runs the plain torch loop (`fit`), and calls
+`measure.measure` for the split and for the comparison. It imports only `measure`, `models`,
+`semantic`, `engine`, `keyword`, `discover`, `config`, `cache`, `git`, `versions` and `errors`
+(never `runstate`, `report`, `pipeline`, `results`, `measure_html` or `change`), imports torch,
+transformers and numpy only inside its functions, runs in the foreground and starts no process, and
+saves models only through `models.save`. Only `cli.py` imports it (and renders the page, so
+`train` never imports `measure_html`). `Cache.drop_vectors` is called only through `models.prune`.
 `src/doodlebug/measure_html.py` holds the page (`render_html` and its helpers), a pure function of the
 report; it imports only the standard library and names from `doodlebug.measure`, never `engine`,
 `runstate`, `change`, `report` or `pipeline`, and only `cli.py` imports it.

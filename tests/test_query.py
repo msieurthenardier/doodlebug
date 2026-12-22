@@ -496,3 +496,93 @@ def test_src_names_no_consumer():
     for f in [*src.rglob("*.py"), *src.rglob("*.toml"), *src.rglob("*.txt")]:
         text = f.read_text().lower()
         assert not [b for b in banned if b in text], f
+
+
+# --- extra_tests, for measure only (Mission 02, Flight 4, Leg 1) ------------------------------
+def _overlay_world(tmp_path):
+    from doodlebug import discover as discover_mod
+
+    r = tmp_path / "ov"
+    r.mkdir()
+    git_(r, "init", "-q", "-b", "main")
+    cfg = 'version = 1\n[[tests]]\npaths = ["tests/e2e/*.py", "flows/*.py"]\nexpensive = true\n'
+    commit(r, {"doodlebug.toml": cfg, "tests/e2e/test_a.py": "def test_a():\n    alpha()\n"})
+    first = git_(r, "rev-parse", "HEAD").strip()
+    commit(
+        r,
+        {
+            "tests/e2e/test_later.py": "def test_later():\n    zebra_marker()\n",
+            "flows/flow.py": "def flow():\n    zebra_flow()\n",
+        },
+    )
+    later = git_(r, "rev-parse", "HEAD").strip()
+    from doodlebug import git as dgit
+
+    repo = dgit.open_repo(r)
+    from doodlebug.config import load
+
+    found = discover_mod.discover(repo, load(r / "doodlebug.toml"), rev=later).tests
+    return (
+        r,
+        first,
+        found["tests/e2e/test_later.py"],
+        found["tests/e2e/test_a.py"],
+        found["flows/flow.py"],
+    )
+
+
+def test_an_overlay_test_is_searchable_countable_and_known_to_the_query(tmp_path):
+    r, first, later, a, flow = _overlay_world(tmp_path)
+    d = engine.search(
+        "zebra_marker", repo=r, rev=first, keyword_only=True, extra_tests=[later]
+    ).to_dict()
+    assert d["tests"][0]["id"]["path"] == "tests/e2e/test_later.py"
+    assert d["total_tests"] == 2
+    ix = engine.index(repo=r, rev=first, keyword_only=True, extra_tests=[later])
+    assert ix["tests_in_scope"] == 2
+    assert engine.index(repo=r, rev=first, keyword_only=True)["tests_in_scope"] == 1
+    # the tree wins over an overlay test of the same id, and a repeated id counts once
+    assert (
+        engine.index(repo=r, rev=first, keyword_only=True, extra_tests=[a, later, later])[
+            "tests_in_scope"
+        ]
+        == 2
+    )
+    # a query that names the overlay test's path knows it is a test, not code to search for
+    diff = (
+        "diff --git a/flows/flow.py b/flows/flow.py\n"
+        "--- a/flows/flow.py\n+++ b/flows/flow.py\n@@ -1 +1 @@\n-x\n+y\n"
+    )
+    ids = ["tests/e2e/test_a.py", "flows/flow.py"]
+    assert keyword.analyze(diff, ids).no_query is not None
+    assert keyword.analyze(diff, ids[:1]).no_query is None
+    named = engine.search(diff, repo=r, rev=first, keyword_only=True, extra_tests=[flow])
+    assert named.to_dict()["no_query"] is not None
+    unnamed = engine.search(diff, repo=r, rev=first, keyword_only=True)
+    assert unnamed.to_dict()["no_query"] is None
+
+
+def test_extra_tests_none_is_the_same_as_omitting_it(tmp_path):
+    r, first, *_ = _overlay_world(tmp_path)
+
+    def run(**kw):
+        d = engine.search("alpha", repo=r, rev=first, keyword_only=True, **kw).to_dict()
+        d["index"]["refresh_seconds"] = 0
+        return d
+
+    assert run() == run(extra_tests=None)
+
+
+def test_an_extra_test_must_be_read_from_git(tmp_path):
+    from dataclasses import replace
+
+    r, first, later, *_ = _overlay_world(tmp_path)
+    disk = replace(later, members=[replace(later.members[0], source="disk")])
+    with pytest.raises(ValueError):
+        engine.search("x", repo=r, rev=first, keyword_only=True, extra_tests=[disk])
+
+
+def test_the_query_path_never_passes_extra_tests():
+    src = Path(doodlebug.__file__).parent
+    for name in ("cli.py", "mcp_server.py", "report.py"):
+        assert "extra_tests" not in (src / name).read_text(), name

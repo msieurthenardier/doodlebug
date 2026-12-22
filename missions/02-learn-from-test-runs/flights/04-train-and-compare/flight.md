@@ -1,6 +1,6 @@
 # Flight: Train and compare
 
-**Status**: landed
+**Status**: completed
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria

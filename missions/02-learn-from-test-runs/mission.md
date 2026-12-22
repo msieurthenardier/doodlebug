@@ -70,6 +70,9 @@ labelled as such.
    - The base model is configurable, with granite-embedding-small-english-r2 as the default.
    - When a training completes, searches switch to the new model as soon as its index is
      complete: always, not gated on the comparison. The comparison is reported either way.
+     - **Amended 2026-12-22** (Flight 5 planning, the owner): by default searches switch only when
+       the comparison has at least 8 eval keys and the new model is no worse than stock. The
+       config can force the trained or the stock model.
    - No training happens below about 20 usable failures (failures left after flaky, broken
      and infra ones are removed). Until then searches use the stock model, and status says
      how many usable failures have been collected.
@@ -112,7 +115,7 @@ labelled as such.
   - Running tests, committing and searching never wait for it.
   - It never starts during a test run, or while the machine is busy.
   - Searches keep using the current model until the new model's index is complete, then switch
-    in one step.
+    in one step, when the comparison supports it or the project's config asks for it.
   - A project can go back to the stock model by configuration.
 - [ ] **Each training says how it did.** After each training, doodlebug reports how often the new
   model and the stock model found recorded failures they were not trained on, using a time
@@ -224,6 +227,8 @@ labelled as such.
 - [ ] Storing the tested state's test files (option C, the Flight 3 debrief) is deferred: a
   later flight or sortie, if ranking against the merged tests (option E) leaks too much.
   Decided at Flight 4 planning.
+- [ ] `measure.measure` is about 540 lines with 14 parameters (the Flight 4 debrief). Splitting it
+  into stages is deferred to a maintenance flight: Flight 5 does not change its signature.
 - [ ] doodlebug's own repository ignores `.doodlebug/`, the default results directory. Its
   records need a committed `[results] dir`.
 
@@ -269,8 +274,8 @@ labelled as such.
   - Cost is measured on the GPU and on the CPU.
   - A HAT on the-one with real recorded data.
 - [ ] Flight 5: **Switch and background.**
-  - Searches switch to the trained model once its index is complete, and the project can go
-    back to stock.
+  - Searches switch to the trained model once its index is complete and the comparison supports
+    it, and the project can force it or go back to stock.
   - Background training starts when the machine is idle, and is throttled.
   - `dbug status` shows the latest comparison and which model searches use.
 - [ ] Flight 6 *(optional)*: Alignment, a hands-on session to try it together and adjust.

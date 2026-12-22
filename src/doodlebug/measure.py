@@ -12,19 +12,23 @@ repository; only the engine's calls write the per-user cache, and only ``measure
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import math
 import random
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from doodlebug import discover, engine, git, keyword, results, versions
 from doodlebug.config import Budget, Config, effective_scope
+from doodlebug.discover import FoundTest
 from doodlebug.errors import DoodlebugError, GitError, UsageError
 
 GROUPS = ("new", "existing", "unknown")
@@ -101,9 +105,11 @@ def cases(
     *,
     max_files: int = results.MAX_FILES,
     max_bytes: int = results.MAX_READ,
+    until: str | None = None,
 ) -> CaseSet:
-    """The cases of the records in ``directory``; ``repo`` (or None) resolves each case's tree."""
-    col = results.collect(directory, max_files=max_files, max_bytes=max_bytes)
+    """The cases of the records in ``directory``; ``repo`` (or None) resolves each case's tree.
+    With ``until``, only records created at or before it are read."""
+    col = results.collect(directory, max_files=max_files, max_bytes=max_bytes, until=until)
     counts: dict[str, Any] = {
         "usable_entries": 0,
         "unmapped": 0,
@@ -255,6 +261,129 @@ def test_ids_at(
     effective = effective_scope(config, scope)
     in_scope = frozenset(i for i, t in tests.items() if effective == "all" or t.expensive)
     return frozenset(tests), in_scope
+
+
+def records_dir(repo: git.Repo, config: Config) -> Path:
+    """The directory ``measure`` reads the results records from (``[results] dir``, else the
+    default), so a caller that reads the same cases names the same directory."""
+    return results.results_dir(repo, config, None)
+
+
+def parse_until(value: str) -> str:
+    """``--until`` as ``YYYY-MM-DDTHH:MM:SSZ``: that form, or ``YYYY-MM-DD`` meaning the end of
+    that day (UTC). Anything else is a UsageError naming both forms."""
+    bad = UsageError(
+        f"bad --until {value!r}: use YYYY-MM-DD (UTC, end of that day) or YYYY-MM-DDTHH:MM:SSZ"
+    )
+    if not isinstance(value, str):
+        raise bad
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            datetime.strptime(value, "%Y-%m-%d")
+            return value + "T23:59:59Z"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+            return value
+    except ValueError:
+        pass
+    raise bad
+
+
+def _check_until(value: str | None) -> str | None:
+    """``measure``'s own check: a normalised ``until`` or None."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or parse_until(value) != value:
+        raise UsageError(f"bad until {value!r}: use YYYY-MM-DDTHH:MM:SSZ")
+    return value
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """The tests a key's merge commit added: ``commit`` is ``M`` and ``tests`` the in-scope tests
+    discovered there whose id ``M`` added."""
+
+    commit: str
+    tests: tuple[FoundTest, ...]
+
+
+def _target_ref(repo: git.Repo, target: str) -> str | None:
+    """The commit of ``refs/remotes/origin/<target>``, else ``refs/heads/<target>``, or None."""
+    if git.branch_name_problem(target):
+        return None
+    for ref in (f"refs/remotes/origin/{target}", f"refs/heads/{target}"):
+        try:
+            return git.resolve_commit(repo, ref)
+        except (GitError, UsageError):
+            continue
+    return None
+
+
+def overlays(
+    repo: git.Repo,
+    config: Config,
+    cs: list[Case],
+    target: str | None,
+    scope: str | None,
+    ids_of,
+) -> dict[str, Overlay | str]:
+    """One overlay (or the note saying why there is none) for each key with a failing test absent
+    at one of its cases' trees. ``ids_of(tree)`` is the caller's cached ``test_ids_at`` (it may
+    raise a DoodlebugError, and that tree is then left to the caller to skip)."""
+    absent: dict[str, set[str]] = {}
+    for c in cs:
+        if c.tree is None:
+            continue
+        try:
+            all_ids = ids_of(c.tree)[0]
+        except DoodlebugError:
+            continue
+        miss = {lb.id for lb in c.labels if lb.id not in all_ids}
+        if miss:
+            absent.setdefault(c.key_text, set()).update(miss)
+    out: dict[str, Overlay | str] = {}
+    if not absent:
+        return out
+    tip: str | None = None
+    shallow = False
+    if target is not None:
+        try:
+            tip = _target_ref(repo, target)
+            shallow = tip is not None and git.is_shallow(repo)
+        except DoodlebugError:
+            tip = None
+    found: dict[str, Overlay | str] = {}
+    for kt in sorted(absent):
+        if target is None:
+            out[kt] = "no target"
+            continue
+        if tip is None:
+            out[kt] = "target ref not found"
+            continue
+        if shallow:
+            out[kt] = "history is shallow"
+            continue
+        try:
+            m = git.first_add(repo, tip, sorted(absent[kt]))
+            if m is None:
+                out[kt] = "no merge commit found"
+                continue
+            if m not in found:
+                added = set(git.added_paths(repo, m))
+                effective = effective_scope(config, scope)
+                tests = discover.discover(repo, config, rev=m).tests
+                found[m] = Overlay(
+                    m,
+                    tuple(
+                        t
+                        for i, t in sorted(tests.items())
+                        if i in added and (effective == "all" or t.expensive)
+                    ),
+                )
+            out[kt] = found[m]
+        except DoodlebugError as exc:
+            out[kt] = "overlay failed: " + (str(exc).splitlines() or ["error"])[0][:120]
+    return out
 
 
 # a test directory or a test file name, for a path no tree or label names as a test
@@ -715,7 +844,7 @@ def verdict(sp: dict) -> dict:
 # --- the run (flight DD4, DD6, DD11): the only code here that calls the engine --------------------
 
 MAX_CASES = 1000  # the default cap on cases, taken by whole keys, newest first
-RANKERS = ("stock", "keyword")
+RANKERS = ("stock", "keyword", "trained")  # the full order; a run without a model has the first two
 SOURCES = ("primary", "diff", "paths")
 GROUP_NAMES = ("all", "new", "existing", "unknown")
 MAX_OUT_NOTES = 5  # engine notes kept per result
@@ -726,7 +855,7 @@ class _Out:
     """One search of one case: a ranker over one query kind."""
 
     ranks: dict[str, int] | None = None  # label id -> rank, for a result that counts
-    excluded: str | None = None  # why it does not count (stock only, plus an error)
+    excluded: str | None = None  # why it does not count (a semantic ranker, plus an error)
     no_query: str | None = None  # the engine's own no_query (a disagreement with leg 2)
     called: bool = False
     mode: str | None = None
@@ -745,9 +874,19 @@ class _Tree:
     all_ids: frozenset[str]
     in_scope: frozenset[str]
     index_notes: tuple[str, ...]
+    suite: str = ""
+    overlay: Overlay | None = None
+    trained: Config | None = None  # the config of the trained ranker's index
+    tvectors: str = "none"  # the vector state of the trained index
+    tnotes: tuple[str, ...] = ()
+    terror: str | None = None  # why the trained index could not be built
 
 
-def _cap(all_cases: tuple[Case, ...], max_cases: int) -> tuple[list[Case], list[str]]:
+def _plus(ov: Overlay | None) -> str:
+    return f" (+{ov.commit[:12]})" if ov else ""
+
+
+def capped(all_cases: tuple[Case, ...], max_cases: int) -> tuple[list[Case], list[str]]:
     """Whole keys, newest first, while the total stays within ``max_cases`` (the newest key is
     always taken); the cases in ``created`` order, and the notes about what was left out."""
     if not isinstance(max_cases, int) or isinstance(max_cases, bool) or max_cases < 1:
@@ -773,6 +912,72 @@ def _cap(all_cases: tuple[Case, ...], max_cases: int) -> tuple[list[Case], list[
     return taken, notes
 
 
+@dataclass(frozen=True)
+class Suite:
+    """The tests a case is ranked against: ``tree`` plus, for a key with a merge commit, that
+    commit's added tests (``overlay``). ``all_ids`` and ``in_scope`` include the overlay's ids.
+    ``error`` is set when discovery at the tree failed (the suite then holds no ids)."""
+
+    tree: str
+    overlay: Overlay | None
+    overlay_note: str | None
+    all_ids: frozenset[str]
+    in_scope: frozenset[str]
+    error: str | None = None
+
+    @property
+    def name(self) -> str:
+        """The suite's name: the tree, or ``tree+M`` with an overlay."""
+        return f"{self.tree}+{self.overlay.commit}" if self.overlay else self.tree
+
+
+def suites(
+    repo: git.Repo,
+    config: Config,
+    cases: Sequence[Case],
+    *,
+    target: str | None,
+    scope: str | None,
+    ids_of,
+) -> tuple[dict[tuple[str, str], Suite], list[str]]:
+    """The suite of each case (keyed by ``(key_text, state)``) among ``cases``, which must have a
+    tree. One overlay per key (``overlays``): every case of a key that has one shares it, and a
+    path already in the tree wins. ``ids_of(tree)`` is the caller's cached ``test_ids_at``.
+    Returns the suites and the notes (none today: each case's overlay note is on its suite)."""
+    ovs = overlays(repo, config, list(cases), target, scope, ids_of)
+    effective = effective_scope(config, scope)
+    out: dict[tuple[str, str], Suite] = {}
+    for c in cases:
+        assert c.tree is not None
+        err: str | None = None
+        try:
+            tree_all, tree_scope = ids_of(c.tree)
+        except DoodlebugError as exc:
+            tree_all = tree_scope = frozenset()
+            err = str(exc)
+        ov = ovs.get(c.key_text)
+        note: str | None = None
+        use: Overlay | None = None
+        miss = [lb.id for lb in c.labels if err is None and lb.id not in tree_all]
+        if isinstance(ov, str):
+            if miss:
+                note = ov
+        elif ov is not None:
+            have = {t.id for t in ov.tests}
+            still = [i for i in miss if i not in have]
+            if still:
+                note = f"overlay incomplete: {len(still)} failing test(s) still absent"
+            if ov.tests:
+                use = ov
+        if use is not None:
+            all_ids = tree_all | {t.id for t in use.tests}
+            in_scope = tree_scope | {t.id for t in use.tests if effective == "all" or t.expensive}
+        else:
+            all_ids, in_scope = tree_all, tree_scope
+        out[(c.key_text, c.state)] = Suite(c.tree, use, note, all_ids, in_scope, err)
+    return out, []
+
+
 def _short(notes: object) -> tuple[str, ...]:
     return tuple(str(n) for n in list(notes or [])[:MAX_OUT_NOTES])
 
@@ -782,9 +987,15 @@ def _search(
 ) -> _Out:
     """One engine search at the tree, classified as DD6 says (no_query, keyword mode, partial
     vectors, error, in that order)."""
-    stock = ranker == "stock"
-    if stock and tr.vectors == "none":
-        return _Out(excluded="keyword mode (no vectors)", vectors="none", notes=tr.index_notes)
+    semantic = ranker != "keyword"
+    if ranker == "trained":
+        if tr.terror is not None or tr.trained is None:
+            return _Out(excluded="error", called=False, notes=(tr.terror or "no trained index",))
+        config, vstate, inotes = tr.trained, tr.tvectors, tr.tnotes
+    else:
+        vstate, inotes = tr.vectors, tr.index_notes
+    if semantic and vstate == "none":
+        return _Out(excluded="keyword mode (no vectors)", vectors="none", notes=inotes)
     try:
         res = engine.search(
             text,
@@ -794,9 +1005,10 @@ def _search(
             budget=rank_budget(tr.n),
             scope=scope,
             compact=True,
-            keyword_only=not stock,
+            keyword_only=not semantic,
             refresh_budget=0,
             background=None,
+            extra_tests=tr.overlay.tests if tr.overlay and tr.overlay.tests else None,
         )
         d = res.to_dict()
     except DoodlebugError as exc:
@@ -814,10 +1026,10 @@ def _search(
     if d["no_query"]:
         out.no_query = str(d["no_query"].get("reason"))
         return out
-    if stock and q["mode"] == "keyword":
+    if semantic and q["mode"] == "keyword":
         out.excluded = "keyword mode"
         return out
-    if stock and ix["without_vectors"] > 0:
+    if semantic and ix["without_vectors"] > 0:
         out.excluded = "partial vectors"
         return out
     out.ranks = {}
@@ -876,16 +1088,45 @@ def measure(
     keyword_only: bool = False,
     max_cases: int = MAX_CASES,
     directory: Path | str | None = None,
+    target: str | None = None,
+    target_source: str | None = None,
+    target_note: str | None = None,
+    until: str | None = None,
+    trained: tuple[str, str] | None = None,
+    trained_meta: dict | None = None,
+    score_side: str = "all",
 ) -> dict:
-    """Rank every case's labels with the stock and keyword searches and score them: the
-    ``doodlebug.measure/1`` report. Writes nothing into the repository."""
+    """Rank every case's labels with the stock and keyword searches (and, given ``trained`` as a
+    (repo, revision) pair, a third ranker with that model) and score them: the
+    ``doodlebug.measure/1`` report. Writes nothing into the repository. A case with a failing
+    test absent at its tree is ranked against a suite that holds the tests the key's merge commit
+    on ``target`` added (the ``merged`` basis); ``until`` keeps only records created at or before
+    it. ``score_side="eval"`` counts only the cases of the split's eval side in every summary,
+    group, bootstrap, paired difference and coverage (the train side is listed, not counted);
+    counts, fused shares, call counts, trees, ``case_ids``, ``cases_digest`` and the verdict stay
+    run-wide."""
     started = time.perf_counter()
+    if score_side not in ("all", "eval"):
+        raise UsageError(f"bad score_side {score_side!r}: use 'all' or 'eval'")
+    if trained is not None and keyword_only:
+        raise UsageError("--model needs vectors: it cannot be combined with --keyword-only")
+    rankers = RANKERS if trained else RANKERS[:2]
+    tcfg = (
+        dataclasses.replace(
+            config, model_repo=trained[0], model_revision=trained[1], model_source="local"
+        )
+        if trained
+        else None
+    )
     if not isinstance(max_cases, int) or isinstance(max_cases, bool) or max_cases < 1:
         raise UsageError(f"bad --max-cases {max_cases!r}: use a whole number of at least 1")
-    directory = results.results_dir(repo, config, None) if directory is None else directory
-    cs = cases(repo, directory)
-    taken, notes = _cap(cs.cases, max_cases)
+    until = _check_until(until)
+    directory = records_dir(repo, config) if directory is None else directory
+    cs = cases(repo, directory, until=until)
+    taken, notes = capped(cs.cases, max_cases)
     notes = list(cs.notes) + notes
+    if target_note:
+        notes.append(target_note)
     if cs.partial:
         notes.append("the records directory was read only in part (a read limit was reached)")
     counts: dict[str, Any] = {
@@ -896,6 +1137,7 @@ def measure(
         "no_query": {},
         "unrankable": {},
         "excluded_from_stock": {},
+        **({"excluded_from_trained": {}} if trained else {}),
         "keyword_failed": {},
         "skipped_no_tree": 0,
         "skipped_tree_error": 0,
@@ -905,29 +1147,60 @@ def measure(
         "paths_rescue": 0,
         "scored": 0,
         "ranked_unscored": 0,
+        "bases": {"merged": 0, "commit": 0, "base": 0},
     }
 
     def bump(name: str, reason: str, by: int = 1) -> None:
         counts[name][reason] = counts[name].get(reason, 0) + by
 
+    ids_cache: dict[str, Any] = {}
+
+    def ids_of(tree: str) -> tuple[frozenset[str], frozenset[str]]:
+        if tree not in ids_cache:
+            try:
+                ids_cache[tree] = test_ids_at(repo, config, tree, scope)
+            except DoodlebugError as exc:
+                ids_cache[tree] = exc
+        got = ids_cache[tree]
+        if isinstance(got, DoodlebugError):
+            raise got
+        return got
+
+    with_tree = [c for c in taken if c.tree is not None]
+    counts["skipped_no_tree"] = len(taken) - len(with_tree)
+    suite_of, suite_notes = suites(
+        repo, config, with_tree, target=target, scope=scope, ids_of=ids_of
+    )
+    notes.extend(suite_notes)
+    overlay_notes = {k: su.overlay_note for k, su in suite_of.items() if su.overlay_note}
     by_tree: dict[str, list[Case]] = {}
-    for c in taken:
-        if c.tree is None:
-            counts["skipped_no_tree"] += 1
-        else:
-            by_tree.setdefault(c.tree, []).append(c)
+    for c in with_tree:
+        by_tree.setdefault(suite_of[(c.key_text, c.state)].name, []).append(c)
     order = sorted(by_tree, key=lambda t: (min(c.created for c in by_tree[t]), t))
 
     trees_out: list[dict] = []
     done: list[tuple[Case, Queries, _Tree, dict[str, _Out]]] = []
-    searches = model_loads = stock_calls = fused = 0
+    searches = model_loads = stock_calls = fused = trained_calls = fused_trained = 0
     n_values: set[int] = set()
-    for tree in order:
-        tcs = by_tree[tree]
-        row: dict[str, Any] = {"tree": tree, "cases": len(tcs)}
+    for suite in order:
+        tcs = by_tree[suite]
+        tree = tcs[0].tree
+        assert tree is not None
+        su = suite_of[(tcs[0].key_text, tcs[0].state)]
+        ov = su.overlay
+        all_ids, in_scope = su.all_ids, su.in_scope
+        row: dict[str, Any] = {
+            "tree": tree,
+            "suite": suite,
+            "overlay": (
+                {"basis": "merged", "commit": ov.commit, "tests": len(ov.tests)} if ov else None
+            ),
+            "cases": len(tcs),
+        }
         trees_out.append(row)
         try:
-            all_ids, in_scope = test_ids_at(repo, config, tree, scope)
+            if su.error is not None:
+                raise DoodlebugError(su.error)
             ix = engine.index(
                 repo=repo.root,
                 config=config,
@@ -935,11 +1208,12 @@ def measure(
                 scope=scope,
                 keyword_only=keyword_only,
                 background=False,
+                extra_tests=ov.tests if ov else None,
             )
         except DoodlebugError as exc:
             counts["skipped_tree_error"] += len(tcs)
             row["error"] = str(exc)
-            notes.append(f"tree {tree[:12]}: {len(tcs)} case(s) skipped: {exc}")
+            notes.append(f"tree {tree[:12]}{_plus(ov)}: {len(tcs)} case(s) skipped: {exc}")
             continue
         n = ix["tests_in_scope"]
         tnotes = list(ix["notes"])
@@ -967,10 +1241,44 @@ def measure(
         )
         if n < 1:
             counts["skipped_empty_tree"] += len(tcs)
-            notes.append(f"tree {tree[:12]}: no tests in scope; {len(tcs)} case(s) skipped")
+            notes.append(
+                f"tree {tree[:12]}{_plus(ov)}: no tests in scope; {len(tcs)} case(s) skipped"
+            )
             continue
         n_values.add(n)
-        tr = _Tree(tree, n, ix["vectors"], all_ids, in_scope, tuple(ix["notes"][:MAX_OUT_NOTES]))
+        tr = _Tree(
+            tree, n, ix["vectors"], all_ids, in_scope, tuple(ix["notes"][:MAX_OUT_NOTES]), suite, ov
+        )
+        if tcfg is not None:
+            trow: dict[str, Any] = {}
+            row["trained"] = trow
+            tr.trained = tcfg
+            try:
+                tix = engine.index(
+                    repo=repo.root,
+                    config=tcfg,
+                    rev=tree,
+                    scope=scope,
+                    keyword_only=False,
+                    background=False,
+                    extra_tests=ov.tests if ov else None,
+                )
+            except DoodlebugError as exc:
+                tr.terror = str(exc)
+                trow["error"] = str(exc)
+            else:
+                tr.tvectors = tix["vectors"]
+                tr.tnotes = tuple(tix["notes"][:MAX_OUT_NOTES])
+                if tix["blobs_embedded"] > 0:
+                    model_loads += 1
+                trow.update(
+                    vectors=tix["vectors"],
+                    with_vectors=tix["with_vectors"],
+                    without_vectors=tix["without_vectors"],
+                    blobs_embedded=tix["blobs_embedded"],
+                    index_seconds=tix["seconds"],
+                    notes=list(tix["notes"]),
+                )
         for c in tcs:
             q = queries_for(c, directory, all_ids)
             wanted: list[tuple[str, str]] = []
@@ -986,7 +1294,7 @@ def measure(
                 continue
             outs: dict[str, _Out] = {}
             for kind, text in wanted:
-                for ranker in RANKERS:
+                for ranker in rankers:
                     if ranker == "stock" and keyword_only:
                         continue
                     o = _search(text, kind, ranker, tr, repo, config, scope)
@@ -995,19 +1303,25 @@ def measure(
                         searches += 1
                     if ranker == "stock":
                         stock_calls += 1
+                    elif ranker == "trained":
+                        trained_calls += 1
                     if o.no_query is not None:
                         counts["no_query_mismatch"][kind] += 1
                     elif ranker == "stock" and o.mode == "fused":
                         fused += 1
                         model_loads += 1
-                    if ranker == "stock" and o.excluded is not None:
-                        bump("excluded_from_stock", o.excluded)
+                    elif ranker == "trained" and o.mode == "fused":
+                        fused_trained += 1
+                        model_loads += 1
+                    if ranker in ("stock", "trained") and o.excluded is not None:
+                        bump(f"excluded_from_{ranker}", o.excluded)
                     if ranker == "keyword" and o.excluded is not None:
                         bump("keyword_failed", o.excluded)
             done.append((c, q, tr, outs))
+            counts["bases"]["merged" if tr.overlay else (c.tree_from or "base")] += 1
 
     # ranked inputs, per ranker and query source
-    rankeds: dict[str, dict[str, list[Ranked]]] = {r: {s: [] for s in SOURCES} for r in RANKERS}
+    rankeds: dict[str, dict[str, list[Ranked]]] = {r: {s: [] for s in SOURCES} for r in rankers}
     by_case: dict[tuple[str, str], dict[str, Ranked]] = {}
 
     def build(c: Case, tr: _Tree, o: _Out) -> Ranked:
@@ -1063,9 +1377,31 @@ def measure(
                 )
     counts["scored"] = len(scored_cases)
 
+    case_ids = sorted(
+        f"{c.state} {c.key_text} {','.join(sorted(lb.id for lb in c.labels))}"
+        for c, _, _, _ in scored_cases
+    )
     sp = split([it[0] for it in scored_cases])
+    side_of: dict[str, str] = {k["key_text"]: "train" for k in sp["train"]["keys"]}
+    side_of.update({k["key_text"]: "eval" for k in sp["eval"]["keys"]})
+    counts["scored_eval"] = sp["eval"]["cases"]
+    eval_case_ids = sorted(
+        f"{c.state} {c.key_text} {','.join(sorted(lb.id for lb in c.labels))}"
+        for c, _, _, _ in scored_cases
+        if side_of.get(c.key_text) == "eval"
+    )
+    counted_cases = scored_cases
+    if score_side == "eval":
+        for ranker in rankeds:
+            for source in SOURCES:
+                rankeds[ranker][source] = [
+                    rk for rk in rankeds[ranker][source] if side_of.get(rk.key_text) == "eval"
+                ]
+        counted_cases = [it for it in scored_cases if side_of.get(it[0].key_text) == "eval"]
+        if not counted_cases:
+            notes.append("no eval-side case was scored")
     rankers_out: dict[str, Any] = {}
-    for ranker in RANKERS:
+    for ranker in rankers:
         if ranker == "stock" and keyword_only:
             continue
         rankers_out[ranker] = {}
@@ -1106,9 +1442,19 @@ def measure(
             for gname in GROUP_NAMES
         }
 
+    if trained:
+        paired_out["trained_minus_stock"] = {
+            gname: paired(
+                rankeds["trained"]["primary"],
+                rankeds["stock"]["primary"],
+                None if gname == "all" else gname,
+            )
+            for gname in GROUP_NAMES
+        }
+
     coverage_out: dict[str, Any] = {}
     for gname in GROUP_NAMES:
-        items = [(c, q, outs) for c, q, _, outs in scored_cases if gname in _group_names(c)]
+        items = [(c, q, outs) for c, q, _, outs in counted_cases if gname in _group_names(c)]
         cov = _coverage(items, not keyword_only)
         cov["labels_in_change"] = sum(
             1
@@ -1162,6 +1508,11 @@ def measure(
             for key, o in outs.items()
             if key.startswith("stock/") and o.excluded is not None
         }
+        excl_t = {
+            key.split("/")[1]: {"reason": o.excluded, "notes": list(o.notes)}
+            for key, o in outs.items()
+            if key.startswith("trained/") and o.excluded is not None
+        }
         diff_stock = outs.get("stock/diff")
         pieces = diff_stock.pieces if diff_stock and diff_stock.excluded is None else None
         cov = q.coverage
@@ -1173,11 +1524,18 @@ def measure(
                 "created": c.created,
                 "tree": c.tree,
                 "tree_from": c.tree_from,
+                "overlay": (
+                    {"basis": "merged", "commit": tr.overlay.commit, "tests": len(tr.overlay.tests)}
+                    if tr.overlay
+                    else None
+                ),
+                "overlay_note": overlay_notes.get((c.key_text, c.state)),
                 "commit": c.commit,
                 "base": c.base,
                 "against": c.against,
                 "stored": c.stored,
                 "groups": sorted({lb.group for lb in c.labels}),
+                "side": side_of.get(c.key_text),
                 "scored": (c.key_text, c.state) not in not_scored,
                 "not_scored": not_scored.get((c.key_text, c.state)),
                 "labels": labels,
@@ -1189,6 +1547,7 @@ def measure(
                 "suite": tr.n,
                 "runs": runs,
                 "excluded_from_stock": excl or None,
+                **({"excluded_from_trained": excl_t or None} if trained else {}),
                 "pieces": pieces,
                 "at_cap": (pieces == versions.Q_MAXPIECES) if pieces is not None else None,
                 "trace_unlisted": q.unlisted,
@@ -1228,10 +1587,16 @@ def measure(
         "counts": counts,
         "trees": trees_out,
         "cases": case_rows,
+        "case_ids": case_ids,
+        "eval_case_ids": eval_case_ids,
+        "cases_digest": hashlib.sha256(("\n".join(case_ids) + "\n").encode()).hexdigest(),
     }
     if not keyword_only:
         report["fused_share"] = fused / stock_calls if stock_calls else None
         counts["stock_calls"] = stock_calls
+    if trained:
+        report["fused_share_trained"] = fused_trained / trained_calls if trained_calls else None
+        counts["trained_calls"] = trained_calls
     for n in sorted(n_values):
         notes.extend(budget_notes(n))
     if keyword_only:
@@ -1241,12 +1606,21 @@ def measure(
         )
     report["run"] = {
         "seconds": round(time.perf_counter() - started, 3),
-        "index_seconds": {t["tree"]: t.get("index_seconds") for t in trees_out},
+        "index_seconds": {t["suite"]: t.get("index_seconds") for t in trees_out},
         "searches": searches,
         "model_loads": model_loads,
         "scope": scope or "default",
         "effective_scope": effective_scope(config, scope),
         "keyword_only": keyword_only,
+        "score_side": score_side,
+        "target": target,
+        "target_source": target_source,
+        "until": until,
+        "model": (
+            {"repo": trained[0], "revision": trained[1], "meta": trained_meta or {}}
+            if trained
+            else None
+        ),
     }
     report["notes"] = sorted(dict.fromkeys(notes))
     return report

@@ -236,6 +236,11 @@ def _static_words(words: Iterable[str]) -> set[str]:
     return {w for w in words if w not in STOP_PATH and len(w) >= 3 and not w.isdigit()}
 
 
+def json_text(s: str) -> str:
+    """Paths are carried as surrogate-escaped text; make them printable for JSON."""
+    return s.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def analyze(text: str, test_ids: Iterable[str]) -> Query:
     """Turn the agent's text into keyword features, or say why there is nothing to search for."""
     if is_diff_shaped(text):

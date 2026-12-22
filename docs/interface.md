@@ -923,7 +923,10 @@ partial. There are no time-dependent fields, so two calls on one directory are i
 failure, would the search have ranked the failing tests near the top of the suite? It prints one
 JSON report (schema `doodlebug.measure/1`) and, with `--html FILE`, also one page. Options:
 `--all` (rank every test, not only the expensive ones), `--keyword-only` (skip the stock search),
-`--max-cases N` (default 1000, taken by whole keys, newest first), `--html FILE`. It needs a
+`--model REV` (also rank with a trained model, below),
+`--max-cases N` (default 1000, taken by whole keys, newest first), `--until TIME` (only records
+created at or before TIME, UTC: `YYYY-MM-DD`, meaning the end of that day, or
+`YYYY-MM-DDTHH:MM:SSZ`; anything else is exit 2), `--html FILE`. It needs a
 `doodlebug.toml` (the working tree's, as everywhere), like `dbug query`.
 
 **A case** is one failing tested state under one key. Its **labels** are the usable failing test
@@ -939,12 +942,55 @@ manifest entry of kind `test`, a label, or a path shaped like a test), so a labe
 searched by its own name. The **primary** query is the diff when it is usable, else the paths
 query (a "paths rescue"). A case with neither is counted under `no_query` with the reason.
 
-**The tree and scope.** Each case is ranked at the tree of its own commit (else its base), in the
-per-user cache, never the working tree. The scope is the default (the tests the config marks
+**The tree and scope.** Each case is ranked against a **suite**: the tests at the tree of its own
+commit (else its base), in the per-user cache, never the working tree, plus an overlay (below). The scope is the default (the tests the config marks
 `expensive`, all tests when none is) or `--all`. A label that is not a test at that tree is
 unrankable (`absent at tree`), and one outside the scope too (`outside scope`); both leave the
-label out of the denominators and are counted. Every search uses `refresh_budget` 0 and a result
+label out of the denominators and are counted (the per-label reason stays `absent at tree` even
+when the case has an overlay that did not add it). Every search uses `refresh_budget` 0 and a result
 size of `max(25, ceil(N x 25%))` (N is the tests in scope).
+
+**The `merged` basis.** A test written red-first is often not in the tested commit (its file was
+uncommitted when the run happened), so it cannot be ranked there. For each key with a failing test
+absent at one of its cases' trees, measure finds `M`, the oldest first-parent commit on the target
+branch (`refs/remotes/origin/<target>`, else `refs/heads/<target>`; the target is `[results] target`, else the branch `origin/HEAD`
+points to) that adds any of the key's absent paths
+(`git log --first-parent --diff-filter=A --no-renames`, a squash or a true merge commit). The
+overlay is the in-scope tests discovered at `M` that `M` itself added (against its first parent;
+a root commit against the empty tree). Every case of the key (one `M` per key, so one candidate set) is then ranked against its
+tree's tests plus the overlay (a test already in the tree wins), and its row says so:
+`overlay` is `{"basis": "merged", "commit": M, "tests": N}`, else null. A key with no absent label has
+no `M` and no overlay. `counts.bases` gives the cases per basis (`merged`, `commit`,
+`base`), and each `trees` row names its `suite` (the tree, or `<tree>+<M>`) and `overlay`; two
+keys on one commit with different overlays are two suites.
+**Leakage:** an overlay test is scored as merged, which may include edits made after the fix, and
+the other tests `M` added sit in the suite too (the label is not handed to the ranker, but the
+suite is not the exact state that was run). When there is no overlay the case keeps its tree and
+`overlay_note` says why: `no target`, `target ref not found`, `history is shallow`, `no merge
+commit found` (a branch never merged) or `overlay failed: <reason>` (a git error or timeout, or
+a discovery error at `M`; the run goes on). `overlay incomplete: N failing test(s) still absent`
+says `M` was found but some labels were added by another commit, or deleted and added again.
+`notes` carries the target's source (`--target`, `[results] target` or `origin/HEAD`).
+
+**The frozen evaluation set.** `case_ids` is the sorted list of every scored case, as
+`<state> <key> <label ids, sorted, comma-joined>`, after `--until` and `--max-cases`, and
+`cases_digest` is the SHA-256 (hex) of those lines joined by newlines, plus a final newline (an
+empty set has the digest of one newline). The digest pins the cases and their labels, not the
+query text or the ranks: a record added later with a new failure or a new failing test for an
+existing case changes it, and `--until` before that record's `created` restores it. Two reports
+compare only when their digests match.
+
+**The side scored (`run.score_side`).** `"all"` (the default) counts every scored case. `"eval"`
+counts only the cases whose key is on the split's eval side: every summary, group, bootstrap,
+per-key row, paired difference and the coverage section are computed over those cases alone
+(`counts.scored_eval`, and `eval_case_ids`, the sorted ids of those cases, which are given in
+both modes). Train-side cases stay in `cases`, each row's `side` being `"train"`, `"eval"` or
+null (a case on neither side), and are not counted. What stays run-wide in either mode: `counts`
+(`scored`, `unrankable`, `excluded_from_*`, calls), `fused_share*`, `trees`, `run.searches`,
+`case_ids`, `cases_digest` and the verdict (searches still run for train-side cases). An eval side
+with no scored case gives empty summaries and the note "no eval-side case was scored". `dbug
+train` scores its comparison on the eval side, and so does `--model` for a model trained on the
+`compare` side. The page says which in its first sentence above the numbers.
 
 **The metric.** For a budget of k results (1%, 5%, 10% and 25% of N, and 10 and 25 tests, each
 at most N) a case's **recall** is the share of its rankable labels ranked within k, and its
@@ -973,6 +1019,28 @@ share of stock searches that fused. The paired differences are the mean over cas
 (stock minus keyword on the primary query; diff minus paths, on the stock ranker, or the keyword
 ranker under `--keyword-only`), each with its own N and bootstrap.
 
+**Trained versus stock (`--model REV`).** `REV` is a trained model's revision, or a unique prefix of
+at least 8 characters, among this repository's models (an unknown, ambiguous or short one is exit
+2 and names the models found; so is a shallow repository). With it the run has a third ranker,
+`trained`: the same search with `local/<project>@<revision>` in place of the configured model, on
+the same cases and suites. Each suite is indexed once more under that model (vectors are keyed
+by model, so identical weights still embed the suite again; `trees[].trained` holds that index's
+`vectors`, `with_vectors`, `without_vectors`, `blobs_embedded`, `index_seconds`, `notes` and
+`error`). The same exclusions as the stock row apply, counted in `counts.excluded_from_trained`
+and each case's `excluded_from_trained`: a trained search that fell back to keywords, has
+partial vectors or failed is never scored as trained. `fused_share_trained` and
+`counts.trained_calls` sit beside `fused_share` and `stock_calls`. `paired.trained_minus_stock`
+is the mean per-case difference (trained minus stock, primary query) with its own N and
+bootstrap by key, per label group. `run.model` is `{repo, revision, meta}` (null without
+`--model`). `--model` with `--keyword-only` is exit 2. A report without `--model` has none of
+these. A model whose metadata names `compare` among its sides (a model whose sides are both
+`compare` and `shipped` is a compare model) is scored on the eval side only, so the comparison is
+held out; when the current `cases_digest` differs from the model's, a note says "the records
+changed since this model was trained; its train side may now be scored". A `shipped` model is
+scored over every case (it was trained on all of them), and a model whose metadata names no side
+is scored over every case with a note. The page then shows the trained row, the trained-minus-stock section, a "trained
+excluded" column and a gloss of the ranker with the model's revision and example counts.
+
 **Coverage** says what the queries could see: per label group, the mean `content_share` (the
 share of changed files whose text the stored diff kept), whether a source file was in the change,
 cases over the key's budget, unparsed and unlisted paths, the labels that are in the change
@@ -980,25 +1048,27 @@ itself, and for the stock diff query the pieces and how many hit the cap (`at_ca
 
 **The report's fields:** `schema`, `verdict` (`verdict`, `missing`), `metric` (every constant
 above), `split` (`train` and `eval`: `keys` with date ranges, `cases`, `labels`, `first`,
-`last`), `rankers` (`stock`, `keyword`; each `primary`, `diff`, `paths`; each by label group
+`last`), `rankers` (`stock`, `keyword`, and `trained` with `--model`; each `primary`, `diff`, `paths`; each by label group
 `all`, `new`, `existing`, `unknown`: `summary` with `cases`, `keys`, `labels`, `unrankable` and
 `budgets` holding `recall`, `hit`, `random_recall` and `random_hit`, `bootstrap` for `recall`
 and `hit`, and `per_key` when no interval was computed), `paired`, `coverage`, `counts`,
-`trees` (each tree's `tests_in_scope`, vectors and index seconds), `cases` (one row for every
-ranked case, scored or not: `scored`, and when it is false `not_scored`, the reason, for example
+`trees` (each suite's `tree`, `suite`, `overlay`, `tests_in_scope`, vectors and index seconds),
+`case_ids`, `eval_case_ids`, `cases_digest`, `cases` (one row for every
+ranked case, scored or not: `side`, `scored`, and when it is false `not_scored`, the reason, for example
 `every failing test unrankable: absent at tree`; key,
-tree and where it came from, labels with their ranks per ranker and query, `no_query`,
+tree and where it came from, `overlay` and `overlay_note`, labels with their ranks per ranker and query, `no_query`,
 `excluded_from_stock`, `pieces`, `at_cap`, `coverage`), `fused_share` (absent under
 `--keyword-only`), `notes` and `run` (`seconds`, `searches`, `model_loads`, `scope`,
-`effective_scope` (`all` or `expensive`: what was ranked, the engine's rule, `all` when the config
+`target`, `target_source`, `until`, `score_side`, `effective_scope` (`all` or `expensive`: what was ranked, the engine's rule, `all` when the config
 marks no test expensive), `keyword_only`, and `html` when a page was written). `counts.unrankable` counts the unrankable failing tests by reason over every ranked case, scored
 or not; an unscored case adds no recall or hit to any mean. The report holds ids, paths, keys and
 counts, never diff text or query text.
 
 **`--html FILE`** writes one self-contained page from the report: inline CSS only, no script, no
 font, no image and no fetch, with every value escaped. It shows the verdict, the numbers per
-label group, the paired differences, the split, what the queries could see, one row per ranked case (an unscored case is muted and says why) and
-the notes. The path is checked before anything is ranked. It is resolved against the current
+label group, the paired differences, the split, what the queries could see, one row per ranked case (an unscored case is muted and says why; its basis, `merged` with `M`
+and the overlay's test count, or `commit` or `base` with any `overlay_note`, is in the tree cell),
+the cases per basis and the notes. The path is checked before anything is ranked. It is resolved against the current
 directory and refused (exit 2) when it is a symlink, a directory or not a regular file, lies in
 git's directory, or lies inside the measured repository's working tree and no `.gitignore` rule
 covers it (a path in a submodule or nested repository is refused too); a path outside the
@@ -1006,11 +1076,145 @@ repository is fine and is overwritten. The page is written atomically (a tempora
 rename). The JSON is always printed to stdout, unchanged; if the page cannot be written the error
 goes to stderr and the exit is 2.
 
-**Cost and limits.** Each distinct tree the cases rank at is indexed into the per-user cache
+**Cost and limits.** Each distinct suite the cases rank at is indexed into the per-user cache
 (keyword entries for every test, vectors when the model is cached, which loads the model; `run`
 counts the loads), so a first run on a long history can take minutes. It writes nothing into the
 project, makes no network call, fetches no model and runs no tests; it opens no results record
 for writing. Small samples are reported as small.
+
+### Trained models
+
+A trained model (made by `dbug train`) lives outside every repository, in the per-user cache:
+`<cache root>/models/<project>/<revision>/` (the cache root as for the keyword cache).
+
+- **`<project>`** is the repository's first root commit id (sorted), stable across full clones
+  and naming nothing. A shallow clone is refused ("history is shallow").
+- **The directory** holds `config.json`, the tokenizer files, `model.safetensors` and
+  `doodlebug-train.json` (the given metadata, `sides`, `revision`, the weights' `size` and
+  `mtime_ns`, and `saved`). It is written into a `.tmp-*` directory and renamed, so a crash never
+  leaves one that looks complete.
+- **Identity:** the repo name is `local/<project>` and the revision is the SHA-256 of
+  `model.safetensors` (64 hex characters). Vector keys are unchanged: a trained model is a
+  model like any other, under its own key. Pooling is CLS, in code (no sentence-transformers
+  files are kept).
+- **The check, on load:** a size different from the metadata is refused at once; otherwise the
+  weights are hashed once per process (memoised by path, size and mtime) and must equal the
+  revision, so a restore that changes only the mtime still loads. A refusal is the keyword-only
+  fallback with a note. `available()` never hashes. `local/` is never fetched
+  (`dbug model fetch` refuses it), and `[model] repo = "local/..."` is refused in a config until
+  searches use trained models (Flight 5); only `dbug measure --model` uses one.
+- **Retention:** the newest 2 models of each side (`compare`, `shipped`) per project; older ones
+  are renamed to a tombstone and deleted, with their vector rows (`Cache.drop_vectors`, one
+  transaction; skipped with a note when the cache is degraded). Only training prunes.
+
+### `dbug train`
+
+`dbug train [--repo PATH] [--config PATH] [--all] [--until TIME] [--device auto|cuda|cpu]
+[--html FILE]` builds training examples from the project's results records, trains a **comparison
+model** on the older records, scores it against the stock and keyword searches on the newer
+records, trains the **shipped model** on every record, prunes old models, and prints a
+`doodlebug.train/1` report. It needs a `doodlebug.toml`, the `semantic` extra and the base model
+in the local Hugging Face cache (exit 2 otherwise, and for a shallow clone). It runs in the
+foreground, writes models and vectors only into the per-user cache (never into the repository),
+and makes no network call. Exit 0 when it ran, even with no examples.
+
+**The sets.** A first keyword-only run of `dbug measure` (same `--all`, `--until` and target)
+gives the split and `cases_digest`. The **train set** is the capped cases of the split's train
+keys, the **eval set** those of its eval keys (counted, never trained on), and the **all set**
+every capped case that has a tree. Each set is deduplicated on its own. Cases whose labels are
+unrankable (a key with no rankable label is not in the split) are in the all set only.
+
+**An example** is one failing test (a label) of one case, when the label is in the `new` or
+`existing` group, is rankable in the case's suite (its tree plus the overlay, as for
+`dbug measure`), and the case has a primary query. It is distinct by (SHA-256 of the primary query
+text, label id, label blob). A red-first (`new`) label is found in the overlay at `M`. Reasons a
+label gives no example are counted in `examples.skipped` (`group unknown`, `label not rankable`,
+`no query`, `label test not found`, `missing blobs`, `test not in git`, `tree error`).
+
+- **The anchor** is shaped as the search shapes it: `keyword.analyze` of the primary query (the
+  stored diff, else the changed paths) against the suite's ids, `semantic.query_pieces` with shape
+  `b` for a diff and `a` otherwise. With several pieces, the anchor is the (piece, chunk) pair the
+  base model scores highest. Diff pieces are encoded at 512 tokens, as the search does; a
+  non-diff anchor is cut at 1024 tokens for training (the search encodes it at 2048; the research
+  used 1024 for memory).
+- **The positive** is that chunk of the label test (every member's chunks,
+  `semantic.document_chunks`, blobs read from git; an example whose blobs are missing is skipped).
+- **The hard negative** is the best chunk (under the base model, against the anchor) of the first
+  test a keyword-only search of the primary query ranks that is not a label of any case of the
+  key (capped or not) and not an overlay test (the siblings `M` added are on-topic, so they would
+  be false negatives). With no such test the example has none.
+
+**The minimum.** The shipped model trains only with at least 20 examples in the all set; below
+that the report says "N of 20 examples" and trains nothing to ship. The comparison model trains on
+the train side however few examples it has (none: it is not trained, the comparison runs without a
+trained row, and the report says why). The verdict rule of `dbug measure` still labels a small
+comparison "small".
+
+**The recipe** (`train.fit`; constants in `train.py` and pinned by a test): a full fine-tune of the
+configured base model in fp32 with AdamW (learning rate 3e-5, weight decay 0.01, 4 epochs, batch
+`min(16, examples)`, seed 20261221) and the loss of the research (in-batch negatives plus the hard
+negative, scale 20). No epoch is selected. Departures from the research recipe
+(`docs/research_notes/Embedding rung/stage4_train.py`): no warmup or schedule (the research used
+linear with 10% warmup); fp32, not bf16; batch 16, not 32; activation (gradient) checkpointing
+instead of a cached loss to bound memory; anchors shaped as the search shapes them. Batches are
+built deterministically per epoch: no text repeats in any role within a batch, and a step of one
+example with no hard negative is skipped and counted. A CUDA out-of-memory halves the batch and
+restarts from the base weights, down to 2; the batch used is reported. Saved models go through
+`models.save` as `compare` and `shipped`. With few examples a fit is a handful of steps at a small
+learning rate, so the trained model is expected to rank close to stock; the report says what it
+measured.
+
+**The report** (`doodlebug.train/1`): `schema`, `project`; `examples` (`all`, `train` and `eval`,
+each `{total, new, existing}`, `skipped` by reason, `minimum`); `compare` and `shipped` (the
+`doodlebug-train.json` fields train built, with `revision`, `side`, the base repo and revision,
+`examples`, `cases_digest`, `until`, `seed`, and the fit's `seconds`, `steps`, `skipped_steps`,
+`batch_used`, `peak_memory_bytes`, `epoch_loss`; or `{trained: false, reason}`); `comparison` (a
+`doodlebug.measure/1` report with the `trained` row, `run.score_side` `"eval"`: scored on the
+eval side only, over the same cases and split), `comparison_valid`
+(false, with a note, when the second run's `cases_digest` or split differs from the first's),
+`trained_minus_stock`, `overlap` (the eval-side labels whose test file is also a train-side label:
+`count` and `labels`; those evaluation failures are not independent of the training), `cost`
+(seconds for the pre-run, examples, each fit, scoring and pruning; each fit's peak memory and its
+kind; the load average before and after; the device), `prune`, `notes` and `training` (the page's
+summary). Peak memory is `torch.cuda.max_memory_allocated` on CUDA, and on the CPU the process's
+resident-set high-water mark since the fit began (`VmHWM`, after resetting it through
+`/proc/self/clear_refs`), labelled with its kind.
+
+**`--html FILE`** writes the comparison page of `dbug measure` with a Training section before the
+verdict: the examples per set and group, the two models, the overlap and the cost, with "example",
+"comparison model" and "shipped model" glossed. The shipped model is never scored on the page (it
+saw the cases); the numbers count the eval side only; the trained row is the comparison model, "trained on the train side's records
+only". The path is checked before anything runs, as for `dbug measure`.
+
+**Training cost.** Measured on 2026-12-22 on one 20-core WSL2 host, `--device cpu`, fits
+foreground, load average sampled by the run (the host was shared, so the load is part of the
+number). Peak memory is the process's resident-set high-water mark since the fit began (`VmHWM`).
+
+| Project | Device | Examples (all / train) | Compare fit (s, steps, peak) | Shipped fit (s, steps, peak) | Example build (s) | Scoring incl. re-indexing (s) | End to end (s) | Load average 1 min, before / after |
+|---|---|---|---|---|---|---|---|---|
+| the-one (`--all`) | CPU | 23 / 13 | 72.4, 12, 2.8 GB | 147.4, 16, 5.1 GB | 74.4 | 79.9 (vectors reused) | 391 | 2.47 / 19.91 |
+| the-one (`--all`), Leg 3 run | CPU | 23 / 13 | 83, 12, 2.8 GB | 131, 16, 5.2 GB | not recorded | 1647 (first index under the new key) | about 1950 | about 21 |
+| doodlebug | CPU | 25 / 8 | 46.1, 12, 2.1 GB | 129.5, 24, 4.0 GB | 88.2 | 169.0 | 453 | 7.82 / 10.32 |
+| the-one (`--all`) | GPU (CUDA) | 23 / 13 | 15.0, 12, 1.3 GB (CUDA) | 12.2, 16, 1.7 GB (CUDA) | 79.9 | 1597.2 (first index under the new keys) | 1711.8 | 7.76 / 7.78 |
+
+The GPU row ran on an NVIDIA GeForce RTX 4060 Laptop GPU (8 GB) with torch 2.11.0+cu130; its peak is
+CUDA `max_memory_allocated`, not the resident set, so it is not comparable with the CPU peaks. The GPU
+revisions are new (the device is part of the training key), so scoring re-indexed every suite on the
+CPU: the GPU shortened only the fits (15.0 s against 72.4 s and 12.2 s against 147.4 s), and the run
+took 1712 s, almost all of it re-indexing. That run needed `USE_HUB_KERNELS=0` set by hand:
+transformers' hub-kernels hook tries to reach the network when a model is put in training mode on
+CUDA, and the offline guard refused it. doodlebug now disables hub kernels itself
+(`semantic.no_hub_kernels` sets `USE_HUB_KERNELS=NO` before it loads a model, unless the operator
+set the variable), so no environment setting is needed.
+
+What dominates depends on whether the vectors exist. The first run under a new model revision
+re-indexes every suite under that revision's vector key (search encoding is CPU-only, so a GPU
+does not shorten it), which was almost all of Leg 3's 32 minutes. The CPU fits are deterministic
+here: the second the-one run produced the same two revisions as the first, so every vector was
+reused and the fits (about 1.2 and 2.5 minutes) and the example build were most of the time. A
+project whose revisions are new pays the re-indexing again. The doodlebug row also trained
+a new pair of models because its records, and so its digest, differ from the one measured
+before.
 
 ## Agent access: `dbug mcp`
 

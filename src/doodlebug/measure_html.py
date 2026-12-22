@@ -116,7 +116,7 @@ _DEFS = (
     (
         "Ranker",
         "A method that orders the suite's tests for a change, best guess first. This page "
-        "compares two rankers on the same cases.",
+        "compares @N rankers on the same cases.",
     ),
     (
         "stock",
@@ -137,6 +137,14 @@ _DEFS = (
     (
         "Label",
         "A test that failed in the case: what the ranker should have put near the top.",
+    ),
+    (
+        "Ranking suite",
+        "The tests a case is ranked against. Normally the project's tests at the recorded "
+        "commit (basis commit, or base when that commit is gone). A test added by a merge "
+        "commit after the recorded commit is added to the suite when a failing test was not "
+        "there yet (basis merged, with that merge commit and the tests it added); such a test is "
+        "scored as merged, which may include edits made after the fix.",
     ),
     (
         "Primary query",
@@ -170,11 +178,44 @@ def _atk_def(report: Mapping[str, Any]) -> str:
     )
 
 
+def _trained_def(report: Mapping[str, Any]) -> str:
+    model = (report.get("run") or {}).get("model") or {}
+    meta = model.get("meta") or {}
+    sides = meta.get("sides") if isinstance(meta.get("sides"), list) else [meta.get("side")]
+    if "shipped" in sides:
+        text = (
+            "The same search with this project's model, trained on every record, including the "
+            "cases scored here."
+        )
+    elif "compare" in sides:
+        text = (
+            "The same search with this project's model, trained on the train side's records only."
+        )
+    else:
+        text = "The same search with this project's model."
+    bits = []
+    if model.get("revision"):
+        bits.append(f"model {str(model['revision'])[:8]}")
+    ex = meta.get("examples")
+    if isinstance(ex, Mapping) and ex:
+        bits.append(", ".join(f"{k}: {v}" for k, v in sorted(ex.items())) + " examples")
+    elif isinstance(ex, int):
+        bits.append(f"{_n(ex, 'example')}")
+    return text + (f" ({'; '.join(bits)})" if bits else "")
+
+
 def _defs_html(report: Mapping[str, Any]) -> str:
-    items = "".join(
-        f"<dt>{_e(t)}</dt><dd>{_e(_atk_def(report) if d == '@K' else d)}</dd>" for t, d in _DEFS
-    )
-    return f"<dl class=defs>{items}</dl>"
+    has_trained = "trained" in report["rankers"]
+    items = []
+    for t, d in _DEFS:
+        if d == "@K":
+            d = _atk_def(report)
+        elif t == "Ranker":
+            d = d.replace("@N", "three" if has_trained else "two")
+        items.append(f"<dt>{_e(t)}</dt><dd>{_e(d)}</dd>")
+        if t == "keyword" and has_trained:
+            items.append(f"<dt>trained</dt><dd>{_e(_trained_def(report))}</dd>")
+    return f"<dl class=defs>{''.join(items)}</dl>"
 
 
 def _n(n: int, word: str, plural: str | None = None) -> str:
@@ -194,6 +235,19 @@ def _change_html(key_text: str) -> str:
     return _e(key_text)
 
 
+def _side_html(report: Mapping[str, Any]) -> str:
+    """The sentence above the summary tables: which side the numbers cover."""
+    if report.get("run", {}).get("score_side", "all") == "eval":
+        ev = report["split"]["eval"]
+        train = report["split"]["train"]["cases"]
+        return (
+            f"<p><strong>Scored on the eval side:</strong> {_n(ev['cases'], 'case')} from "
+            f"{_n(len(ev['keys']), 'key')}; the {_n(train, 'train-side case')} are listed but "
+            "not counted.</p>"
+        )
+    return "<p><strong>Scored over every case.</strong></p>"
+
+
 def _verdict_html(report: Mapping[str, Any]) -> str:
     v = report["verdict"]
     cs = report["counts"]
@@ -205,9 +259,17 @@ def _verdict_html(report: Mapping[str, Any]) -> str:
         scope = "all tests (the config marks none expensive)"
     else:
         scope = "the default scope, the expensive tests only (`--all` ranks every test)"
-    changes = len({c["key_text"] for c in report["cases"] if c.get("scored", True)})
+    on_eval = run.get("score_side", "all") == "eval"
+    changes = len(
+        {
+            c["key_text"]
+            for c in report["cases"]
+            if c.get("scored", True) and (not on_eval or c.get("side") == "eval")
+        }
+    )
+    shown = cs["scored_eval"] if on_eval else cs["scored"]
     n = (
-        f"{_n(cs['scored'], 'scored case')} from {_n(changes, 'change')} (branches or PRs). "
+        f"{_n(shown, 'scored case')} from {_n(changes, 'change')} (branches or PRs). "
         f"Tests ranked: {_e(scope)}."
     )
     rule = (
@@ -338,6 +400,7 @@ def _paired_html(report: Mapping[str, Any]) -> str:
     out = []
     for name, title in (
         ("stock_minus_keyword", "Stock minus keyword (the primary query)"),
+        ("trained_minus_stock", "Trained minus stock (the primary query)"),
         ("diff_minus_paths", "Diff query minus paths query"),
     ):
         p = report["paired"].get(name)
@@ -443,10 +506,16 @@ def _coverage_html(report: Mapping[str, Any]) -> str:
     items = [
         ("cases ranked or skipped", _e(f"{cs['cases']} of {cs['cases_total']} in the records")),
         ("scored", _e(cs["scored"])),
+        ("ranking suite, cases by basis", _kv(cs.get("bases"))),
         ("ranked but not scored", _e(cs["ranked_unscored"])),
         ("no query, by reason", _kv(cs["no_query"])),
         ("unrankable failing tests (all ranked cases), by reason", _kv(cs["unrankable"])),
         ("excluded from stock, by reason", _kv(cs["excluded_from_stock"])),
+        *(
+            [("excluded from trained, by reason", _kv(cs["excluded_from_trained"]))]
+            if "excluded_from_trained" in cs
+            else []
+        ),
         ("keyword search failed", _kv(cs["keyword_failed"])),
         (
             "skipped",
@@ -459,6 +528,11 @@ def _coverage_html(report: Mapping[str, Any]) -> str:
         ("query and engine disagreement", _kv(cs["no_query_mismatch"])),
         ("paths query used where the diff was unusable", _e(cs["paths_rescue"])),
         ("fused share of stock searches", fused),
+        *(
+            [("fused share of trained searches", _pct(report.get("fused_share_trained")))]
+            if "fused_share_trained" in report
+            else []
+        ),
         ("model loads", _e(run["model_loads"])),
     ]
     out.append(_table(["count", "value"], [[_e(k), v] for k, v in items]))
@@ -485,8 +559,17 @@ def _state_short(state: str) -> str:
     return "record" if state.startswith("~") else _e(state[:8])
 
 
-def _case_row(c: Mapping[str, Any]) -> list[str]:
+def _excl_text(excl: Mapping[str, Any] | None) -> str:
+    return "; ".join(f"{_e(s)}: {_e(v['reason'])}" for s, v in excl.items()) if excl else "no"
+
+
+def _case_row(c: Mapping[str, Any], trained: bool = False) -> list[str]:
     tree = f"{_e((c['tree'] or '')[:10])} ({_e(c['tree_from'])})"
+    ov = c.get("overlay")
+    if ov:
+        tree += f"<br>merged: + {_e(ov['commit'][:10])}, {_n(ov['tests'], 'test')} added"
+    if c.get("overlay_note"):
+        tree += f"<br>{_e(c['overlay_note'])}"
     if c["query_source"]:
         query = _e(c["query_source"])
         if c.get("paths_rescue"):
@@ -514,31 +597,129 @@ def _case_row(c: Mapping[str, Any]) -> list[str]:
                     )
             rk = "; ".join(parts) or "no ranks"
         labs.append(f"<code>{_e(lb['id'])}</code> [{_e(lb['group'])}]: {rk}")
-    excl = c.get("excluded_from_stock")
-    excl_t = "; ".join(f"{_e(s)}: {_e(v['reason'])}" for s, v in excl.items()) if excl else "no"
+    excl_t = _excl_text(c.get("excluded_from_stock"))
     pieces = "-" if c["pieces"] is None else f"{c['pieces']}" + (" (at cap)" if c["at_cap"] else "")
     scored = c.get("scored", True)
     row = [
         _change_html(c["key_text"]),
         _state_short(c["state"]),
         "yes" if scored else "no",
+        _e(c.get("side") or "-"),
         _e(c["created"][:10]),
         tree,
         _e(c["against"]),
         query,
         "<br>".join(labs),
         excl_t,
+        *([_excl_text(c.get("excluded_from_trained"))] if trained else []),
         pieces,
         _pct(c["coverage"]["content_share"]),
     ]
     return row if scored else [f"<span class=muted>{x}</span>" for x in row]
 
 
-def render_html(report: Mapping[str, Any], *, project: str, generated: str) -> str:
+def _mem(m: Mapping[str, Any] | None) -> str:
+    if not m or m.get("bytes") is None:
+        return "-"
+    return f"{m['bytes'] / 1e9:.2f} GB ({_e(m.get('kind'))})"
+
+
+def _training_html(training: Mapping[str, Any]) -> str:
+    """The Training section: the examples, the two models, and what the run cost."""
+    ex = training["examples"]
+    minimum = training["minimum"]
+
+    def row(name: str, s: Mapping[str, Any]) -> list[str]:
+        return [name, _e(s["total"]), _e(s["new"]), _e(s["existing"])]
+
+    sets = _table(
+        ["set", "examples", "new tests", "existing tests"],
+        [
+            row("all records (the shipped model)", ex["all"]),
+            row("train side (the comparison model)", ex["train"]),
+            row("evaluation side (scored only, never trained on)", ex["eval"]),
+        ],
+        numeric=True,
+    )
+    skipped = ex.get("skipped") or {}
+    skip = (
+        "<p>Left out, by reason: "
+        + ", ".join(f"{_e(k)} {_e(v)}" for k, v in sorted(skipped.items()))
+        + ".</p>"
+        if skipped
+        else ""
+    )
+    cost = training.get("cost") or {}
+    secs = cost.get("seconds") or {}
+    steps = cost.get("steps") or {}
+    peak = cost.get("peak_memory") or {}
+    models_ = _table(
+        ["model", "result", "steps", "fit seconds", "peak memory"],
+        [
+            [
+                "comparison model",
+                _e(training["compare"]),
+                _e(steps.get("compare")),
+                _e(secs.get("compare_fit")),
+                _mem(peak.get("compare")),
+            ],
+            [
+                "shipped model",
+                _e(training["shipped"]),
+                _e(steps.get("shipped")),
+                _e(secs.get("shipped_fit")),
+                _mem(peak.get("shipped")),
+            ],
+        ],
+        numeric=True,
+    )
+    valid = training.get("comparison_valid")
+    check = (
+        "<p>The comparison was scored on the same cases and split the examples were built for.</p>"
+        if valid
+        else "<p><strong>This comparison is not valid:</strong> the cases or the split scored "
+        "differ from the ones the examples were built for.</p>"
+    )
+    return (
+        "<h2>Training</h2>"
+        "<dl class=defs>"
+        "<dt>example</dt><dd>One failing test of one case, as a triple of texts: the query "
+        "the search was given (the change's diff, or its changed paths), that failing test's "
+        "text, and the text of a test that did not fail but ranks high for the query on "
+        "keywords (a hard negative).</dd>"
+        "<dt>comparison model</dt><dd>The base model fine-tuned on the train side's examples "
+        "only, so it can be scored on evaluation-side changes it has not seen. It trains "
+        "however few examples there are.</dd>"
+        f"<dt>shipped model</dt><dd>The base model fine-tuned on every record's examples, "
+        f"including the cases scored here, so it is never scored on this page. It trains only "
+        f"with at least {_e(minimum)} examples.</dd>"
+        "<dt>fine-tune</dt><dd>Continue training a pretrained model on this project's own "
+        "examples, so it ranks this project's tests better.</dd>"
+        "</dl>"
+        f"{sets}{skip}"
+        f"<p>Evaluation-side failing tests whose file is also a train-side failing test: "
+        f"{_e(training['overlap'])}. Those are not independent of the training.</p>"
+        "<p>The numbers below are the ones the page's first sentence says: on the eval side "
+        "only, a fair test of the comparison model; over every case they would include the "
+        "train side's, which it was trained on.</p>"
+        f"{models_}{check}"
+        f"<p class=muted>Device: {_e(cost.get('device'))}; total "
+        f"{_e(secs.get('total'))} seconds.</p>"
+    )
+
+
+def render_html(
+    report: Mapping[str, Any],
+    *,
+    project: str,
+    generated: str,
+    training: Mapping[str, Any] | None = None,
+) -> str:
     """One self-contained page (inline CSS only, no script, no fetch) from a
     ``doodlebug.measure/1`` report. Every value is escaped. It holds ids, paths and counts,
     never a diff or a query."""
     run = report["run"]
+    has_trained = "trained" in report["rankers"]
     parts = [
         "<!DOCTYPE html>\n<html lang=en><head><meta charset=utf-8>",
         f"<title>doodlebug measure: {_e(project)}</title><style>{_CSS}</style></head><body>",
@@ -547,9 +728,11 @@ def render_html(report: Mapping[str, Any], *, project: str, generated: str) -> s
         f"<strong>{_e(project)}</strong>, generated {_e(generated)}. How well the search finds "
         "the tests that failed, scored on the records' failing cases. Read-only: it ran no "
         "tests.</p>",
+        *([_training_html(training)] if training is not None else []),
         "<h2>Verdict</h2>",
         _verdict_html(report),
         "<h2>The search's numbers</h2>",
+        _side_html(report),
         _defs_html(report),
         _numbers_html(report),
         "<h2>Paired differences</h2>",
@@ -566,16 +749,18 @@ def render_html(report: Mapping[str, Any], *, project: str, generated: str) -> s
                 "change",
                 "state",
                 "scored",
+                "side",
                 "date",
                 "tree",
                 "against",
                 "query",
                 "failing tests and ranks",
                 "stock excluded",
+                *(["trained excluded"] if has_trained else []),
                 "pieces",
                 "content share",
             ],
-            [_case_row(c) for c in report["cases"]],
+            [_case_row(c, has_trained) for c in report["cases"]],
         ),
         "<h2>Notes</h2>",
     ]

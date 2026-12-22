@@ -1,11 +1,13 @@
 """Evaluation cases (``doodlebug.measure``): hand-built record directories, no model."""
 
 import ast
+import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 from doodlebug import git, measure, measure_html, results
+from doodlebug.errors import GitError
 from doodlebug.results import Change, Trace
 from tests.conftest import commit as commit_
 from tests.test_summary import A, B, C, F, P, _stored, attempt, entry, rec, v1, write
@@ -723,7 +725,6 @@ def test_metric_is_pure():
 
 
 # --- the run (leg 4): a tiny repository, the engine unpatched unless a test says so ---------------
-import json  # noqa: E402
 import os  # noqa: E402
 
 import pytest  # noqa: E402
@@ -979,7 +980,15 @@ def test_the_command_maps_all_and_max_cases(world, monkeypatch, capsys):
 
     monkeypatch.setattr(measure, "measure", fake)
     cli.main(["measure", "--repo", str(repo.root), "--all", "--max-cases", "7"])
-    assert seen == {"scope": "all", "keyword_only": False, "max_cases": 7}
+    assert seen == {
+        "scope": "all",
+        "keyword_only": False,
+        "max_cases": 7,
+        "target": None,
+        "target_source": None,
+        "target_note": None,
+        "until": None,
+    }
     cli.main(["measure", "--repo", str(repo.root)])
     assert seen["scope"] is None and seen["max_cases"] == measure.MAX_CASES
     capsys.readouterr()
@@ -1175,3 +1184,505 @@ def test_a_case_with_no_rankable_failing_test_is_listed_but_not_scored(world):
     assert "1 case had no rankable failing test" in page
     assert "not rankable (absent at the recorded commit)" in page
     assert "every failing test unrankable: absent at tree: 1" in page
+
+
+# --- the ranking suite: the merged basis (Mission 02, Flight 4, Leg 1) ---------------------------
+NEW1, NEW2 = "tests/e2e/test_new_one.py", "tests/e2e/test_new_two.py"
+SQ = "tests/e2e/test_squashed.py"
+
+
+def _g(root, *args):
+    return subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def mworld(tmp_path):
+    """main holds the recorded commit; a side branch is merged (true merge) with two new tests,
+    and a third new test lands as a squash commit after it. Records: pr 1 fails NEW1 (a merge
+    overlay), pr 2 fails SQ (a squash overlay), pr 3 fails a test nothing ever adds."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+    commit_(
+        root,
+        {
+            "doodlebug.toml": CFG,
+            LAB: "def test_checkout_total():\n    assert checkout_total() == 3\n",
+            "tests/e2e/test_login.py": "def test_login():\n    assert login_page()\n",
+            "src/checkout.py": "def checkout_total():\n    return 3\n",
+        },
+    )
+    head = _g(root, "rev-parse", "HEAD")
+    _g(root, "checkout", "-q", "-b", "side")
+    commit_(
+        root,
+        {
+            NEW1: "def test_new_one():\n    assert checkout_total() == 4\n",
+            NEW2: "def test_new_two():\n    assert checkout_total() == 5\n",
+        },
+        msg="side",
+    )
+    _g(root, "checkout", "-q", "main")
+    commit_(root, {"docs.txt": "x"}, msg="main moves")
+    _g(root, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    merge = _g(root, "rev-parse", "HEAD")
+    commit_(root, {SQ: "def test_squashed():\n    assert checkout_total() == 6\n"}, msg="sq")
+    squash = _g(root, "rev-parse", "HEAD")
+    d = root / "recs"
+    for i, (label, created) in enumerate([(NEW1, T1), (SQ, T2), (GONE, T3)], start=1):
+        ch = _put(d, hunk("src/checkout.py", f"checkout total {i}"), [ent("src/checkout.py")])
+        write(
+            d,
+            f"{i}.json",
+            r(str(i), [attempt(1, A)], [entry(label, (1, F))], change=ch, key={"pr": i},
+              commit=head, created=created),
+        )  # fmt: skip
+    cfg = config_mod.load(root / "doodlebug.toml")
+    return git.open_repo(root), cfg, d, {"head": head, "merge": merge, "squash": squash}
+
+
+def test_a_merged_overlay_ranks_a_test_the_commit_lacks(mworld):
+    repo, cfg, d, h = mworld
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    c1, c2, c3 = (_row(rep, i) for i in (1, 2, 3))
+    assert c1["overlay"] == {"basis": "merged", "commit": h["merge"], "tests": 2}
+    assert c1["overlay_note"] is None and c1["scored"] is True
+    assert c1["labels"][0]["unrankable"] is None and c1["tree_from"] == "commit"
+    assert c2["overlay"] == {"basis": "merged", "commit": h["squash"], "tests": 1}
+    assert c3["overlay"] is None and c3["overlay_note"] == "no merge commit found"
+    assert c3["labels"][0]["unrankable"] == "absent at tree" and c3["scored"] is False
+    assert c3["not_scored"] == "every failing test unrankable: absent at tree"
+    assert rep["counts"]["bases"] == {"merged": 2, "commit": 1, "base": 0}
+    assert rep["counts"]["scored"] == 2 and rep["counts"]["unrankable"] == {"absent at tree": 1}
+    assert rep["run"]["target"] == "main" and rep["run"]["until"] is None
+    rows = {t["suite"]: t for t in rep["trees"]}
+    assert len(rows) == 3 and all(t["tree"] for t in rows.values())
+    m = rows[f"{h['head']}+{h['merge']}"]
+    assert m["overlay"]["tests"] == 2 and m["tests_in_scope"] == 4  # 2 in the tree + 2 added
+    assert set(rep["run"]["index_seconds"]) == set(rows)
+
+
+def test_overlay_notes_when_there_is_no_overlay(mworld, monkeypatch):
+    repo, cfg, d, h = mworld
+    no_target = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    assert _row(no_target, 1)["overlay_note"] == "no target"
+    assert no_target["counts"]["bases"] == {"merged": 0, "commit": 3, "base": 0}
+    gone = measure.measure(repo, cfg, keyword_only=True, directory=d, target="nosuch")
+    assert _row(gone, 1)["overlay_note"] == "target ref not found"
+    monkeypatch.setattr(git, "is_shallow", lambda repo: True)
+    sh = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    assert _row(sh, 1)["overlay_note"] == "history is shallow"
+    monkeypatch.undo()
+
+    def boom(*a, **k):
+        raise GitError("git log timed out")
+
+    monkeypatch.setattr(git, "first_add", boom)
+    bad = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    assert _row(bad, 1)["overlay_note"] == "overlay failed: git log timed out"
+    assert bad["counts"]["scored"] == 0 and bad["counts"]["cases"] == 3
+
+
+def test_an_incomplete_overlay_says_so_and_keeps_the_reason(mworld):
+    repo, cfg, d, h = mworld
+    ch = _put(d, hunk("src/checkout.py", "checkout total 9"), [ent("src/checkout.py")])
+    # NEW1 is added by the merge; GONE never is: the key's M is the merge, GONE stays absent
+    write(
+        d, "9.json",
+        r("9", [attempt(1, A)], [entry(NEW1, (1, F)), entry(GONE, (1, F))], change=ch,
+          key={"pr": 9}, commit=h["head"], created=T3),
+    )  # fmt: skip
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    c = _row(rep, 9)
+    assert c["overlay"]["commit"] == h["merge"]
+    assert c["overlay_note"] == "overlay incomplete: 1 failing test(s) still absent"
+    by = {lb["id"]: lb["unrankable"] for lb in c["labels"]}
+    assert by == {NEW1: None, GONE: "absent at tree"} and c["scored"] is True
+
+
+def test_two_keys_on_one_tree_with_different_overlays_are_two_suites(mworld):
+    repo, cfg, d, h = mworld
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    tree = _row(rep, 1)["tree"]
+    rows = [t for t in rep["trees"] if t["tree"] == tree]
+    assert len(rows) == 3 and len({t["suite"] for t in rows}) == 3
+    assert len(rep["run"]["index_seconds"]) == 3
+
+
+def test_an_overlay_page_shows_the_basis(mworld):
+    repo, cfg, d, h = mworld
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    page = measure_html.render_html(rep, project="p", generated="now")
+    assert f"merged: + {h['merge'][:10]}, 2 tests added" in page
+    assert "no merge commit found" in page and "ranking suite, cases by basis" in page
+    assert "merged: 2, commit: 1, base: 0" in page and "<dt>Ranking suite</dt>" in page
+    # a 0.5.0 report (no overlay fields) still renders
+    for c in rep["cases"]:
+        c.pop("overlay"), c.pop("overlay_note")
+    rep["counts"].pop("bases")
+    measure_html.render_html(rep, project="p", generated="now")
+
+
+def test_the_digest_pins_cases_and_labels_and_until_restores_it(world):
+    repo, cfg, d, head = world
+    base = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    assert (
+        base["cases_digest"]
+        == hashlib.sha256(("\n".join(base["case_ids"]) + "\n").encode()).hexdigest()
+    )
+    assert base["case_ids"] == sorted(base["case_ids"]) and len(base["case_ids"]) == 3
+    ch = _put(d, hunk("src/checkout.py", "checkout total 7"), [ent("src/checkout.py")])
+    late = "2026-02-01T00:00:00Z"
+    write(d, "n.json", r("n", [attempt(1, A)], [entry(LAB, (1, F))], change=ch,
+                         key={"pr": 40}, commit=head, created=late))  # fmt: skip
+    more = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    assert more["cases_digest"] != base["cases_digest"] and len(more["case_ids"]) == 4
+    cut = measure.measure(repo, cfg, keyword_only=True, directory=d, until="2026-01-31T23:59:59Z")
+    assert cut["cases_digest"] == base["cases_digest"]
+    assert cut["run"]["until"] == "2026-01-31T23:59:59Z"
+    # a record that adds a label to an existing case changes it, and `until` restores it
+    write(d, "l.json", r("l", [attempt(1, A)], [entry("tests/e2e/test_login.py", (1, F))],
+                         change=ch, key={"pr": 40}, commit=head, created=late))  # fmt: skip
+    labelled = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    assert labelled["cases_digest"] not in (base["cases_digest"], more["cases_digest"])
+    assert (
+        measure.measure(repo, cfg, keyword_only=True, directory=d, until="2026-01-31T23:59:59Z")[
+            "cases_digest"
+        ]
+        == base["cases_digest"]
+    )
+
+
+def test_an_empty_selection_has_the_digest_of_a_newline(world):
+    repo, cfg, d, _ = world
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, until="2025-01-01T00:00:00Z")
+    assert rep["case_ids"] == [] and rep["counts"]["cases"] == 0
+    assert rep["cases_digest"] == hashlib.sha256(b"\n").hexdigest()
+    assert rep["verdict"]["verdict"] == "small"
+
+
+def test_until_forms_and_errors(world, capsys):
+    assert measure.parse_until("2026-01-02") == "2026-01-02T23:59:59Z"
+    assert measure.parse_until("2026-01-02T03:04:05Z") == "2026-01-02T03:04:05Z"
+    for bad in ("2026-1-2", "2026-13-01", "yesterday", "2026-01-02T03:04:05", ""):
+        with pytest.raises(UsageError, match="YYYY-MM-DD"):
+            measure.parse_until(bad)
+    repo, cfg, d, _ = world
+    with pytest.raises(UsageError):
+        measure.measure(repo, cfg, directory=d, until="2026-01-02")  # not normalised
+    assert cli.main(["measure", "--repo", str(repo.root), "--until", "soon"]) == 2
+    assert "YYYY-MM-DDTHH:MM:SSZ" in capsys.readouterr().err
+
+
+def test_the_command_passes_the_target_and_until(world, monkeypatch, capsys):
+    repo, cfg, d, _ = world
+    seen = {}
+
+    def fake(rp, c, **kw):
+        seen.update(kw)
+        return {"schema": "x"}
+
+    monkeypatch.setattr(measure, "measure", fake)
+    cli.main(["measure", "--repo", str(repo.root), "--until", "2026-01-02"])
+    assert seen["until"] == "2026-01-02T23:59:59Z"
+    assert seen["target"] is None and seen["target_source"] is None
+    capsys.readouterr()
+
+
+def test_the_history_helpers_are_used_only_by_git_and_measure():
+    src = Path(measure.__file__).parent
+    for p in sorted(src.rglob("*.py")):
+        if p.name in ("git.py", "measure.py"):
+            continue
+        tree = ast.parse(p.read_text())
+        for node in ast.walk(tree):
+            name = getattr(node, "attr", None) or getattr(node, "id", None)
+            assert name not in ("first_add", "added_paths"), (p.name, name)
+
+
+def test_every_case_of_a_key_shares_its_overlay(mworld):
+    repo, cfg, d, h = mworld
+    # pr 1's second case (another state) fails only LAB, which is in its tree
+    ch = _put(d, hunk("src/checkout.py", "checkout total 11"), [ent("src/checkout.py")])
+    ch = replace(ch, fingerprint=B)
+    write(
+        d, "11.json",
+        r("11", [attempt(1, B)], [entry(LAB, (1, F))], change=ch, key={"pr": 1},
+          commit=h["head"], created=T2),
+    )  # fmt: skip
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, target="main")
+    rows = [c for c in rep["cases"] if c["key"]["pr"] == 1]
+    assert len(rows) == 2
+    assert all(c["overlay"] == {"basis": "merged", "commit": h["merge"], "tests": 2} for c in rows)
+    assert all(c["overlay_note"] is None for c in rows)
+    assert rep["counts"]["bases"] == {"merged": 3, "commit": 1, "base": 0}
+    suite = {t["suite"]: t for t in rep["trees"]}[f"{h['head']}+{h['merge']}"]
+    assert suite["cases"] == 2 and suite["tests_in_scope"] == 4  # the second case sees M's tests
+
+
+# --- the trained ranker (flight 4, leg 2) --------------------------------------------------------
+from doodlebug import models, semantic  # noqa: E402
+from tests.conftest import TINY_REPO, TINY_REV  # noqa: E402
+from tests.conftest import git as git_  # noqa: E402
+
+
+@pytest.fixture
+def trained_world(semrepo):
+    """The tiny-model repository with three recorded cases, and the tiny model saved as a
+    trained model: (repo, config, records dir, (repo name, revision), meta)."""
+    root = semrepo
+    head = git_(root, "rev-parse", "HEAD").strip()
+    d = root / "recs"
+    labels = ["tests/e2e/test_cart.py", "tests/e2e/test_login.py", "tests/e2e/sub/test_search.py"]
+    for i, (lab, created) in enumerate(zip(labels, (T1, T2, T3), strict=True), start=1):
+        ch = _put(d, hunk("src/app/cart.py", f"checkout cart {i}"), [ent("src/app/cart.py")])
+        write(
+            d,
+            f"{i}.json",
+            r(str(i), [attempt(1, A)], [entry(lab, (1, F))], change=ch, key={"pr": i},
+              commit=head, created=created),
+        )  # fmt: skip
+    repo = git.open_repo(root)
+    cfg = config_mod.load(root / "doodlebug.toml")
+    project = models.project_id(repo)
+    rev = models.save(
+        project, "compare", semantic.snapshot_dir(TINY_REPO, TINY_REV), {"examples": {"all": 3}}
+    )
+    return repo, cfg, d, (f"local/{project}", rev), {"examples": {"all": 3}}
+
+
+def test_a_trained_run_equals_stock_with_identical_weights(trained_world):
+    repo, cfg, d, model, meta = trained_world
+    rep = measure.measure(repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta)
+    assert set(rep["rankers"]) == {"stock", "keyword", "trained"}
+    assert rep["fused_share"] == 1.0 and rep["fused_share_trained"] == 1.0
+    assert rep["counts"]["trained_calls"] == rep["counts"]["stock_calls"] == 6
+    assert rep["counts"]["excluded_from_trained"] == {} and rep["counts"]["scored"] == 3
+    assert rep["run"]["model"] == {"repo": model[0], "revision": model[1], "meta": meta}
+    for c in rep["cases"]:
+        assert c["excluded_from_trained"] is None
+        for kind in ("diff", "paths"):
+            if f"trained/{kind}" in c["runs"]:
+                assert c["runs"][f"trained/{kind}"]["mode"] == "fused"
+        for lb in c["labels"]:
+            assert lb["ranks"]["trained"] == lb["ranks"]["stock"]
+    t = rep["trees"][0]["trained"]
+    assert t["vectors"] == "complete" and t["with_vectors"] > 0 and t["blobs_embedded"] > 0
+    assert set(t) >= {"without_vectors", "index_seconds", "notes"} and "error" not in t
+    assert rep["trees"][0]["blobs_embedded"] > 0  # the stock suite was embedded under its own key
+    p = rep["paired"]["trained_minus_stock"]["all"]
+    assert p["pairs"] == 3 and all(v == 0 for v in p["recall"].values())
+    assert (
+        rep["rankers"]["trained"]["primary"]["all"]["summary"]
+        == (rep["rankers"]["stock"]["primary"]["all"]["summary"])
+    )
+    page = measure_html.render_html(rep, project="p", generated="2026-01-01")
+    assert "Trained minus stock" in page and "trained excluded" in page
+    assert "same search with this project" in page and model[1][:8] in page
+
+
+def test_a_report_without_a_model_has_no_trained_parts(world):
+    repo, cfg, d, _ = world
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    assert "trained_minus_stock" not in rep["paired"] and rep["run"]["model"] is None
+    assert "excluded_from_trained" not in rep["counts"] and "fused_share_trained" not in rep
+    assert "trained" not in rep["trees"][0]
+    assert all("excluded_from_trained" not in c for c in rep["cases"])
+
+
+def test_a_model_with_keyword_only_is_a_usage_error(world):
+    repo, cfg, d, _ = world
+    with pytest.raises(UsageError, match="--keyword-only"):
+        measure.measure(repo, cfg, keyword_only=True, directory=d, trained=("local/x", "y"))
+
+
+def test_a_trained_model_gone_missing_is_excluded_never_scored(trained_world):
+    repo, cfg, d, model, meta = trained_world
+    (cache_dir_models(model) / "model.safetensors").unlink()
+    rep = measure.measure(repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta)
+    assert rep["counts"]["excluded_from_trained"] == {"keyword mode (no vectors)": 6}
+    assert rep["rankers"]["trained"]["primary"]["all"]["summary"]["cases"] == 0
+    assert rep["fused_share_trained"] == 0.0
+    assert rep["trees"][0]["trained"]["vectors"] == "none"
+    assert _row(rep, 1)["excluded_from_trained"]["diff"]["reason"].startswith("keyword mode")
+    page = measure_html.render_html(rep, project="p", generated="2026-01-01")
+    assert "excluded from trained, by reason" in page
+
+
+def cache_dir_models(model):
+    from doodlebug.cache import models_dir
+
+    return models_dir() / model[0].removeprefix("local/") / model[1]
+
+
+def test_a_trained_index_error_excludes_that_suites_trained_searches(trained_world, monkeypatch):
+    repo, cfg, d, model, meta = trained_world
+    real = engine.index
+
+    def index(**kw):
+        if kw["config"].model_source == "local":
+            from doodlebug.errors import DoodlebugError
+
+            raise DoodlebugError("no index for you")
+        return real(**kw)
+
+    monkeypatch.setattr(engine, "index", index)
+    rep = measure.measure(repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta)
+    assert rep["trees"][0]["trained"] == {"error": "no index for you"}
+    assert rep["counts"]["excluded_from_trained"] == {"error": 6}
+    assert rep["counts"]["scored"] == 3  # the stock and keyword rows are unaffected
+
+
+def test_the_command_passes_the_resolved_model(trained_world, monkeypatch, capsys):
+    repo, cfg, d, model, meta = trained_world
+    seen = {}
+
+    def fake(repo_, cfg_, **kw):
+        seen.update(kw)
+        raise UsageError("stop here")
+
+    monkeypatch.setattr(measure, "measure", fake)
+    code = cli.main(["measure", "--repo", str(repo.root), "--model", model[1][:10]])
+    assert code == 2 and seen["trained"] == model
+    assert seen["trained_meta"]["revision"] == model[1]
+    assert cli.main(["measure", "--repo", str(repo.root), "--model", "0" * 12]) == 2
+    assert "unknown" in capsys.readouterr().err
+
+
+# --- the shared pieces train uses (flight 4, leg 3) ----------------------------------------------
+def test_suites_returns_each_cases_suite_and_a_tree_error(mworld):
+    repo, cfg, d, h = mworld
+    cs = measure.cases(repo, d)
+    taken, _ = measure.capped(cs.cases, measure.MAX_CASES)
+    ids = {}
+
+    def ids_of(tree):
+        if tree not in ids:
+            ids[tree] = measure.test_ids_at(repo, cfg, tree, "all")
+        return ids[tree]
+
+    su, notes = measure.suites(repo, cfg, taken, target="main", scope="all", ids_of=ids_of)
+    assert notes == [] and set(su) == {(c.key_text, c.state) for c in taken}
+    by_pr = {json.loads(k[0])["pr"]: v for k, v in su.items()}
+    assert by_pr[1].overlay.commit == h["merge"] and NEW1 in by_pr[1].all_ids
+    assert NEW1 in by_pr[1].in_scope and by_pr[1].name == f"{by_pr[1].tree}+{h['merge']}"
+    assert by_pr[3].overlay is None and by_pr[3].overlay_note == "no merge commit found"
+    assert by_pr[3].name == by_pr[3].tree and NEW1 not in by_pr[3].all_ids
+
+    def broken(tree):
+        raise GitError("no tree for you")
+
+    bad, _ = measure.suites(repo, cfg, taken, target="main", scope="all", ids_of=broken)
+    assert all(v.error == "no tree for you" and not v.all_ids for v in bad.values())
+
+
+def test_capped_is_the_public_cap(world):
+    repo, cfg, d, _ = world
+    cs = measure.cases(repo, d)
+    taken, notes = measure.capped(cs.cases, 1)
+    assert len(taken) == 1 and notes and "--max-cases 1" in notes[0]
+
+
+def test_the_document_text_is_shaped_in_one_place(tiny):
+    from doodlebug import keyword, semantic
+    from tests.conftest import TINY_REPO, TINY_REV
+
+    tok = semantic.load(TINY_REPO, TINY_REV).tok
+    data = b"def test_x():\n    pass\n"
+    got = semantic.document_chunks("tests/a b.py", data, tok)
+    assert got == semantic.chunk("tests/a b.py", keyword.normalize(data) or "", tok)
+    assert keyword.json_text("a\udcffb") == "a\\udcffb"
+
+
+# --- scoring one side (flight 4, leg 4) ----------------------------------------------------------
+def test_eval_side_counts_only_eval_cases_and_the_default_is_unchanged(world):
+    repo, cfg, d, _ = world
+    full = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    ev = measure.measure(repo, cfg, keyword_only=True, directory=d, score_side="eval")
+    assert full["run"]["score_side"] == "all" and ev["run"]["score_side"] == "eval"
+    eval_keys = {k["key_text"] for k in ev["split"]["eval"]["keys"]}
+    assert eval_keys and ev["split"] == full["split"]
+    assert ev["case_ids"] == full["case_ids"] and ev["cases_digest"] == full["cases_digest"]
+    assert ev["eval_case_ids"] == full["eval_case_ids"]
+    assert ev["counts"]["scored_eval"] == ev["split"]["eval"]["cases"] == len(ev["eval_case_ids"])
+    assert ev["counts"]["scored"] == full["counts"]["scored"] == 3
+    assert ev["verdict"] == full["verdict"]
+    assert {c["side"] for c in ev["cases"]} == {"train", "eval"}
+    assert [c["side"] for c in ev["cases"]] == [c["side"] for c in full["cases"]]
+    n_eval = ev["counts"]["scored_eval"]
+    assert ev["rankers"]["keyword"]["primary"]["all"]["summary"]["cases"] == n_eval
+    assert full["rankers"]["keyword"]["primary"]["all"]["summary"]["cases"] == 3
+    assert n_eval < 3 and ev["coverage"]["all"]["cases"] == n_eval
+
+
+def test_eval_side_paired_differences_use_only_eval_pairs(trained_world):
+    repo, cfg, d, model, meta = trained_world
+    full = measure.measure(repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta)
+    ev = measure.measure(
+        repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta, score_side="eval"
+    )
+    n = ev["counts"]["scored_eval"]
+    assert full["paired"]["trained_minus_stock"]["all"]["pairs"] == 3
+    assert ev["paired"]["trained_minus_stock"]["all"]["pairs"] == n < 3
+    assert ev["paired"]["stock_minus_keyword"]["all"]["pairs"] == n
+    page = measure_html.render_html(ev, project="p", generated="2026-01-01")
+    assert "Scored on the eval side:" in page and "listed but not counted" in page
+
+
+def test_an_empty_eval_side_notes_it_and_does_not_crash(world, monkeypatch):
+    repo, cfg, d, _ = world
+    real = measure.split
+    monkeypatch.setattr(
+        measure,
+        "split",
+        lambda cs: {
+            **real(cs),
+            "eval": {"cases": 0, "keys": [], "labels": 0, "first": None, "last": None},
+        },
+    )
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d, score_side="eval")
+    assert "no eval-side case was scored" in rep["notes"]
+    assert rep["rankers"]["keyword"]["primary"]["all"]["summary"]["cases"] == 0
+    assert rep["eval_case_ids"] == []
+    measure_html.render_html(rep, project="p", generated="2026-01-01")
+
+
+def test_a_bad_score_side_is_a_usage_error(world):
+    repo, cfg, d, _ = world
+    with pytest.raises(UsageError, match="score_side"):
+        measure.measure(repo, cfg, directory=d, score_side="train")
+
+
+def test_an_older_report_without_side_fields_still_renders(world):
+    repo, cfg, d, _ = world
+    rep = measure.measure(repo, cfg, keyword_only=True, directory=d)
+    rep["run"].pop("score_side")
+    for c in rep["cases"]:
+        c.pop("side")
+    page = measure_html.render_html(rep, project="p", generated="2026-01-01")
+    assert "Scored over every case." in page
+
+
+@pytest.mark.parametrize(
+    ("meta_sides", "expected"),
+    [(["compare"], "eval"), (["shipped", "compare"], "eval"), (["shipped"], None)],
+)
+def test_the_command_scores_the_eval_side_for_a_compare_model(
+    trained_world, monkeypatch, meta_sides, expected
+):
+    repo, cfg, d, model, meta = trained_world
+    seen = {}
+
+    def fake(repo_, cfg_, **kw):
+        seen.update(kw)
+        raise UsageError("stop here")
+
+    def resolve(repo_, rev):
+        return model[0], model[1], {"side": meta_sides[0], "sides": meta_sides}
+
+    monkeypatch.setattr(measure, "measure", fake)
+    monkeypatch.setattr(cli.models, "resolve", resolve)
+    assert cli.main(["measure", "--repo", str(repo.root), "--model", model[1][:10]]) == 2
+    assert seen.get("score_side") == expected

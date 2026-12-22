@@ -1,0 +1,88 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.5.0",
+  "key": {
+    "branch": "flight/04-train-and-compare"
+  },
+  "run": {
+    "id": "20261222t052929z-4dcae980",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "tests/test_results.py",
+      "-x",
+      "-m",
+      "not slow",
+      "-k",
+      "first_add or added_paths or collect_until"
+    ]
+  },
+  "commit": "50eef1b1b997de7334fec8cb31cea9756bc712f9",
+  "tree": "0378367e9e2ccf957faa5b66f95ba7890e85b0d0",
+  "target": "main",
+  "target_source": "config",
+  "base": "50eef1b1b997de7334fec8cb31cea9756bc712f9",
+  "created": "2026-12-22T05:29:29Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 4,
+        "passed": 4,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "701350f004ec952ec283bca81bb55fddc91804e50a5e1fc679498b8eae958ce4",
+        "ids": [
+          "tests/test_results.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_results.py"
+        ]
+      },
+      "fingerprint": "56536e62176847b23cd53847014ee5018f87260a",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "56536e62176847b23cd53847014ee5018f87260a",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/cli.py",
+      "src/doodlebug/engine.py",
+      "src/doodlebug/git.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/measure_html.py",
+      "src/doodlebug/pipeline/prepare.py",
+      "src/doodlebug/results.py",
+      "tests/test_results.py",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/flight.md",
+      "missions/02-learn-from-test-runs/flights/04-train-and-compare/legs/01-ranking-suite.md"
+    ],
+    "total": 11,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

@@ -2591,14 +2591,22 @@ class Collected:
 
 
 def collect(
-    directory: Path | str, *, max_files: int = MAX_FILES, max_bytes: int = MAX_READ
+    directory: Path | str,
+    *,
+    max_files: int = MAX_FILES,
+    max_bytes: int = MAX_READ,
+    until: str | None = None,
 ) -> Collected:
     """Read ``directory`` as status does (same order and bounds), feed every record to one
-    ``_Facts`` and keep a small fact per record. Never raises on a file's content."""
+    ``_Facts`` and keep a small fact per record. Never raises on a file's content. With ``until``
+    (``YYYY-MM-DDTHH:MM:SSZ``), a record created later is read (it counts against the bounds) but
+    skipped, so flakes and usability are as of ``until``."""
     scan = _Scan()
     facts = _Facts()
     kept: list[RecordFacts] = []
     for name, rec in _read_records(directory, scan, max_files, max_bytes):
+        if until is not None and rec.created > until:
+            continue
         start = len(facts.failing)
         facts.add(rec, name)
         v2 = rec.version >= 2

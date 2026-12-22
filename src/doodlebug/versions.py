@@ -4,6 +4,7 @@ entries are never read (modules read these at call time, never at import)."""
 SCHEMA = "doodlebug.query/1"
 INDEX_SCHEMA = "doodlebug.index/1"
 MEASURE_SCHEMA = "doodlebug.measure/1"
+TRAIN_SCHEMA = "doodlebug.train/1"
 STATUS_SCHEMA = "doodlebug.status/1"
 RECORD_SCHEMA = "doodlebug.record/2"
 RECORD_MAJORS = (1, 2)  # the record versions the reader accepts

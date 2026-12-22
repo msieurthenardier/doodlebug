@@ -13,9 +13,11 @@ rod, and the result says where to dig first.
 
 ## Status
 
-Version 0.5.0. Search, index and results records (`dbug begin`, `dbug record`, `doodlebug.record/2`,
+Version 0.6.0. Search, index and results records (`dbug begin`, `dbug record`, `doodlebug.record/2`,
 verified flakes in `dbug status`), the MCP server (`dbug mcp`) and the one-command tool install
-are in place, and `dbug measure` scores the search on a project's own recorded failures. A report
+are in place, and `dbug measure` scores the search on a project's own recorded failures. `dbug train`
+fine-tunes the model on those records and scores the comparison on the held-out eval side only
+(trained models are not used by searches yet). A report
 says when its sample is too small to support a claim; this README claims nothing about accuracy
 beyond what such a report shows. The
 current design is in [docs/interface.md](docs/interface.md), and
@@ -42,10 +44,10 @@ The one-command install is a uv tool, with semantic ranking on CPU torch and the
 
 ```bash
 uv tool install --torch-backend cpu \
-  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.5.0"
+  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.6.0"
 ```
 
-Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.5.0` in place of the https URL.
+Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.6.0` in place of the https URL.
 
 Each extra adds one thing. `semantic` adds semantic ranking (torch, transformers, numpy and
 friends); without it every query answers on keywords. `mcp` adds the MCP server for coding agents
@@ -129,6 +131,7 @@ dbug record JUNIT... --state FILE           # ... mapped at the state `dbug begi
 dbug measure [--all] [--keyword-only] [--max-cases N]  # score the search on the records' failures (JSON; read-only)
 dbug measure --keyword-only                 # no model: only the keyword row (cheapest)
 dbug measure --html ../measure.html         # also write one page; a path inside the repository must be gitignored
+dbug train [--all] [--until TIME] [--device auto|cuda|cpu] [--html FILE]  # train the comparison and shipped models on the records and score the comparison (foreground; writes the per-user cache only)
 dbug tag RECORD TEST --as flaky --reason "retry passed"   # triage an entry in a record (see below)
 dbug model fetch                            # download the pinned model (needs the network)
 dbug index [--all] [--rev TREE-ISH]         # prewarm keyword entries and vectors (no time limit)

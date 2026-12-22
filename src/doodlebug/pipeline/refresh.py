@@ -20,7 +20,6 @@ from doodlebug.errors import GitError, NotAvailableOffline
 from doodlebug.git import Repo
 from doodlebug.pipeline.notes import Note, note
 from doodlebug.pipeline.state import Refreshed
-from doodlebug.pipeline.text import _json_text
 
 STORE_BATCH = 2000  # blobs per short cache transaction
 SEED_SECONDS_PER_CHUNK = 0.2  # the refresh budget's first estimate, until a blob has been timed
@@ -95,7 +94,7 @@ def _read_chunks(
     if data is None:
         return None
     t0 = clock()
-    return t0, semantic.chunk(_json_text(m.path), keyword.normalize(data) or "", model.tok)
+    return t0, semantic.document_chunks(m.path, data, model.tok)
 
 
 def _encode_store(cache: Cache, key: int, m: Member, model: semantic.Model, chunks: list) -> int:

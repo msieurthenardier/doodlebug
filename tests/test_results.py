@@ -2228,3 +2228,88 @@ def test_a_path_that_fails_path_ok_is_not_refused_on_read():
     # privacy is enforced when a trace is written; a tightened deny list must not orphan records
     rec = _traced(paths=(".env", "b.py"))
     assert results.from_json(json.loads(results.dumps(rec))).trace.paths == (".env", "b.py")
+
+
+# --- the history helpers and `until` (Mission 02, Flight 4, Leg 1) ----------------------------
+def _history_repo(tmp_path):
+    """main: a root commit, then a true merge of a side branch (adding two files), then a
+    squash-style commit; the side branch's own commit is not on main's first-parent chain."""
+    r = tmp_path / "hist"
+    r.mkdir()
+    git_(r, "init", "-q", "-b", "main")
+    commit_(r, {"a.txt": "1"}, msg="root")
+    git_(r, "checkout", "-q", "-b", "side")
+    commit_(r, {"t/side_one.py": "1", "t/side_two.py": "2"}, msg="side")
+    git_(r, "checkout", "-q", "main")
+    commit_(r, {"m.txt": "m"}, msg="main moves on")
+    git_(r, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    commit_(r, {"t/squashed.py": "3", "t/star[1]*.py": "4"}, msg="squash")
+    return r
+
+
+def test_first_add_finds_the_merge_commit_not_the_side_branch(tmp_path):
+    r = _history_repo(tmp_path)
+    repo = git.open_repo(r)
+    merge = git_(r, "rev-parse", "HEAD~1").strip()
+    side = git_(r, "rev-parse", "side").strip()
+    assert git.first_add(repo, "main", ["t/side_two.py", "t/side_one.py"]) == merge != side
+    squash = git_(r, "rev-parse", "HEAD").strip()
+    assert git.first_add(repo, "main", ["t/squashed.py"]) == squash
+    # the oldest over several paths, and none for a path never added
+    assert git.first_add(repo, "main", ["t/squashed.py", "t/side_one.py"]) == merge
+    assert git.first_add(repo, "main", ["nope.py"]) is None
+    assert git.first_add(repo, "main", []) is None
+    assert git.first_add(repo, "main", ["t/star[1]*.py"]) == squash  # literal, not a pattern
+    assert git.first_add(repo, "main", ["t/star*.py"]) is None
+    for bad in ("-x", "a\nb", ""):
+        with pytest.raises(GitError):
+            git.first_add(repo, bad, ["a.txt"])
+
+
+def test_first_add_sees_an_add_through_a_rename_setting(tmp_path):
+    r = tmp_path / "ren"
+    r.mkdir()
+    git_(r, "init", "-q", "-b", "main")
+    git_(r, "config", "diff.renames", "true")
+    commit_(r, {"old.py": "line\n" * 20}, msg="root")
+    git_(r, "mv", "old.py", "new.py")
+    git_(r, "commit", "-q", "-m", "rename")
+    renamed = git_(r, "rev-parse", "HEAD").strip()
+    repo = git.open_repo(r)
+    assert git.first_add(repo, "main", ["new.py"]) == renamed
+    assert git.added_paths(repo, renamed) == ["new.py"]
+
+
+def test_added_paths_of_a_merge_a_normal_commit_and_a_root(tmp_path):
+    r = _history_repo(tmp_path)
+    repo = git.open_repo(r)
+    merge = git_(r, "rev-parse", "HEAD~1").strip()
+    assert sorted(git.added_paths(repo, merge)) == ["t/side_one.py", "t/side_two.py"]
+    assert sorted(git.added_paths(repo, "HEAD")) == ["t/squashed.py", "t/star[1]*.py"]
+    root = git_(r, "rev-list", "--max-parents=0", "HEAD").strip()
+    assert git.added_paths(repo, root) == ["a.txt"]
+    with pytest.raises(GitError):
+        git.added_paths(repo, "-x")
+
+
+def test_collect_until_skips_later_records_before_the_flake_check(tmp_path):
+    from tests.test_summary import A, F, P, attempt, entry, rec, write
+
+    d = tmp_path / "res"
+    early = replace(
+        rec("1", [attempt(1, A, ["k"])], [entry("k", (1, F))]), created="2026-01-01T00:00:00Z"
+    )
+    later = replace(
+        rec("2", [attempt(1, A, ["k"])], [entry("k", (1, P))]), created="2026-01-03T00:00:00Z"
+    )
+    write(d, "a.json", early)
+    write(d, "b.json", later)
+    # a pass on the same state later: k is a verified flake and not usable
+    full = results.collect(d)
+    assert len(full.records) == 2 and ("k", A) in full.flakes
+    cut = results.collect(d, until="2026-01-02T00:00:00Z")
+    assert len(cut.records) == 1 and not cut.flakes
+    assert results.usable(cut.failing[0].id, cut.failing[0].tag, cut.failing[0].states, cut.flakes)
+    # skipped records still count against the read bounds
+    small = results.collect(d, max_files=1, until="2026-01-02T00:00:00Z")
+    assert small.partial is True

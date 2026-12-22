@@ -23,6 +23,7 @@ from doodlebug.errors import GitError, NotAvailableOffline, UsageError
 MIN_GIT = (2, 43)  # where GIT_NO_LAZY_FETCH is honoured
 MODE_SYMLINK = "120000"
 MODE_GITLINK = "160000"
+HISTORY_TIMEOUT = 60.0  # seconds for a history read (``first_add``, ``added_paths``)
 
 _BASE = [
     "git",
@@ -277,6 +278,68 @@ def is_ancestor(repo: Repo, a: str, b: str) -> bool:
     return _run_status(repo.root, "merge-base", "--is-ancestor", a, b, ok=(0, 1))[1] == 0
 
 
+def first_add(
+    repo: Repo, ref: str, paths: Iterable[str], *, timeout: float = HISTORY_TIMEOUT
+) -> str | None:
+    """The full id of the oldest commit on ``ref``'s first-parent chain that adds any of
+    ``paths`` (a merge commit counts for what it brings in), or None. One read-only call."""
+    if not isinstance(ref, str) or not ref or ref.startswith("-") or "\n" in ref or "\0" in ref:
+        raise GitError(f"bad revision: {ref!r}")
+    specs = [f":(literal){p}" for p in paths]
+    if not specs:
+        return None
+    out = _text(
+        run(
+            repo.root,
+            "log",
+            "--no-renames",
+            "--diff-filter=A",
+            "--first-parent",
+            "--format=%H",
+            "--end-of-options",
+            ref,
+            "--",
+            *specs,
+            timeout=timeout,
+        )
+    )
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    return lines[-1].strip() if lines else None
+
+
+def added_paths(repo: Repo, commit: str, *, timeout: float = HISTORY_TIMEOUT) -> list[str]:
+    """The paths ``commit`` adds against its first parent (a root commit: against the empty
+    tree)."""
+    if not isinstance(commit, str) or not commit or commit.startswith("-") or "\n" in commit:
+        raise GitError(f"bad revision: {commit!r}")
+    parent = _text(
+        run(
+            repo.root,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            f"{commit}^1",
+            ok=(0, 1),
+            timeout=timeout,
+        )
+    ).strip()
+    base = parent or empty_tree(repo)
+    out = run(
+        repo.root,
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--diff-filter=A",
+        "--name-only",
+        "-z",
+        base,
+        commit,
+        timeout=timeout,
+    )
+    return [_text(x) for x in out.split(b"\0") if x]
+
+
 def is_ignored(repo: Repo, path: str) -> bool:
     """Whether ``path`` (relative to the working tree's root) is ignored by a ``.gitignore``
     rule. Asked of a path that need not exist yet; no ``--no-index``."""
@@ -286,6 +349,13 @@ def is_ignored(repo: Repo, path: str) -> bool:
 
 def is_shallow(repo: Repo) -> bool:
     return run(repo.root, "rev-parse", "--is-shallow-repository").strip() == b"true"
+
+
+def root_commits(repo: Repo) -> list[str]:
+    """The ids of the parentless commits reachable from HEAD, sorted (a shallow clone's boundary
+    commits look like roots: the caller checks ``is_shallow``). Raises on an unborn HEAD."""
+    out = _text(run(repo.root, "rev-list", "--max-parents=0", "HEAD")).split()
+    return sorted(out)
 
 
 def git_dir(repo: Repo) -> Path:

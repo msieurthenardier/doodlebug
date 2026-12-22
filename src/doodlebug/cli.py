@@ -1,5 +1,5 @@
 """The ``doodlebug`` command line: ``query``, ``index``, ``status``, ``record``, ``tag``, ``init``,
-``mcp``, ``begin`` and ``model fetch``.
+``mcp``, ``begin``, ``measure``, ``train`` and ``model fetch``.
 
 Every command prints one JSON object on stdout and nothing on stderr when it succeeds (the model
 libraries' warnings, logging and progress bars are silenced for the CLI's own process). An error is
@@ -27,11 +27,13 @@ from doodlebug import (
     mapping,
     measure,
     measure_html,
+    models,
     report,
     results,
     runstate,
     scaffold,
     semantic,
+    train,
 )
 from doodlebug import config as config_mod
 from doodlebug.errors import DoodlebugError, UsageError
@@ -246,12 +248,58 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"most cases to rank, by whole keys, newest first (default {measure.MAX_CASES})",
     )
     ms.add_argument(
+        "--until",
+        metavar="TIME",
+        help="rank only records created at or before TIME (UTC): YYYY-MM-DD or "
+        "YYYY-MM-DDTHH:MM:SSZ",
+    )
+    ms.add_argument(
+        "--model",
+        metavar="REV",
+        help="also rank with this trained model (a revision or a prefix of 8 or more "
+        "characters) as a third ranker, `trained`",
+    )
+    ms.add_argument(
         "--html",
         metavar="FILE",
         help="also write the report as one self-contained page (not inside the repository "
         "unless a .gitignore rule covers the path)",
     )
     _common(ms, rev=False)
+
+    tr = sub.add_parser(
+        "train",
+        help="train a model on the results records and compare it with stock (writes the cache)",
+        description=(
+            "Build training examples from the results records, train a comparison model on the "
+            "older records and score it against the stock and keyword searches on the newer, "
+            "train the model that ships on every record when there are at least 20 examples, and "
+            "print the doodlebug.train/1 report. Needs a doodlebug.toml and the semantic extra. "
+            "It writes models and vectors into the per-user cache, never into the repository, "
+            "and runs in the foreground (minutes on a GPU, much longer on a CPU)."
+        ),
+    )
+    tr.add_argument(
+        "--all", action="store_true", help="rank every test, not only the expensive ones"
+    )
+    tr.add_argument(
+        "--until",
+        metavar="TIME",
+        help="use only records created at or before TIME (UTC): YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ",
+    )
+    tr.add_argument(
+        "--device",
+        choices=train.DEVICES,
+        default="auto",
+        help="train on this device (default auto: CUDA when torch has it, else the CPU)",
+    )
+    tr.add_argument(
+        "--html",
+        metavar="FILE",
+        help="also write the comparison as one self-contained page (not inside the repository "
+        "unless a .gitignore rule covers the path)",
+    )
+    _common(tr, rev=False)
 
     n = sub.add_parser(
         "init", help="write an annotated example doodlebug.toml (--print: just show it)"
@@ -521,10 +569,42 @@ def _run(args: argparse.Namespace) -> int:
     elif args.command == "measure":
         repo = git.open_repo(args.repo)
         page = results.check_page_path(repo, args.html) if args.html else None
+        until = measure.parse_until(args.until) if args.until is not None else None
         cfg = config_mod.load(config_mod.locate(repo, args.config))
+        target, target_source, target_note = runstate.resolve_target(repo, cfg, None)
+        model_kw: dict = {}
+        if args.model is not None:
+            if args.keyword_only:
+                raise UsageError("--model needs vectors: it cannot be combined with --keyword-only")
+            m_repo, m_rev, m_meta = models.resolve(repo, args.model)
+            model_kw = {"trained": (m_repo, m_rev), "trained_meta": m_meta}
+            if "compare" in (m_meta.get("sides") or [m_meta.get("side")]):
+                model_kw["score_side"] = "eval"
         report_ = measure.measure(
-            repo, cfg, scope=scope, keyword_only=args.keyword_only, max_cases=args.max_cases
+            repo,
+            cfg,
+            scope=scope,
+            keyword_only=args.keyword_only,
+            max_cases=args.max_cases,
+            target=target,
+            target_source=target_source,
+            target_note=target_note,
+            until=until,
+            **model_kw,
         )
+        if args.model is not None:
+            m_digest = m_meta.get("cases_digest")
+            if model_kw.get("score_side") == "eval":
+                if m_digest and m_digest != report_["cases_digest"]:
+                    report_["notes"].append(
+                        "the records changed since this model was trained; its train side may "
+                        "now be scored"
+                    )
+            elif not m_meta.get("side") and not m_meta.get("sides"):
+                report_["notes"].append(
+                    "this model's meta names no side: every case is scored, trained-on cases "
+                    "included"
+                )
         failure = None
         if page is not None:
             try:
@@ -538,6 +618,38 @@ def _run(args: argparse.Namespace) -> int:
                 failure = UsageError(f"--html: could not write {page}: {exc}")
         _dump(report_)  # the JSON is always printed, so a long ranking is never lost
         if failure is not None:  # stdout stays the one report; the failure goes to stderr
+            print(f"doodlebug: error: {failure}", file=sys.stderr)
+            return 2
+    elif args.command == "train":
+        repo = git.open_repo(args.repo)
+        page = results.check_page_path(repo, args.html) if args.html else None
+        until = measure.parse_until(args.until) if args.until is not None else None
+        cfg = config_mod.load(config_mod.locate(repo, args.config))
+        target, target_source, target_note = runstate.resolve_target(repo, cfg, None)
+        out = train.train(
+            repo,
+            cfg,
+            target=target,
+            target_source=target_source,
+            target_note=target_note,
+            scope=scope,
+            until=until,
+            device=args.device,
+        )
+        failure = None
+        if page is not None:
+            try:
+                text = measure_html.render_html(
+                    out["comparison"],
+                    project=repo.root.name,
+                    generated=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    training=out["training"],
+                )
+                out["html"] = str(results.write_page(page, text))
+            except (OSError, ValueError) as exc:
+                failure = UsageError(f"--html: could not write {page}: {exc}")
+        _dump(out)
+        if failure is not None:
             print(f"doodlebug: error: {failure}", file=sys.stderr)
             return 2
     elif args.command == "record":

@@ -217,9 +217,13 @@ labelled as such.
 
 ## Known Issues
 
-- [ ] Sortie 01 squawks 0004–0006 (a background build started from the MCP server, README
-  operational notes, `render_json`'s home) are open. 0004 touches the background-process code
-  that background training extends, so complete it before Flight 4 (Train and switch).
+- [x] Sortie 01 squawks 0004–0006 (a background build started from the MCP server, README
+  operational notes, `render_json`'s home). 0004 touches the background-process code that
+  background training extends, so it had to be completed before Flight 4. All three are
+  completed: 0006 in Flight 1, and 0004 and 0005 in the 2026-12-21 turnaround (PR #11).
+- [ ] Storing the tested state's test files (option C, the Flight 3 debrief) is deferred: a
+  later flight or sortie, if ranking against the merged tests (option E) leaks too much.
+  Decided at Flight 4 planning.
 - [ ] doodlebug's own repository ignores `.doodlebug/`, the default results directory. Its
   records need a committed `[results] dir`.
 
@@ -254,12 +258,19 @@ labelled as such.
   - It runs the time split and scores the stock model, with N, before any training exists.
   - It answers whether the data can support a comparison, before the training machinery is
     built.
-- [ ] Flight 4: **Train and switch.**
-  - `dbug train`: a full rebuild from the base model, on any device, above the minimum of 20,
-    leaving flaky, broken and infra failures out.
-  - Background training starts when the machine is idle, and is throttled.
-  - The model switches over once its index is complete, and the project can go back to stock.
-  - Each training reports the comparison.
+- [ ] Flight 4: **Train and compare.** *(Split from "Train and switch" on 2026-12-21, at
+  Flight 4 planning.)*
+  - The ranking suite: each failure is ranked against its commit plus the tests its branch's
+    merge added, so red-first failures can be scored.
+  - `dbug train`: a full rebuild from the base model, on any device, offline, leaving flaky,
+    broken and infra failures out; the shipped model needs at least 20 examples.
+  - The comparison: a model trained on the older records, scored against stock on the newer
+    ones.
   - Cost is measured on the GPU and on the CPU.
   - A HAT on the-one with real recorded data.
-- [ ] Flight 5 *(optional)*: Alignment, a hands-on session to try it together and adjust.
+- [ ] Flight 5: **Switch and background.**
+  - Searches switch to the trained model once its index is complete, and the project can go
+    back to stock.
+  - Background training starts when the machine is idle, and is throttled.
+  - `dbug status` shows the latest comparison and which model searches use.
+- [ ] Flight 6 *(optional)*: Alignment, a hands-on session to try it together and adjust.

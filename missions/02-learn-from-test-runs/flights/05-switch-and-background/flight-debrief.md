@@ -124,9 +124,9 @@ Release:
 - [ ] After the merge: tag `v0.7.0`, and reinstall `dbug` from the tag (the installed copy lacks the
   `--until` change).
 
-Small enough for squawks:
-- [ ] `last-train.json` keeps the run's cost, which `train` already computes.
-- [ ] The heavy tests in `test_active.py` and `test_waiter.py` share a trained run.
-- [ ] A test of `waiter`'s live CPU and memory readers.
-- [ ] `uv sync` rebuilds the package when the version file changes (`cache-keys` in `pyproject.toml`).
+Logged as squawks:
+- [ ] [Squawk 0020](../../../../squawks/0020-keep-training-cost.md): `last-train.json` keeps the run's cost, which `train` already computes.
+- [ ] [Squawk 0021](../../../../squawks/0021-share-trained-run-in-new-tests.md): the heavy tests in `test_active.py` and `test_waiter.py` share a trained run.
+- [ ] [Squawk 0022](../../../../squawks/0022-test-live-cpu-memory-readers.md): a test of `waiter`'s live CPU and memory readers.
+- [ ] [Squawk 0023](../../../../squawks/0023-uv-sync-sees-version-change.md): `uv sync` rebuilds the package when the version file changes (`cache-keys` in `pyproject.toml`).
 - [ ] [Squawk 0019](../../../../squawks/0019-remove-operator-paths.md): operator paths in ten tracked files (logged, open).

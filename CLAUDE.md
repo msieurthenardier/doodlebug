@@ -15,7 +15,7 @@ no consumer's code, stores or design is a basis for it.
 
 ```bash
 uv sync                                   # install (dev group included: the semantic extra, CPU torch)
-uv run pytest                             # tests (the `slow` ones load the real model if cached)
+uv run pytest                             # tests (`slow`: the real model if cached, plus heavy tiny-model training runs)
 uv run pytest -m "not slow"               # quick: a tiny random model in a temp Hugging Face cache
 uv run ruff check . && uv run ruff format --check .
 uv run dbug --version
@@ -109,7 +109,8 @@ torch, and only `engine`, `train`, `report`, `cli.py` and `mcp_server.py` may im
 every engine call. The per-search fallback to stock (under 90% of stock's vector coverage, or a
 failed load) is `pipeline/fallback.py`, which is given the stock `Config`; `index` always builds
 the selected model. `train` gates, indexes (twice per scope, complete and saved), moves the
-pointer and only then prunes; a failed index leaves the pointer.
+pointer and only then prunes; a failed index leaves the pointer, and a run with `until` neither
+indexes for the switch nor moves it.
 `src/doodlebug/train.py` (`dbug train`, `doodlebug.train/1`) builds the training examples from the
 records (the anchor shaped as the search shapes it, `semantic.query_pieces`; the positive and the
 hard negative from `semantic.document_chunks`), runs the plain torch loop (`fit`), and calls
@@ -184,7 +185,7 @@ The stored change:
 
 Vectors are keyed by model, revision, chunking, device and dtype and encoded one chunk at a time
 (batch independence); the tests keep the real model out of the way (autouse `HF_HUB_CACHE`
-fixture) and the `slow` ones opt in.
+fixture) and the `slow` tests that need the real model opt in.
 The target a change is measured from is decided in one place, `runstate.resolve_target` (`--target`,
 else `[results] target`, else the branch `origin/HEAD` points to, else none); `begin`, `record`'s
 fresh capture (`results.capture_state`) and `tests/recording.py` all call it, and a state file's

@@ -211,7 +211,10 @@ and later queries say `"running"` until it is done, then rank on meaning too. De
 **The trained model.** `dbug train` ends by deciding which model searches should use. When that
 is the new shipped model, it is indexed first (the default scope, and `--all` too when the model
 in use covers it) and searches then move to it in one step; if the index fails they keep the
-model they had. `[model] use` sets the rule; it works with or without `repo` and `revision`:
+model they had. A run with `--until` never changes the model searches use. Its models are still
+saved: for a held-out score give its comparison model's revision to `dbug measure --model REV` (the
+shipped one trained on every case). `[model] use` sets the rule; it works with or without `repo` and
+`revision`:
 
 - `"auto"` (default): the trained model, only when the comparison's gate passed: a valid
   comparison, no held-out case left out of the trained or stock ranking, at least 8 held-out keys,

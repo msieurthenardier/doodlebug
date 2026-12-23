@@ -480,6 +480,30 @@ def test_train_judges_switches_and_records_and_status_says_so(tmp_path, tiny, mo
     assert latest["scope"] == "expensive" and latest["failure"] is None
 
 
+def test_train_until_leaves_the_pointer_and_indexes_nothing_for_it(tmp_path, tiny, monkeypatch):
+    repo, cfg = _build_world(tmp_path / "world")
+    cfg = replace(cfg, model_use="trained")
+    old = _save(repo.root, tmp_path, variant=1)
+    _point(repo.root, old)
+    pointer = cache.models_dir() / _project(repo.root) / active.POINTER
+    before = pointer.read_bytes()
+    monkeypatch.setattr(train, "fit", fake_fit)
+    monkeypatch.setattr(train, "TRAIN_MIN_EXAMPLES", 2)
+    real = engine.index
+
+    def spied(*a, **kw):
+        assert not kw.get("background"), "indexed for the switch"  # measure's is not
+        return real(*a, **kw)
+
+    monkeypatch.setattr(engine, "index", spied)
+    rep = train.train(repo, cfg, target="main", until="2099-01-01")
+    switch = rep["switch"]
+    assert pointer.read_bytes() == before
+    assert not switch["moved"] and not switch["failed"] and switch["indexed"] == []
+    assert switch["revision"] == rep["shipped"]["revision"] != old
+    assert "--until" in switch["reason"]
+
+
 # --- layering ----------------------------------------------------------------------------------
 SRC = Path(active.__file__).parent
 

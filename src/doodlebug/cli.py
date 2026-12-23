@@ -289,7 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument(
         "--until",
         metavar="TIME",
-        help="use only records created at or before TIME (UTC): YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ",
+        help="use only records created at or before TIME (UTC): YYYY-MM-DD or "
+        "YYYY-MM-DDTHH:MM:SSZ; searches keep their model",
     )
     tr.add_argument("--background", metavar="STATE", help=argparse.SUPPRESS)  # the detached child
     tr.add_argument(

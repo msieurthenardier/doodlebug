@@ -3,8 +3,8 @@
 **Flight**: [Switch and background](flight.md)
 
 ## Summary
-Spec approved by the owner on 2026-12-22; squawks 0015–0018 came first. Legs 1 to 3 are done and
-reviewed. Leg 4, the hands-on session, is to come.
+Landed on 2026-12-23. The owner approved the spec on 2026-12-22; squawks 0015–0018 came first. All four
+legs are done and reviewed, and the owner passed the hands-on session.
 
 ## Reconnaissance Report
 Follow-ups from the [Flight 4 debrief](../04-train-and-compare/flight-debrief.md), checked at `ee9b7ba`.
@@ -75,8 +75,9 @@ Follow-ups from the [Flight 4 debrief](../04-train-and-compare/flight-debrief.md
   shows in the report (`counts.skipped_tree_error`, the notes, the tree's error) but not by side.
   Closing this needs new `doodlebug.measure/1` fields, a shared-interface change that this flight did
   not plan. An error in only one of the two runs already fails the gate.
-- **Open question for the owner, in Leg 4:** a foreground `dbug train --until T` also moves the
-  pointer, so reproducing an old evaluation switches searches to a model trained on fewer records.
+- **The owner decided (2026-12-23), in Leg 4:** a foreground `dbug train --until T` leaves the
+  pointer alone, so reproducing an old evaluation does not switch searches to a model trained on
+  fewer records.
 
 ## Leg Progress
 
@@ -282,3 +283,24 @@ after are identical). The clone's `git status` shows one new record and nothing 
   `test_the_child_in_a_bare_repository_never_waits` and
   `test_a_new_marker_deletes_day_old_ones_only`. 65 tests passed (test_active, test_waiter,
   test_docs, test_recording); ruff check and format check pass.
+
+### Leg 4: `--until` leaves the pointer alone
+- With `until` set, `dbug train` still trains, saves, scores, judges the gate and prunes (the pointed
+  model stays protected), but does no switch indexing and never moves the pointer. `switch.reason`
+  says so, in the existing fields; no schema change. `last-train.json` and status are as before.
+- **Files:** src/doodlebug/{train.py, cli.py}; tests/test_active.py; README.md, docs/interface.md,
+  CLAUDE.md, this log; test-records/.
+- **Verification:** new `test_train_until_leaves_the_pointer_and_indexes_nothing_for_it` failed with
+  `until` not passed to the switch (that run is recorded), and passes with it. test_active (20),
+  test_train (29), test_waiter (30) and test_docs (4) passed; ruff check and format check pass.
+
+### hat-switch-and-background
+**Status**: completed
+**Completed**: 2026-12-23
+**Result**: the owner passed the session ("all good") on status and the `trained`, `auto` and `stock`
+settings, in Leg 3's scratch clone.
+**Decisions**: `--until` leaves the pointer alone (entry above); `CLAUDE.md`'s `slow` wording corrected,
+as squawk 0015 had proposed; squawk 0019 logged and left open.
+**Upgrade**: the installed `dbug` went from 0.5.0 to 0.7.0, from the flight branch at `f8a2931`, so
+without the `--until` change; reinstall from the `v0.7.0` tag after the merge. A query, `status` and MCP
+`index_status` answered, the last two with the same `training` section.

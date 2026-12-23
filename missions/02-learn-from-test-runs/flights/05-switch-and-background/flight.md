@@ -1,15 +1,15 @@
 # Flight: Switch and background
 
-**Status**: in-flight
+**Status**: landed
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
-- [ ] **Training never gets in the way:** background, low priority, only when enough new failures
+- [x] **Training never gets in the way:** background, low priority, only when enough new failures
   have arrived; never during a marked test run or while the machine is busy; one-step switch;
   back to stock by configuration.
-- [ ] **Each training says how it did:** `dbug status` shows the latest comparison and which
+- [x] **Each training says how it did:** `dbug status` shows the latest comparison and which
   model searches use.
-- [ ] **The docs describe it:** the switch-over, background training, and going back to stock.
+- [x] **The docs describe it:** the switch-over, background training, and going back to stock.
 
 ---
 
@@ -73,7 +73,8 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 - **Only a model that `use` would select is indexed.** When `auto`'s gate fails, the pointer moves
   without an index and searches use stock. Setting `use = "trained"` later needs one `dbug index`,
   or `[index] auto`; until then DD3 keeps searches on stock.
-- **It applies to foreground `dbug train` too.** No shipped model this time: the pointer stays.
+- **It applies to foreground `dbug train` too,** except with `--until`, which never moves the pointer
+  (the owner, 2026-12-23, in Leg 4). No shipped model this time: the pointer stays.
 - **Killed part-way:** the pointer still names the previous model, so searches are unaffected.
 - **Freshness:** the pointer and config are read on every call, with no caching. Clones and
   worktrees of a project share the pointer, so a model trained from a branch's records serves
@@ -272,7 +273,7 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 - [x] A switch happens in one step: searches use the old model until the pointer moves.
 - [x] The real background run waits, trains and switches, and writes only its test record to the
   throwaway clone.
-- [ ] The owner passes the HAT.
+- [x] The owner passes the HAT.
 
 ### Adaptation Criteria
 
@@ -296,7 +297,7 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 - [x] `background-training` - `[train] auto`, the starters, due and idle rules, run markers,
   pausing, throttling, and status's background state (DD5–DD9, DD11).
 - [x] `real-run-and-release` - the measured background run on the-one's clone, docs and 0.7.0.
-- [ ] `hat-switch-and-background` - the owner reads status, sees a switch with
+- [x] `hat-switch-and-background` - the owner reads status, sees a switch with
   `use = "trained"`, and goes back to stock; fixes inline.
 
 ---
@@ -304,10 +305,10 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 ## Post-Flight
 
 ### Completion Checklist
-- [ ] All legs completed
+- [x] All legs completed
 - [ ] Code merged
-- [ ] Tests passing
-- [ ] Documentation updated
+- [x] Tests passing
+- [x] Documentation updated
 
 ### Verification
 - `uv run pytest -m "not slow"`, the slow tier and ruff pass.

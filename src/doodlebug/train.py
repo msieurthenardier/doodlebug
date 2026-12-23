@@ -674,9 +674,11 @@ def _switch(
     base: tuple[str, str],
     revision: str | None,
     verdict: dict,
+    until: str | None = None,
 ) -> dict:
     """Index the new shipped model when ``use`` would select it, then move the pointer to it. Any
-    failure leaves the pointer, and so the searches, as they were."""
+    failure leaves the pointer, and so the searches, as they were. A run with ``until`` saw only
+    older records, so it neither indexes nor moves."""
     previous = (active.read_pointer(project)[0] or {}).get("revision")
     out: dict[str, Any] = {
         "use": config.model_use,
@@ -689,6 +691,9 @@ def _switch(
     }
     if revision is None:
         out["reason"] = "no shipped model was trained: the pointer stays"
+        return out
+    if until is not None:
+        out["reason"] = "a run with --until does not change the model searches use"
         return out
     try:
         if config.mode != "keyword" and active.would_select(config.model_use, verdict):
@@ -822,10 +827,10 @@ def train(
     on_attempt: Callable[[], None] | None = None,
 ) -> dict:
     """Build the examples, train and score the comparison model, train the shipped model, judge
-    the gate, index and switch to the shipped model, prune, and return the ``doodlebug.train/1``
-    report. A run over all tests with no ``until`` is recorded as an attempt as it begins (nothing
-    is trained if it cannot be) and completed however it ends; ``on_attempt`` is told. The rest is
-    the background training's: ``check`` and ``wait`` go to ``fit``, and with
+    the gate, index and switch to the shipped model (not with ``until``), prune, and return the
+    ``doodlebug.train/1`` report. A run over all tests with no ``until`` is recorded as an attempt
+    as it begins (nothing is trained if it cannot be) and completed however it ends; ``on_attempt``
+    is told. The rest is the background training's: ``check`` and ``wait`` go to ``fit``, and with
     ``stop_below_minimum`` a run with too few examples ends after building them."""
     base = (config.model_repo, config.model_revision)
     if semantic.is_local(base[0]):
@@ -999,9 +1004,8 @@ def _run(
     # 6. the gate, then index and switch
     t = time.perf_counter()
     judged = gate(comparison, valid)
-    switch = _switch(
-        repo, config, project, base, shipped.get("revision") if shipped["trained"] else None, judged
-    )
+    revision = shipped.get("revision") if shipped["trained"] else None
+    switch = _switch(repo, config, project, base, revision, judged, until)
     if switch["failed"]:
         notes.append(f"searches keep the model they had: {switch['reason']}")
     seconds["switch"] = round(time.perf_counter() - t, 3)

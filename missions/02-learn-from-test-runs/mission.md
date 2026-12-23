@@ -273,7 +273,7 @@ labelled as such.
     ones.
   - Cost is measured on the GPU and on the CPU.
   - A HAT on the-one with real recorded data.
-- [ ] Flight 5: **Switch and background.**
+- [x] Flight 5: **Switch and background.**
   - Searches switch to the trained model once its index is complete and the comparison supports
     it, and the project can force it or go back to stock.
   - Background training starts when the machine is idle, and is throttled.

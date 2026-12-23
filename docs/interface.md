@@ -1152,7 +1152,9 @@ Each scope is indexed twice (the second pass picks up tests edited meanwhile) an
 and saved. Until the pointer moves, searches use the old model; a failed or incomplete index
 leaves it where it was, and the report says why. With no shipped model it stays. When no index is
 needed (`stock`, a failed gate under `auto`) it moves without one; a later `use = "trained"` needs
-one `dbug index` (or `[index] auto`).
+one `dbug index` (or `[index] auto`). **A run with `--until`** saw only older records: whatever
+`use` says, it indexes nothing for the switch and leaves the pointer, and `switch.reason` says so.
+It still trains, saves, scores, judges the gate and prunes.
 
 **The fallback**, per search; the pointer is untouched. The trained model is not used when:
 
@@ -1175,8 +1177,8 @@ the model that ranked.
 [--html FILE]` builds training examples from the project's results records, trains a **comparison
 model** on the older records, scores it against the stock and keyword searches on the newer
 records, trains the **shipped model** on every record, prunes old models, and prints a
-`doodlebug.train/1` report. Before pruning it judges the gate and switches searches (see "Which
-model searches use"). It needs a `doodlebug.toml`, the `semantic` extra and the base model
+`doodlebug.train/1` report. Before pruning it judges the gate and, without `--until`, switches
+searches (see "Which model searches use"). It needs a `doodlebug.toml`, the `semantic` extra and the base model
 in the local Hugging Face cache (exit 2 otherwise, and for a shallow clone). Run as a command it
 stays in the foreground (the background child runs the same training, see "Background training").
 It writes models and vectors only into the per-user cache (never into the repository) and makes

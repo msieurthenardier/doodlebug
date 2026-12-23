@@ -71,6 +71,13 @@ _TAIL = f"""
 # [model]
 # repo = "{DEFAULT_MODEL_REPO}"
 # revision = "{DEFAULT_MODEL_REVISION}"
+# `use` picks which model searches use once `dbug train` has trained one (it needs no repo or
+# revision): "auto" (the trained model only when its comparison's gate passed: at least 8 held-out
+# keys and no loss of recall at 5% or 10%; not a significance test), "trained", or "stock" (the way
+# back). A search falls back to stock, with a note, when the trained model is missing, cannot
+# load or is under 90% as indexed. Older doodlebug versions reject `use`: upgrade every install
+# before committing it.
+# use = "auto"
 
 # --- [query]: defaults for `dbug query` (optional) ------------------------------------------
 # [query]
@@ -83,6 +90,16 @@ _TAIL = f"""
 # default). The environment variable DOODLEBUG_AUTO_INDEX=1|0 overrides it. `dbug index` builds
 # them on demand.
 # [index]
+# auto = false
+
+# --- [train]: background training (optional) ------------------------------------------------
+# After `dbug record` or a query, start one low-priority process (Linux only, never under CI) that
+# waits until 5 new failures and a day have passed and the machine is idle, then runs
+# `dbug train --all` and switches as `[model] use` says. It pauses for test runs marked by
+# `dbug begin` and when the machine is busy; it needs about 6 GB of memory. Stop it with `kill`
+# (the pid is in `dbug status`). DOODLEBUG_AUTO_TRAIN=1|0 overrides it. Older doodlebug versions
+# reject this table: upgrade every install before committing it.
+# [train]
 # auto = false
 
 # --- [results]: records of a test run (optional) --------------------------------------------

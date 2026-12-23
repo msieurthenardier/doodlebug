@@ -17,7 +17,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
-from doodlebug import background, engine, report
+from doodlebug import active, background, engine, report
 from doodlebug.errors import DoodlebugError
 from doodlebug.render import render_json
 
@@ -92,7 +92,7 @@ def build(repo: str, config: str | None) -> MCPServer:
         repo: str | None = None,
     ) -> CallToolResult:
         def body() -> dict[str, Any]:
-            return engine.search(
+            answer = engine.search(
                 query,
                 repo=repo or default_repo,
                 config=config,
@@ -105,6 +105,8 @@ def build(repo: str, config: str | None) -> MCPServer:
                 refresh_budget=refresh_budget,
                 background=background.start,
             ).to_dict()
+            background.start_training_after_search(answer, active.project_id)
+            return answer
 
         return _guarded(lock, body)
 

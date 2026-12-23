@@ -65,6 +65,8 @@ class Config:
     results_diff: bool = True  # [results] diff: store the change a run tested
     results_target: str | None = None  # [results] target: the branch a change is measured from
     results_exclude: tuple[str, ...] = ()  # [results] exclude: globs kept out of stored changes
+    model_use: str = "auto"  # [model] use: "auto" | "trained" | "stock" (active.py)
+    train_auto: bool = False  # [train] auto: a run or a search may start a background training
 
 
 def effective_scope(config: Config, scope: str | None = None) -> str:
@@ -132,7 +134,9 @@ def parse(text: str, path: Path | None = None) -> Config:
             "the cache location is not set in the project config; "
             "it comes from DOODLEBUG_CACHE (or the user's cache directory)"
         )
-    _check_keys(data, {"version", "tests", "model", "query", "index", "results"}, "the config")
+    _check_keys(
+        data, {"version", "tests", "model", "query", "index", "results", "train"}, "the config"
+    )
     version = data.get("version")
     if isinstance(version, bool) or version != 1:
         raise ConfigError(f"unsupported or missing `version` (expected 1, got {version!r})")
@@ -160,24 +164,32 @@ def parse(text: str, path: Path | None = None) -> Config:
         )
 
     repo, revision, source = DEFAULT_MODEL_REPO, DEFAULT_MODEL_REVISION, "default"
+    use = "auto"
     if "model" in data:
         model = data["model"]
         if not isinstance(model, dict):
             raise ConfigError("`model` must be a table")
-        _check_keys(model, {"repo", "revision"}, "[model]")
-        repo, revision = model.get("repo"), model.get("revision")
-        if not isinstance(repo, str) or not repo:
-            raise ConfigError("[model] needs `repo`")
-        if repo.startswith("local/"):
-            raise ConfigError(
-                "[model] repo: trained models (local/...) are not used by searches yet; "
-                "compare one with `dbug measure --model`"
-            )
-        if not _MODEL_REPO.fullmatch(repo) or ".." in repo.split("/"):
-            raise ConfigError("[model] `repo` must look like `owner/name`")
-        if not isinstance(revision, str) or not _HEX.fullmatch(revision):
-            raise ConfigError("[model] `revision` must be an exact commit: 40 or 64 hex characters")
-        source = "config"
+        _check_keys(model, {"repo", "revision", "use"}, "[model]")
+        use = model.get("use", "auto")
+        if use not in ("auto", "trained", "stock"):
+            raise ConfigError('[model] `use` must be "auto", "trained" or "stock"')
+        if "use" not in model or "repo" in model or "revision" in model:
+            repo, revision = model.get("repo"), model.get("revision")
+            if not isinstance(repo, str) or not repo:
+                raise ConfigError("[model] needs `repo`")
+            if repo.startswith("local/"):
+                raise ConfigError(
+                    "[model] repo: a trained model (local/...) cannot be named: it exists on one "
+                    'machine only; `[model] use = "trained"` searches with the one `dbug train` '
+                    "switched to"
+                )
+            if not _MODEL_REPO.fullmatch(repo) or ".." in repo.split("/"):
+                raise ConfigError("[model] `repo` must look like `owner/name`")
+            if not isinstance(revision, str) or not _HEX.fullmatch(revision):
+                raise ConfigError(
+                    "[model] `revision` must be an exact commit: 40 or 64 hex characters"
+                )
+            source = "config"
 
     refresh, budget, mode = DEFAULT_REFRESH_BUDGET, Budget("count", DEFAULT_BUDGET), "fused"
     if "query" in data:
@@ -215,6 +227,16 @@ def parse(text: str, path: Path | None = None) -> Config:
         if not isinstance(auto, bool):
             raise ConfigError("[index] `auto` must be true or false")
 
+    train_auto = False
+    if "train" in data:
+        train = data["train"]
+        if not isinstance(train, dict):
+            raise ConfigError("`train` must be a table")
+        _check_keys(train, {"auto"}, "[train]")
+        train_auto = train.get("auto", False)
+        if not isinstance(train_auto, bool):
+            raise ConfigError("[train] `auto` must be true or false")
+
     results_dir = None
     results_diff = True
     results_target = None
@@ -251,6 +273,8 @@ def parse(text: str, path: Path | None = None) -> Config:
         results_diff=results_diff,
         results_target=results_target,
         results_exclude=results_exclude,
+        model_use=use,
+        train_auto=train_auto,
     )
 
 

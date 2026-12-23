@@ -12,8 +12,8 @@ import re
 import sys
 from pathlib import Path
 
+from doodlebug import background, git, mapping, results, runstate
 from doodlebug import config as config_mod
-from doodlebug import git, mapping, results, runstate
 
 SWITCHES = ("--lf", "--ff", "--sw", "-x")
 # Options known to take no value, so the token after them is a path, not their value.
@@ -110,6 +110,8 @@ class Recorder:
         self.complete: bool | None = True
         self.invoked: list[str] | None = None
         self.env = env
+        self.collect_only = collect_only
+        self.marker: Path | None = None
 
     def _skip(self, reason: object) -> None:
         self.on = False
@@ -117,6 +119,8 @@ class Recorder:
         print(f"doodlebug: recording skipped: {line}", file=sys.stderr)
 
     def start(self) -> None:
+        if not self.collect_only:  # recording off or not, a test run makes trainings wait
+            self.marker = background.write_marker(f"{self.root.resolve()}\0{os.getpid()}")
         if not self.on:
             return
         try:
@@ -162,6 +166,7 @@ class Recorder:
         self.invoked = selection_args(args, self.root, cwd)
 
     def finish(self) -> None:
+        background.remove_marker(self.marker)
         if not self.on or self.state is None or self.repo is None:
             return
         if not self.executions:

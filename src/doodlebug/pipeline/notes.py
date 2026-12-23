@@ -4,8 +4,8 @@ template, and ``render`` turns a list of notes into the strings a command prints
 The slot fixes where a note stands among the others, whichever stage emitted it; notes that share a
 slot keep their emission order (the sort is stable). Slots, in order:
 
- 1 availability, load failure, no tokens, the ``none``-state notes
- 2 background notes, early (a ``none`` state; they never co-occur with slot 6)
+ 1 the trained model's fallback, availability, load failure, no tokens, the ``none``-state notes
+ 2 background notes, early (a ``none`` state or the coverage fallback; never with slot 6)
  3 nowhere to save (``index`` only)
  4 cache degraded
  5 partial
@@ -90,11 +90,36 @@ def _unmatched_terms(unmatched: Sequence[str], term_count: int) -> str:
     return f"{len(unmatched)} of {term_count} query terms matched no test: {shown}{more}"
 
 
+def _trained_coverage(covered: int, stock: int, building: bool) -> str:
+    text = (
+        f"the trained model has vectors for {covered} tests, under 90% of the stock model's "
+        f"{stock}: searching with the stock model; "
+    )
+    if building:
+        return text + "the trained model's vectors are being built in the background"
+    return text + "run `dbug index` to build the trained model's vectors"
+
+
 _BG_EARLY, _BG_LATE = 2, 6
 
 # code -> (slot, template). A template is a ``str.format`` string over the parameters, or a
 # function of them where the text has a branch.
 TEMPLATES: dict[str, tuple[int, str | Callable[..., str]]] = {
+    "trained_missing": (
+        1,
+        "the trained model {revision} is missing or incomplete: searching with the stock model",
+    ),
+    "trained_coverage": (1, _trained_coverage),
+    "trained_load": (
+        1,
+        "the trained model could not start ({error}): searching with the stock model",
+    ),
+    "no_stock_vectors": (1, "no vectors for the stock model yet; ranked on keywords only"),
+    "partial_stock": (
+        5,
+        "{without} of {total} tests have no vectors under the stock model and were ranked on "
+        "keywords only",
+    ),
     "unavailable": (1, "{text}"),
     "load_import": (
         1,

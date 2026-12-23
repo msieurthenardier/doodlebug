@@ -1,0 +1,103 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.7.0",
+  "key": {
+    "branch": "flight/05-switch-and-background"
+  },
+  "run": {
+    "id": "20261223t041529z-83ebe36b",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "tests/test_waiter.py"
+    ]
+  },
+  "commit": "506fa43806c9ab6be531790e0642919e667d1105",
+  "tree": "50bd8b62533601a2ec06af1bc85b3807c603532a",
+  "target": "main",
+  "target_source": "config",
+  "base": "75e25f8045edd00320c4214d9fb67dcddc9e4bec",
+  "created": "2026-12-23T04:15:29Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 30,
+        "passed": 30,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 1,
+        "hash": "aee0e0cae065f88dbfc1edbf88549b215b0168914c779f2d9d69787c47b835d1",
+        "ids": [
+          "tests/test_waiter.py"
+        ],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "615f9bfbcefbdf3055a755d6c274d702666e4fb8",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "615f9bfbcefbdf3055a755d6c274d702666e4fb8",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/__init__.py",
+      "src/doodlebug/active.py",
+      "src/doodlebug/background.py",
+      "src/doodlebug/cache.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/engine.py",
+      "src/doodlebug/errors.py",
+      "src/doodlebug/mcp_server.py",
+      "src/doodlebug/measure.py",
+      "src/doodlebug/models.py",
+      "src/doodlebug/pipeline/fallback.py",
+      "src/doodlebug/pipeline/notes.py",
+      "src/doodlebug/pipeline/state.py",
+      "src/doodlebug/pipeline/vectors.py",
+      "src/doodlebug/scaffold.py",
+      "src/doodlebug/semantic.py",
+      "src/doodlebug/train.py",
+      "src/doodlebug/waiter.py",
+      "tests/conftest.py",
+      "tests/recording.py",
+      "tests/test_active.py",
+      "tests/test_models.py",
+      "tests/test_train.py",
+      "tests/test_waiter.py",
+      "tests/test_measure.py",
+      "tests/test_semantic.py",
+      "CLAUDE.md",
+      "README.md",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/05-switch-and-background/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/05-switch-and-background/flight.md",
+      "missions/02-learn-from-test-runs/flights/05-switch-and-background/legs/01-model-switch.md"
+    ],
+    "total": 40,
+    "unlisted": 7,
+    "withheld": 0
+  }
+}

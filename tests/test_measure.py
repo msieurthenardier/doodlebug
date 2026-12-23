@@ -1617,6 +1617,7 @@ def test_eval_side_counts_only_eval_cases_and_the_default_is_unchanged(world):
     assert n_eval < 3 and ev["coverage"]["all"]["cases"] == n_eval
 
 
+@pytest.mark.slow
 def test_eval_side_paired_differences_use_only_eval_pairs(trained_world):
     repo, cfg, d, model, meta = trained_world
     full = measure.measure(repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta)

@@ -426,6 +426,22 @@ def test_prune_keeps_a_model_any_side_keeps_and_notes_a_degraded_cache(tmp_path)
     assert [m["revision"] for m in models.list_models(p)] == [both]
 
 
+def test_prune_keeps_a_model_one_side_would_drop_while_another_keeps_it(tmp_path):
+    p = _proj()
+
+    def save(side, name, day):
+        src = _src(tmp_path, name, weights=name.encode())
+        return models.save(p, side, src, {}, saved=_at(day))
+
+    both = save("compare", "both", "2026-01-01")
+    assert models.save(p, "shipped", _src(tmp_path, "again", weights=b"both"), {}) == both
+    middle = save("compare", "middle", "2026-01-02")
+    newest = save("compare", "newest", "2026-01-03")
+    # compare alone would drop `both`; shipped keeps it
+    assert models.prune(p, keep=1)["removed"] == [middle]
+    assert sorted(m["revision"] for m in models.list_models(p)) == sorted([both, newest])
+
+
 def test_prune_treats_a_vanished_directory_as_removed(tmp_path, monkeypatch):
     p = _proj()
     rev = models.save(p, "compare", _src(tmp_path), {})

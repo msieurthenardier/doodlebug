@@ -1,0 +1,64 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.6.0",
+  "key": {
+    "branch": "squawk/turnaround-2026-12-22"
+  },
+  "run": {
+    "id": "20261222t235020z-f08e796a",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "-m",
+      "not slow"
+    ]
+  },
+  "commit": "75e25f8045edd00320c4214d9fb67dcddc9e4bec",
+  "tree": "5608ca840576c1dcea5adeae767eec871c226465",
+  "target": "main",
+  "target_source": "config",
+  "base": "75e25f8045edd00320c4214d9fb67dcddc9e4bec",
+  "created": "2026-12-22T23:50:20Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 1053,
+        "passed": 1053,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 23,
+        "hash": "7da177d266cc768d59de1070106e48db0d9b7730db6e8b7edc9cd9c639e113a0",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_semantic.py"
+        ]
+      },
+      "fingerprint": "5608ca840576c1dcea5adeae767eec871c226465",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "5608ca840576c1dcea5adeae767eec871c226465",
+    "dirty": false,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null
+}

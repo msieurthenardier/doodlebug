@@ -1,0 +1,83 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.6.0",
+  "key": {
+    "branch": "squawk/turnaround-2026-12-22"
+  },
+  "run": {
+    "id": "20261222t235800z-c0cdcbc1",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "-m",
+      "not slow"
+    ]
+  },
+  "commit": "75e25f8045edd00320c4214d9fb67dcddc9e4bec",
+  "tree": "5608ca840576c1dcea5adeae767eec871c226465",
+  "target": "main",
+  "target_source": "config",
+  "base": "75e25f8045edd00320c4214d9fb67dcddc9e4bec",
+  "created": "2026-12-22T23:58:00Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 1052,
+        "passed": 1052,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 23,
+        "hash": "7da177d266cc768d59de1070106e48db0d9b7730db6e8b7edc9cd9c639e113a0",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": [
+          "tests/test_measure.py",
+          "tests/test_semantic.py",
+          "tests/test_train.py"
+        ]
+      },
+      "fingerprint": "0464ad61b31b4ea07853acb50d09c7f1fef7a4d5",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "0464ad61b31b4ea07853acb50d09c7f1fef7a4d5",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "tests/test_measure.py",
+      "tests/test_models.py",
+      "tests/test_semantic.py",
+      "tests/test_train.py",
+      "docs/interface.md",
+      "pyproject.toml",
+      "squawks/0015-faster-train-tests.md",
+      "squawks/0016-hub-kernels-coupling-guard.md",
+      "squawks/0017-prune-any-side-rule-test.md",
+      "squawks/0018-cost-table-provenance.md"
+    ],
+    "total": 10,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

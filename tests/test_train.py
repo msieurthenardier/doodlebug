@@ -1,11 +1,15 @@
 """``dbug train`` (``doodlebug.train``): examples, batches, the loop, the run (flight 4, leg 3).
 
-Every model here is the tiny random one; the loop runs for one or two epochs."""
+Every model here is the tiny random one; the loop runs for one or two epochs. One whole training
+run is shared (``shared_run``); the other heavy runs are marked ``slow``."""
 
 import ast
+import contextlib
+import io
 import json
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -45,12 +49,10 @@ def _case(d, name, label, diff, created, *, new, extra=()):
 _HEAD: list[str] = [""]
 
 
-@pytest.fixture
-def tworld(tmp_path, tiny):
+def _build_world(root):
     """main holds the recorded commit; a side branch is merged with two new tests. Records: pr 1
     fails LAB (existing) and LOGIN (group unknown); pr 2 fails NEW1 (red-first, an overlay); pr 3
     fails LAB again under pr 1's diff; pr 5 has no change; pr 6 fails a test nothing adds."""
-    root = tmp_path / "repo"
     root.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
     commit_(
@@ -83,6 +85,61 @@ def tworld(tmp_path, tiny):
     _case(d, "5", LAB, None, T1, new=False)
     _case(d, "6", GONE, D1, T1, new=False)
     return git.open_repo(root), config_mod.load(root / "doodlebug.toml")
+
+
+@pytest.fixture
+def tworld(tmp_path, tiny):
+    return _build_world(tmp_path / "repo")
+
+
+@dataclass(frozen=True)
+class _SharedRun:
+    """What the shared run left: text and tuples only, on a frozen instance."""
+
+    code: int
+    stdout: str
+    stderr: str
+    page_path: str
+    page: str
+    status_before: str
+    status_after: str
+    models: tuple[str, ...]
+
+
+@pytest.fixture(scope="module")
+def shared_run(tiny_hub, tmp_path_factory):
+    """One ``dbug train --all --html`` run below the minimum, shared by the tests that only read
+    its result. The result is frozen, so no test can change what another sees."""
+    base = tmp_path_factory.mktemp("shared-train")
+    with pytest.MonkeyPatch.context() as mp:
+        # module scope is set up before the autouse fixtures, so isolate here as they do
+        mp.setenv("DOODLEBUG_CACHE", str(base / "cache"))
+        mp.delenv("DOODLEBUG_CONFIG", raising=False)
+        mp.delenv("XDG_CACHE_HOME", raising=False)
+        mp.setenv("HF_HUB_CACHE", str(tiny_hub))
+        mp.setenv("HF_HOME", str(base / "empty-hub"))
+        mp.delenv("HF_HUB_OFFLINE", raising=False)
+        mp.setattr(train, "EPOCHS", 1)
+        semantic._VERIFIED.clear()
+        repo, _ = _build_world(base / "repo")
+        page = base / "page.html"
+        before = _g(repo.root, "status", "--porcelain")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["train", "--repo", str(repo.root), "--all", "--html", str(page)])
+        project = json.loads(out.getvalue())["project"] if code == 0 else None
+        found = tuple(m["revision"] for m in models.list_models(project)) if project else ()
+        semantic._VERIFIED.clear()
+        return _SharedRun(
+            code=code,
+            stdout=out.getvalue(),
+            stderr=err.getvalue(),
+            page_path=str(page),
+            page=page.read_text() if page.is_file() else "",
+            status_before=before,
+            status_after=_g(repo.root, "status", "--porcelain"),
+            models=found,
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -310,8 +367,10 @@ REPORT_KEYS = {
 }  # fmt: skip
 
 
-def test_below_the_minimum_only_the_comparison_model_trains(tworld):
-    rep = _train(tworld)
+def test_below_the_minimum_only_the_comparison_model_trains(shared_run):
+    assert shared_run.code == 0, shared_run.stderr
+    rep = json.loads(shared_run.stdout)
+    assert rep.pop("html") == shared_run.page_path  # the command's own addition
     assert set(rep) == REPORT_KEYS and rep["schema"] == "doodlebug.train/1"
     assert rep["examples"]["minimum"] == 20
     assert rep["examples"]["all"] == {"total": 2, "new": 1, "existing": 1}
@@ -340,10 +399,10 @@ def test_below_the_minimum_only_the_comparison_model_trains(tworld):
     t = rep["training"]
     assert t["compare"] == cmp_["revision"][:8] and t["shipped"] == "2 of 20 examples"
     assert t["comparison_valid"] is True and t["overlap"] == 1 and t["minimum"] == 20
-    models_found = models.list_models(rep["project"])
-    assert [m["revision"] for m in models_found] == [cmp_["revision"]]
+    assert shared_run.models == (cmp_["revision"],)
 
 
+@pytest.mark.slow
 def test_above_the_minimum_both_models_train_and_only_the_comparison_is_scored(tworld, monkeypatch):
     monkeypatch.setattr(train, "TRAIN_MIN_EXAMPLES", 2)
     rep = _train(tworld)
@@ -368,6 +427,7 @@ def test_no_train_examples_means_no_comparison_model_and_no_trained_row(tworld):
     assert rep["comparison_valid"] is True
 
 
+@pytest.mark.slow
 def test_a_digest_that_changed_makes_the_comparison_invalid(tworld, monkeypatch):
     real = measure.measure
 
@@ -391,18 +451,16 @@ def test_a_missing_model_is_a_usage_error(tworld, monkeypatch):
 
 
 # --- the command ---------------------------------------------------------------------------------
-def test_the_command_prints_the_report_and_writes_the_page(tworld, tmp_path, capsys):
-    repo, _ = tworld
-    page = tmp_path / "page.html"
-    before = _g(repo.root, "status", "--porcelain")
-    code = cli.main(["train", "--repo", str(repo.root), "--all", "--html", str(page)])
-    out = json.loads(capsys.readouterr().out)
-    assert code == 0 and out["schema"] == "doodlebug.train/1" and out["html"] == str(page)
-    text = page.read_text()
+def test_the_command_prints_the_report_and_writes_the_page(shared_run):
+    assert shared_run.code == 0, shared_run.stderr
+    out = json.loads(shared_run.stdout)
+    assert out["schema"] == "doodlebug.train/1"
+    assert out["html"] == shared_run.page_path
+    text = shared_run.page
     assert "<h2>Training</h2>" in text and "comparison model" in text and "shipped model" in text
     assert "example" in text and "Trained minus stock" in text
     assert "2 of 20 examples" in text and "trained on the train side&#x27;s records only" in text
-    assert _g(repo.root, "status", "--porcelain") == before
+    assert shared_run.status_after == shared_run.status_before
 
 
 def test_the_command_checks_the_page_path_before_anything_runs(tworld, monkeypatch, capsys):

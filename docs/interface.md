@@ -1197,6 +1197,17 @@ number). Peak memory is the process's resident-set high-water mark since the fit
 | doodlebug | CPU | 25 / 8 | 46.1, 12, 2.1 GB | 129.5, 24, 4.0 GB | 88.2 | 169.0 | 453 | 7.82 / 10.32 |
 | the-one (`--all`) | GPU (CUDA) | 23 / 13 | 15.0, 12, 1.3 GB (CUDA) | 12.2, 16, 1.7 GB (CUDA) | 79.9 | 1597.2 (first index under the new keys) | 1711.8 | 7.76 / 7.78 |
 
+The record set behind each row (`--until` and `cases_digest`):
+
+- **the-one**, all three rows: `--all` with no `--until`, digest `521862cc…`, at the clone's
+  commit `657a2323`. The flight log records that digest for the Leg 3 run, not for the CPU and
+  GPU rows measured after it.
+- **doodlebug**: `--until 2026-12-22T07:52:33Z`, digest `41b6585d…`, with the target branch at
+  `50eef1b`.
+
+The digest depends on the target branch as well as on the records: a later merge can make more
+failures rankable, so the same `--until` on a newer `main` gives another digest.
+
 The GPU row ran on an NVIDIA GeForce RTX 4060 Laptop GPU (8 GB) with torch 2.11.0+cu130; its peak is
 CUDA `max_memory_allocated`, not the resident set, so it is not comparable with the CPU peaks. The GPU
 revisions are new (the device is part of the training key), so scoring re-indexed every suite on the
@@ -1209,12 +1220,12 @@ set the variable), so no environment setting is needed.
 
 What dominates depends on whether the vectors exist. The first run under a new model revision
 re-indexes every suite under that revision's vector key (search encoding is CPU-only, so a GPU
-does not shorten it), which was almost all of Leg 3's 32 minutes. The CPU fits are deterministic
-here: the second the-one run produced the same two revisions as the first, so every vector was
-reused and the fits (about 1.2 and 2.5 minutes) and the example build were most of the time. A
-project whose revisions are new pays the re-indexing again. The doodlebug row also trained
-a new pair of models because its records, and so its digest, differ from the one measured
-before.
+does not shorten it), which was almost all of Leg 3's 32 minutes. The CPU fits were
+deterministic on this one host with torch 2.11 (an observation, not a guarantee): the second
+the-one run produced the same two revisions as the first, so every vector was reused and the
+fits (about 1.2 and 2.5 minutes) and the example build were most of the time. A project whose
+revisions are new pays the re-indexing again. The doodlebug row also trained a new pair of
+models because its records, and so its digest, differ from the one measured before.
 
 ## Agent access: `dbug mcp`
 

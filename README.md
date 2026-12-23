@@ -301,7 +301,7 @@ The config keys are described under "Install and use" above, and the results rec
 
 ```bash
 uv sync
-uv run pytest                # includes the `slow` tests, which load the real model if it is cached
+uv run pytest                # includes the `slow` tests: real model (if cached), heavy tiny-model runs
 uv run pytest -m "not slow"  # quick run: a tiny random model stands in for the real one
 uv run ruff check . && uv run ruff format --check .
 uv run doodlebug --version

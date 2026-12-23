@@ -636,3 +636,15 @@ def test_hub_kernels_are_off_before_the_model_is_built_and_an_operator_value_win
     monkeypatch.setenv("USE_HUB_KERNELS", "YES")
     semantic.load(TINY_REPO, TINY_REV)
     assert seen == ["NO", "YES"]
+
+
+def test_transformers_honours_no_hub_kernels(monkeypatch):
+    """transformers' own reader, so a renamed variable fails here and not on a GPU."""
+    pytest.importorskip("transformers")
+    from transformers.integrations import hub_kernels
+
+    monkeypatch.setenv("USE_HUB_KERNELS", "")  # so that teardown restores its absence
+    monkeypatch.delenv("USE_HUB_KERNELS")
+    assert hub_kernels._kernels_enabled() is True  # transformers' default is on
+    semantic.no_hub_kernels()
+    assert hub_kernels._kernels_enabled() is False

@@ -1,9 +1,10 @@
 # Squawk 0016: Note the USE_HUB_KERNELS coupling beside the transformers pin
 
-**Status**: open
+**Status**: completed
 **Type**: servicing
 **Severity**: routine
 **Reported**: 2026-12-22
+**Completed**: 2026-12-22
 
 ## Report
 `semantic.no_hub_kernels()` keeps `dbug train --device cuda` offline by defaulting
@@ -23,3 +24,18 @@ From the [Flight 04 debrief](../missions/02-learn-from-test-runs/flights/04-trai
 - `src/doodlebug/semantic.py:242`: `def no_hub_kernels`, `os.environ.setdefault("USE_HUB_KERNELS", "NO")`.
 - The existing tests check only that the variable is set before `from_pretrained`, not that
   transformers honours it.
+
+## Corrective Action
+- `pyproject.toml`: a comment beside the transformers pin names `USE_HUB_KERNELS`, where
+  transformers reads it, and what relies on it.
+- `tests/test_semantic.py`: `test_transformers_honours_no_hub_kernels` asks transformers' own
+  `_kernels_enabled()`: True with the variable unset, False after `semantic.no_hub_kernels()`.
+
+## Verification
+The test passes on the CPU in the quick tier. With the variable misspelt in `no_hub_kernels` (a
+temporary edit, reverted), it fails.
+
+## Sign-Off
+**Reviewer**: Reviewer agent (Sonnet), independent of the Developer
+**Verdict**: confirmed
+**Branch**: `squawk/turnaround-2026-12-22`

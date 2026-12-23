@@ -13,6 +13,8 @@ dependencies = []
 # users install a CPU build first (see the README).
 semantic = [
     "torch>=2.11,<2.12",
+    # On every bump, re-check that transformers still reads `USE_HUB_KERNELS`
+    # (integrations/hub_kernels.py): semantic.no_hub_kernels() relies on the name to stay offline.
     "transformers>=5.27,<5.28",
     "huggingface_hub>=2.7,<3",
     "safetensors>=0.5",
@@ -51,7 +53,9 @@ doodlebug = { workspace = true }
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-markers = ["slow: loads the real embedding model (skipped when it is not in the local cache)"]
+markers = [
+    "slow: left out of the quick run: loads the real embedding model (skipped when it is not in the local cache), or a heavy training or trained-measure run on the tiny model",
+]
 
 [tool.ruff]
 line-length = 100

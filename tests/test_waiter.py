@@ -11,6 +11,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import weakref
 from datetime import UTC, datetime
@@ -154,6 +155,49 @@ def test_query_record_and_mcp_ask_once_and_nothing_else_does(repo, tmp_path, mon
     assert run("query", "cart")[0] == 2 and run("mcp")[0] == 2
     code, out = run("record", str(junit))
     assert code == 0 and out["written"] and "DOODLEBUG_AUTO_TRAIN" in out["notes"][-1]
+
+
+# --- the live readers ----------------------------------------------------------------------------
+def _until(done, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < deadline, "not within the time limit"
+        time.sleep(0.01)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_the_live_readers_give_plausible_values():
+    inputs = waiter.system_inputs(lambda: False)
+    assert inputs.hz > 0
+    total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    # a value left in kB (meminfo's unit) is at most total / 1024, so the floor catches it
+    assert total // 512 < inputs.memory() <= total
+
+    def system_time():
+        t = os.times()
+        return t.system + t.children_system
+
+    low = system_time()
+    first = inputs.reading()
+    assert low - 0.05 <= first.own_system <= system_time() + 0.05
+    assert len(first.ticks) == 8 and min(first.ticks) >= 0
+    # the counters move (their sum: iowait alone can step back)
+    _until(lambda: sum(inputs.reading().ticks) > sum(first.ticks))
+    share = waiter.foreground_share(first, inputs.reading(), inputs.hz)
+    assert share is not None and 0.0 <= share <= 1.0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_the_sampling_thread_reads_the_system_and_stops(monkeypatch):
+    monkeypatch.setattr(waiter, "MARKER_SECONDS", 0.01)
+    monkeypatch.setattr(waiter, "BUSY_SECONDS", 0.05)
+    before = set(threading.enumerate())
+    with waiter.Control(waiter.system_inputs(lambda: False), lambda phase: None) as control:
+        (sampler,) = set(threading.enumerate()) - before
+        _until(lambda: control.share is not None)  # nothing else calls `tick` here
+        assert 0.0 <= control.share <= 1.0
+    sampler.join(timeout=10)
+    assert not sampler.is_alive()
 
 
 # --- the training lock and leftovers --------------------------------------------------------------
@@ -590,6 +634,7 @@ def test_the_child_waits_trains_indexes_and_switches(child, capsys):
     assert not background.read_json(child.paths.state)["attempted"]
 
 
+@pytest.mark.slow
 def test_the_child_stops_at_its_time_limit_during_indexing(child, monkeypatch, capsys):
     (child.repo.root / "tests/e2e/test_late.py").write_text("def test_late():\n    pass\n")
     real = engine.index

@@ -187,7 +187,7 @@ carries a trace.
   - record a green run, then a failing run over a lowered budget (an environment override is
     not allowed; use the default, with large diffs);
   - show both traces;
-  - run the installed 0.2.0 `/home/cprch/.local/bin/dbug status` on it, which reports
+  - run the installed 0.2.0 `~/.local/bin/dbug status` on it, which reports
     `skipped_files: 0`.
 
 ## Implementation Guidance

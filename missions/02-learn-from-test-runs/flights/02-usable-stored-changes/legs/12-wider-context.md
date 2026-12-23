@@ -116,7 +116,7 @@ level is one git call.
     `binary`). Make sure no doc claims otherwise; the textconv and external diff stay off by
     flag.
 - [ ] **AC10, the replays for the HAT.** With the development build, rebuild each change
-  **read-only** in the plain clone `/home/cprch/projects/doodlebug/workspaces/rec/the-one`, with
+  **read-only** in the plain clone `workspaces/rec/the-one`, with
   Leg 11's AC10 method and its before-and-after proof that nothing was written:
   - the red-first state: the clone's working tree on `scratch/red-first`, with `capture` and a
     `Config` from the working tree. Prove that `capture` writes nothing to the clone;

@@ -1165,7 +1165,7 @@ record in `test-records/` per session, left untracked). `uv run ruff check .` an
 
 **AC8 manual check** (scratch repository `/tmp/claude-1000/s/473987944388/scratchpad/ac8/repo`, one committed file, then an uncommitted source edit, an uncommitted test edit and a `.env`). Receipt confirmed first: `uv-receipt.toml` names `git = "https://github.com/msieurthenardier/doodlebug?rev=v0.2.0"`. Recorded with the development build (`uv run dbug begin` and `record --state`); the record's `change` has all six new fields.
 
-Installed 0.2.0 (`/home/cprch/.local/bin/dbug status --repo ...`), the `results` section:
+Installed 0.2.0 (`~/.local/bin/dbug status --repo ...`), the `results` section:
 ```
 {"dir": ".doodlebug/results", "exists": true, "records": 1, "attempts": 1, "skipped_files": 0,
  "versions": {"1": 0, "2": 1, "other": 0},
@@ -1266,7 +1266,7 @@ No git-building test was added (AC5's test reads only doodlebug's own objects; t
 
 **Full suite:** `uv run pytest -m "not slow"`: 785 passed (junit `tests="785"`), exit 0. `ruff check .` and `ruff format --check .` clean. (738 before: +47 tests.)
 
-**AC5 manual check** (installed `/home/cprch/.local/bin/dbug`, `doodlebug 0.2.0`, in a scratch repository `scratchpad/ac5`): `res/r1.json` (attempt 1 fails `x` and `w`, ran `x`, `w`) and `res/r2.json` (the same fingerprint, near attempt `expensive` minus `w`, ran 3 ids). `dbug status` with 0.2.0: `records: 2, skipped_files: 0, verified_flakes: 0`. The development build (`uv run dbug status` in the same directory): `records: 2, skipped_files: 0, verified_flakes: 1`; `derive_flakes` names `x` only, not `w` (an exception). Records built by `scratchpad/mk.py` with the test helpers.
+**AC5 manual check** (installed `~/.local/bin/dbug`, `doodlebug 0.2.0`, in a scratch repository `scratchpad/ac5`): `res/r1.json` (attempt 1 fails `x` and `w`, ran `x`, `w`) and `res/r2.json` (the same fingerprint, near attempt `expensive` minus `w`, ran 3 ids). `dbug status` with 0.2.0: `records: 2, skipped_files: 0, verified_flakes: 0`. The development build (`uv run dbug status` in the same directory): `records: 2, skipped_files: 0, verified_flakes: 1`; `derive_flakes` names `x` only, not `w` (an exception). Records built by `scratchpad/mk.py` with the test helpers.
 
 **AC10, the replay** (`git fetch origin main` in `workspaces/rec/the-one`: `8cec1e34..6bc4ddb8`, succeeded; read-only `git show`/`ls-tree`/`cat-file` after that; nothing checked out, nothing of the-one's run). 35 sortie 31 records at `6bc4ddb8` under `.doodlebug/results/` (the default; no `[results] dir` in its config). Script: `scratchpad/replay.py` (`config.load` of `git show <commit>:doodlebug.toml` into a scratch file, `mapping.lazy_mapper(repo, cfg, commit)`'s universe, `_build_ran` from the stored ids, `dumps`; every result also checked to `loads` back equal and to keep `count` and `hash`).
 - **Config:** the-one's `doodlebug.toml` is byte-identical at `8cec1e34` and `6bc4ddb8`. One record (`...c89fa02c`, commit `994fbe9c`) is not in the clone, so `6bc4ddb8` was substituted for its config and universe.
@@ -1353,7 +1353,7 @@ Adjusted, per record (one attempt each; the form is `list` unless named):
 - runs 1-5: stored, change `bytes` 8155, 16310, 24465, 32620, 40775 (`changes/` held 10 files, 125,090 B).
 - run 6: `{'bytes': 0, 'files': 0, 'cut': 6, 'stored': 'over_budget'}`, note "the change was not stored: key branch=topic already stores 122 KB of its 160 KB budget"; nothing added to `changes/`.
 - dev `dbug status`: `changes.over_budget` = `{'records': 1, 'keys': [{'branch': 'topic'}], 'more': 0}`, `skipped_files: 0`.
-- installed `/home/cprch/.local/bin/dbug` (`doodlebug 0.2.0`) `status` on the same directory: `records: 6, skipped_files: 0`.
+- installed `~/.local/bin/dbug` (`doodlebug 0.2.0`) `status` on the same directory: `records: 6, skipped_files: 0`.
 
 **Deviations and anomalies**
 - Deviation (AC4 wording): "hash, manifest and fill are null" is the typed value, not a written key. As with 0.2.0's hashless change, null optional keys are omitted from the JSON, so `manifest` and `fill` do not appear in an over-budget record, and `hash` is a written `null`. Tests assert it.
@@ -1405,7 +1405,7 @@ Adjusted, per record (one attempt each; the form is `list` unless named):
 - green run (one untracked file): no `change`; `trace`: `{"paths": ["src0.py", "fail.xml"], "total": 2, "unlisted": 0, "withheld": 0}`.
 - failing runs 1-4 stored (change `bytes` 16,594, 24,782, 32,970, 41,158; `files` 3 to 6).
 - failing run 5: `{'bytes': 0, 'files': 0, 'cut': 7, 'stored': 'over_budget'}`, note "the change was not stored: key branch=topic already stores 115 KB of its 160 KB budget". Run 6 the same with `cut: 8`. Run 6's `trace`: `{"paths": ["src0.py", ..., "src6.py", "green.xml"], "total": 8, "unlisted": 0, "withheld": 0}`; no `manifest` on its change.
-- installed `/home/cprch/.local/bin/dbug` (`doodlebug 0.2.0`) `status` on the same repository: `records: 7, skipped_files: 0`.
+- installed `~/.local/bin/dbug` (`doodlebug 0.2.0`) `status` on the same repository: `records: 7, skipped_files: 0`.
 
 **Deviations and anomalies**
 - Deviation (AC2 signature): `build_trace(manifest_text, withheld, *, diff_hash=None)`. `parse_manifest` binds a manifest to its diff hash, which the spec's two-argument signature does not carry. `record_run` passes `state.diff_hash`; with none, the builder reads the hash the manifest names itself, so every other strict check still applies.
@@ -1491,7 +1491,7 @@ time: 53.5 s on this branch against 49.4 s on `main`, run back to back.
 
 The exclusion run's manifest `unlisted` is 0. (The "+20/-217" shape of `api.py` is the manifest's added/removed; the earlier "237 changed lines" is the sum.) The text `evals/` still occurs inside the excluded run's diff and state JSON as file content (for example code that mentions the directory); no path is under it.
 
-Clone read-only check (`/home/cprch/projects/doodlebug/workspaces/rec/the-one`): `git status --porcelain` (4 lines), HEAD `1cbdeb7a`, branch `scratch/red-first`, and `find .git -newer <marker>` (`.git` and `.git/index`) are identical before and after the two runs. The baseline `git status` itself refreshed the index timestamp, so the marker was set before it; the replay added nothing.
+Clone read-only check (`workspaces/rec/the-one`): `git status --porcelain` (4 lines), HEAD `1cbdeb7a`, branch `scratch/red-first`, and `find .git -newer <marker>` (`.git` and `.git/index`) are identical before and after the two runs. The baseline `git status` itself refreshed the index timestamp, so the marker was set before it; the replay added nothing.
 
 **AC11:** `uv run pytest` passes in full (865 executions, 2 slow), ruff check and format clean. Fast suite (`-m "not slow"`, 863 tests): 60.6 s wall, against 53.5 s at the flight review (a single run, with the new tests and 8 more test-record writes included; not run back to back with `main`).
 

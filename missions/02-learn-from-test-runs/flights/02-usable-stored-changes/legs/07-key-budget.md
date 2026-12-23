@@ -177,7 +177,7 @@ design review for size, as Leg 2 was. See the flight log.
   - a failing run, then failing runs with different, large diffs on one key, until one goes
     over the budget;
   - show `dbug status`'s `over_budget`;
-  - the installed 0.2.0 `/home/cprch/.local/bin/dbug status` on the same directory reports
+  - the installed 0.2.0 `~/.local/bin/dbug status` on the same directory reports
     `skipped_files: 0`.
 
 ## Implementation Guidance

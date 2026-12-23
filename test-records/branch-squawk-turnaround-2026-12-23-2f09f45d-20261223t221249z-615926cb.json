@@ -1,0 +1,84 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.7.0",
+  "key": {
+    "branch": "squawk/turnaround-2026-12-23"
+  },
+  "run": {
+    "id": "20261223t221249z-615926cb",
+    "url": null,
+    "label": "agent:developer",
+    "selection": []
+  },
+  "commit": "e97c09c46d1e5df283f7384115f51a7d2a44ce5c",
+  "tree": "71254607f53bb4f841a4ace496027f874766999c",
+  "target": "main",
+  "target_source": "config",
+  "base": "e97c09c46d1e5df283f7384115f51a7d2a44ce5c",
+  "created": "2026-12-23T22:12:49Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 1109,
+        "passed": 1109,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": "all",
+        "count": 25,
+        "hash": "1a946c45abf89bd11f7edf4bc4751857d6197be8b4cb79062cf626b5fca55462",
+        "ids": [],
+        "skipped": [],
+        "truncated": 0,
+        "complete": true,
+        "partial": []
+      },
+      "fingerprint": "64f6c5b1cffd6e999f327a846ce25452f90c864f",
+      "changed": false
+    }
+  ],
+  "tests": [],
+  "state": {
+    "fingerprint": "64f6c5b1cffd6e999f327a846ce25452f90c864f",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/train.py",
+      "tests/test_active.py",
+      "tests/test_waiter.py",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/04-records-and-status.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/06-lean-ran.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/07-key-budget.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/08-trace.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/09-the-one-target-and-check.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/11-exclude-paths.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/12-wider-context.md",
+      "pyproject.toml",
+      "squawks/0019-remove-operator-paths.md",
+      "squawks/0020-keep-training-cost.md",
+      "squawks/0021-share-trained-run-in-new-tests.md",
+      "squawks/0022-test-live-cpu-memory-readers.md",
+      "squawks/0023-uv-sync-sees-version-change.md"
+    ],
+    "total": 18,
+    "unlisted": 0,
+    "withheld": 0
+  }
+}

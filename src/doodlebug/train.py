@@ -1067,6 +1067,7 @@ def _run(
                 "shipped": switch["revision"],
                 "switch": switch,
                 "failure": switch["reason"] if switch["failed"] else None,
+                "cost": cost,
             },
         )
     except OSError as exc:

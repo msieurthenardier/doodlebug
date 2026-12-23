@@ -169,6 +169,7 @@ paths = ["tests/unit/**/test_*.py"]
 [model]                      # optional; defaults to the built-in pin
 repo = "ibm-granite/granite-embedding-small-english-r2"
 revision = "2ab6fa8ea2d674564defd37171ae19079b864b33"   # exact commit, bumped by a reviewed edit
+# use = "auto"               # or "trained" or "stock" (see "Which model searches use")
 ```
 
 ## Cache and deployment
@@ -283,7 +284,7 @@ per run: which tests ran, and the failures, with the state and the change the ru
 prints a summary (`written`, `attempt`, `counts`, `mapped`, `unmapped`, `ambiguous`, `notes`,
 `state`, `change`, `seconds`). A run with no failures is recorded too; only input with no test
 cases at all writes nothing. A re-run is another `--attempt` of the same run id; the same input
-again is a no-op. It reads git offline, never opens the cache and never loads the model.
+again is a no-op. It reads git offline, never opens the cache database and never loads the model.
 
 A local run needs no `--key` or `--run-id`. The default key is `branch:<current branch>` when
 `--commit` is HEAD and HEAD is on a branch, and `commit:<the commit>` otherwise (a detached
@@ -913,6 +914,15 @@ cannot be used (outside the repository, inside `.git`, a bare repository) is a n
   (the records read whose change has `stored: "over_budget"`), `keys` (the distinct keys, as
   objects sorted by their canonical JSON, at most 20) and `more` (the keys beyond those).
 
+**`training`** (additive to `doodlebug.status/1`): `use`; `model` (`repo`, `revision`, `kind`
+`trained` or `stock`), the model searches use at this scope and revision; `reason` in words, the
+90% fallback included; `pointer` (or null); and `latest` (or null), from `last-train.json`, with
+`scope`, `comparison`, `gate`, `failure`, a `summary` such as `3 of 8 eval keys; the gate did not
+pass`, and `gate_scored` (the comparison model, not the shipped one). The top-level `model` and
+vector counts describe the model searches use; during a coverage fallback `background` is still
+the trained model's build. Status loads no model, so it cannot see weights that would fail to
+load.
+
 Reading is bounded: at most 5000 record files and 256 MB, newest names first (run ids begin with a
 timestamp); the rest is counted in `skipped_files` and the flake and usable counts are noted as
 partial. There are no time-dependent fields, so two calls on one directory are identical.
@@ -1101,11 +1111,63 @@ A trained model (made by `dbug train`) lives outside every repository, in the pe
   weights are hashed once per process (memoised by path, size and mtime) and must equal the
   revision, so a restore that changes only the mtime still loads. A refusal is the keyword-only
   fallback with a note. `available()` never hashes. `local/` is never fetched
-  (`dbug model fetch` refuses it), and `[model] repo = "local/..."` is refused in a config until
-  searches use trained models (Flight 5); only `dbug measure --model` uses one.
+  (`dbug model fetch` refuses it), and `[model] repo = "local/..."` is refused in a config: configs
+  are committed, and a trained model exists on one machine (`[model] use` selects it).
 - **Retention:** the newest 2 models of each side (`compare`, `shipped`) per project; older ones
   are renamed to a tombstone and deleted, with their vector rows (`Cache.drop_vectors`, one
-  transaction; skipped with a note when the cache is degraded). Only training prunes.
+  transaction; skipped with a note when the cache is degraded). Only training prunes, and it
+  never removes the model the pointer names (below).
+
+### Which model searches use
+
+**`[model] use`** is `"auto"` (default), `"trained"` or `"stock"`; anything else is an error. It
+works with or without `repo` and `revision`, which must still come together.
+
+- `stock`: the configured model. This is the way back, and it applies to the next search.
+- `trained`: the pointer's model, whatever its comparison said.
+- `auto`: the pointer's model only when its gate passed. A failed gate means stock, even when an
+  older model had passed: the newer comparison is the better evidence.
+
+**The pointer** is `<models>/<project>/active.json`: the shipped `revision`, its `base` (`repo`,
+`revision`), the `gate` and the `time`. It is written by temporary file and rename and read on
+every call, with the config, so a switch or a change of `use` applies to the next search. Clones
+and worktrees of a project share it, and so do separate projects that share a first root commit
+(one template cloned with its history). A pointer whose base differs from the configured model is
+ignored; so is one that cannot be read, and a shallow clone or a git error means stock. Status
+gives the reason. `doodlebug.search`, `query`, `index`, `status` and the MCP tools all apply it;
+`dbug measure` and `dbug train` rank with exactly the models they name.
+
+**The gate** (`gate` in the train report): all of a valid comparison with a trained model; no
+eval-side case left out of the trained or stock ranking of its primary query (an error, a keyword
+fallback or partial vectors); at least 8 keys in the paired difference; and a mean recall
+difference (trained minus stock) of 0 or more at both 5% and 10% of the suite. It reports
+`passed`, `reasons`, `keys`, `min_keys`, `pairs`, `recall` and the bootstrap `interval` when
+computed. **It is not a significance test**, and it scores the comparison model, not the shipped
+one, which trained on every record.
+
+**The switch**, at the end of `dbug train`: gate, index, pointer, prune. The new shipped model is
+indexed only when `use` would select it (and `[query] mode` is not `"keyword"`): the working
+tree's default scope, and `all` too when the model in use has vectors for at least 90% of it.
+Each scope is indexed twice (the second pass picks up tests edited meanwhile) and must be complete
+and saved. Until the pointer moves, searches use the old model; a failed or incomplete index
+leaves it where it was, and the report says why. With no shipped model it stays. When no index is
+needed (`stock`, a failed gate under `auto`) it moves without one; a later `use = "trained"` needs
+one `dbug index` (or `[index] auto`).
+
+**The fallback**, per search; the pointer is untouched. The trained model is not used when:
+
+- it is missing or incomplete (a note; status gives the reason);
+- it has vectors for fewer than 90% as many in-scope tests as stock has, and stock can run (a
+  note). With `[index] auto` on, the background build is asked for the trained model;
+- it fails to load (a note, and a stock answer fused from stock's vectors).
+
+`dbug index` always builds the selected model, so it is the repair. A query that ranks no vectors
+(`--keyword-only`, keyword mode, no query, no tests) gets no fallback note and starts nothing. A
+query's `config.model`, `model_source` (`local` for a trained model) and vector counts describe
+the model that ranked.
+
+**Older versions reject `[model] use`** as an unknown key, which breaks their `query`, `begin` and
+`record`: upgrade every install before committing it.
 
 ### `dbug train`
 
@@ -1113,10 +1175,12 @@ A trained model (made by `dbug train`) lives outside every repository, in the pe
 [--html FILE]` builds training examples from the project's results records, trains a **comparison
 model** on the older records, scores it against the stock and keyword searches on the newer
 records, trains the **shipped model** on every record, prunes old models, and prints a
-`doodlebug.train/1` report. It needs a `doodlebug.toml`, the `semantic` extra and the base model
-in the local Hugging Face cache (exit 2 otherwise, and for a shallow clone). It runs in the
-foreground, writes models and vectors only into the per-user cache (never into the repository),
-and makes no network call. Exit 0 when it ran, even with no examples.
+`doodlebug.train/1` report. Before pruning it judges the gate and switches searches (see "Which
+model searches use"). It needs a `doodlebug.toml`, the `semantic` extra and the base model
+in the local Hugging Face cache (exit 2 otherwise, and for a shallow clone). Run as a command it
+stays in the foreground (the background child runs the same training, see "Background training").
+It writes models and vectors only into the per-user cache (never into the repository) and makes
+no network call. Exit 0 when it ran, even with no examples.
 
 **The sets.** A first keyword-only run of `dbug measure` (same `--all`, `--until` and target)
 gives the split and `cases_digest`. The **train set** is the capped cases of the split's train
@@ -1172,11 +1236,15 @@ each `{total, new, existing}`, `skipped` by reason, `minimum`); `compare` and `s
 `doodlebug.measure/1` report with the `trained` row, `run.score_side` `"eval"`: scored on the
 eval side only, over the same cases and split), `comparison_valid`
 (false, with a note, when the second run's `cases_digest` or split differs from the first's),
-`trained_minus_stock`, `overlap` (the eval-side labels whose test file is also a train-side label:
+`gate`, `switch` (`use`, `moved`, `revision`, `previous`, `indexed` (per scope: `scope`, `tests`,
+`with_vectors`, `without_vectors`, `saved`), `reason`, `failed`), `trained_minus_stock`,
+`overlap` (the eval-side labels whose test file is also a train-side label:
 `count` and `labels`; those evaluation failures are not independent of the training), `cost`
 (seconds for the pre-run, examples, each fit, scoring and pruning; each fit's peak memory and its
 kind; the load average before and after; the device), `prune`, `notes` and `training` (the page's
-summary). Peak memory is `torch.cuda.max_memory_allocated` on CUDA, and on the CPU the process's
+summary). It also writes `<models>/<project>/last-train.json`, which status reads: `started`,
+`finished`, `scope`, `until`, `base`, `examples`, `comparison` (`valid`, `cases`, `keys`,
+`pairs`, `verdict`, `recall`, `interval`), `gate`, `shipped`, `switch` and `failure`. Peak memory is `torch.cuda.max_memory_allocated` on CUDA, and on the CPU the process's
 resident-set high-water mark since the fit began (`VmHWM`, after resetting it through
 `/proc/self/clear_refs`), labelled with its kind.
 
@@ -1226,6 +1294,102 @@ the-one run produced the same two revisions as the first, so every vector was re
 fits (about 1.2 and 2.5 minutes) and the example build were most of the time. A project whose
 revisions are new pays the re-indexing again. The doodlebug row also trained a new pair of
 models because its records, and so its digest, differ from the one measured before.
+
+### Background training
+
+Opt-in and Linux only. **The switch** is `[train] auto = true` (default false), overridden by
+`DOODLEBUG_AUTO_TRAIN=1|0` (another value is an error: `query` and `mcp` exit 2 up front, `record`
+writes its record and adds a note). Never when `CI` is set. Older versions reject `[train]` as an
+unknown key, which breaks their `query`, `begin` and `record`: upgrade every install first.
+
+**The starters** are `dbug record`, `dbug query` and the MCP `search_tests`, once, after their
+answer is ready; `train`, `index`, `begin`, `status` and the library never start one. The starter
+never changes a command's output or exit status. It spawns one detached
+`dbug train --all --background STATE` per project and cache root, with both auto switches off.
+None starts for 10 minutes after a child that ended without recording an attempt, however it
+ended (a kill counts from when the next starter notices it).
+
+**The child** sets nice 19 and `SCHED_IDLE` before torch is imported, has half the cores and
+`OMP_WAIT_POLICY=PASSIVE`, and exits without an attempt when the repository or config is gone,
+the switch that started it from the config is off again, or the base model is not available.
+
+- **Due:** at least 5 distinct (key, test id) usable failures not in the last attempt's set, and
+  24 hours since that attempt finished (since it started, for a killed one). Checked before the
+  wait and again after it.
+- **The idle signal** is the foreground CPU share from `/proc/stat` (user, system, irq and softirq
+  over the total, leaving out `nice`, less the child's own system time).
+- **Start:** 10 one-minute samples in a row under 20%, no run marker and 8 GB `MemAvailable`; then
+  the machine's one training lock. It gives up after 12 hours.
+- **While working:** a marker, or a 30-second sample at 40% or more, drops a fit (its memory is
+  freed and it restarts from the base) and pauses encoding before the next text, with no cache
+  transaction open, until 2 minutes of samples under 20% with no marker. 12 hours after it began it
+  stops, a failed attempt. The pointer moves only at the end of a switch, so any stop or failure
+  leaves searches as they were.
+- **Under 20 examples** it stops after building them: no fit, and the pointer and the last
+  comparison stay.
+- **CUDA** only with at least 3 GB of it free.
+
+**Every training** (foreground too) holds one lock per cache root (a second `dbug train` exits 2,
+naming the pid), removes what killed trainings left (`.tmp-*`, `.tomb-*`, `.fit-*`), and waits at
+least 30 seconds for any cache lock. **An attempt** is a background run, or a foreground run over
+all tests with no `--until`: `last-train.json`'s `attempt` (`started`, `finished`, `outcome`
+`trained`, `too_few_examples`, `failed` or `stopped`, `failure`, `seen`: hashes of the failures),
+written as training begins (if it cannot be, nothing is trained) and again when it ends.
+
+**Files** under `<cache root>/auto/`: `train-<project>.lock`, `.json` (`started`, `finished`,
+`attempted`, `phase`, `pid`, `by`) and `.log` (appended to, trimmed when a child starts: a line
+per sample while waiting, each drop, pause and resume, and how it ended);
+`training.lock` and `training.json` (`project`, `pid`); `runs/<hash>`, the run markers.
+
+**Run markers.** `dbug begin` writes one named by the state file's path and `dbug record --state`
+removes it, even when recording fails; they are written whatever the switch says, and count while
+their age is under 2 hours in either direction.
+
+**Status:** `training.background` is `{state, log, until, pid}`, `state` being `off`, `idle`,
+`waiting`, `training`, `paused` or `cooling_down` (`until` is its end, epoch seconds); a
+foreground training of the project shows as `training`. `training.attempt` is the last attempt's
+`started`, `finished`, `outcome` and `failure`.
+
+**Limits:** a run that never calls `dbug begin`, a marked run over 2 hours and load on the Windows
+side of WSL2 are not seen; the background index build runs at nice 10, so the idle signal does not
+see it; with scheduler autogroups on, nice 19 does not yield to other sessions.
+
+**Measured cost of one run** (2026-12-22, N = 1, so an observation and not a guarantee). A
+throwaway clone of the-one at `c79bbc3c`: 830 tests, 27 examples at `all`, 15 eval cases from 4
+keys (small). A scratch cache holding only a stock index of the default scope (267 tests; 8 min
+2 s cold, foreground, before the run). One 20-core WSL2 host with 15 GB of memory, CPU torch, 10
+threads. The host was shared, and other work ran during the second half.
+
+| Phase | Wall | Of which paused | Peak resident |
+|---|---|---|---|
+| Waiting (held off by 8 busy processes for 3 samples, then 10 idle ones) | 13 min 0 s | | 0.03 GB |
+| Examples | 1 min 49 s | | |
+| Comparison fit (12 steps) | 1 min 17 s | | 2.9 GB |
+| Scoring: stock and trained indexes of every case's suite | 60 min 45 s | 2 min 55 s (a run mark) | |
+| Shipped fit (16 steps) | 6 min 5 s | 2 min 35 s (a run mark: the fit was dropped and restarted) | 5.8 GB |
+| Switch: index 267, then 830 tests, move the pointer | 1 h 58 min 39 s | 1 h 26 min (other work, unmarked) | |
+| **Training, start to end** | **3 h 8 min 33 s** | **1 h 32 min** | **5.8 GB** |
+
+It used 5.9 CPU-hours, nice 19 and `SCHED_IDLE` throughout, and while paused under a second of CPU
+in an hour. Most of the time is indexing under the two new models. The gate did not pass (4 of 8
+eval keys; recall difference +0.000 at 5% and 10%); the pointer moved because the config said
+`use = "trained"`.
+The switch indexed all 830 tests as well as the default scope: scoring had just embedded every
+test with the stock model, so the 90% rule for `all` was met. Expect that after any background
+run, whatever scope the project searches.
+
+Search time in the same run (`dbug query` in a new process each time, which loads the model and,
+for a trained one, hashes its weights; default scope, fully indexed; 10 each, seconds):
+
+| When | Median | Range | Against idle |
+|---|---|---|---|
+| Idle | 2.90 | 2.82 to 3.04 | |
+| During the comparison fit | 5.42 | 4.11 to 5.60 | 1.87 |
+| During scoring's indexing | 3.59 | 3.52 to 3.97 | 1.24 |
+| During the switch's indexing | 3.84 | 3.62 to 6.42 | 1.32 |
+| With the trained model, after the run | 3.19 | 3.04 to 4.53 | 1.10 |
+
+The first search after the switch took 4.53 s.
 
 ## Agent access: `dbug mcp`
 

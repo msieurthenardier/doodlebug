@@ -6,8 +6,8 @@ project is the repository's first root commit (sorted), and the revision is the 
 ``model.safetensors``; searches name it ``local/<project>@<revision>``. Files are copied into a
 ``.tmp-*`` directory and renamed, so a crash never leaves a directory that looks complete.
 
-It copies files and hashes bytes only (no torch). ``semantic`` checks the weights on load; nothing
-here is used by a search until Flight 5.
+It copies files and hashes bytes only (no torch). ``semantic`` checks the weights on load, and
+``active`` says which model a search uses.
 """
 
 from __future__ import annotations
@@ -181,14 +181,17 @@ def resolve(repo: git.Repo, rev: str) -> tuple[str, str, dict]:
     raise UsageError(f"trained model {rev!r}: {why}; this project's models: {shown}")
 
 
-def prune(project: str, keep: int = 2, cache: Cache | None = None) -> dict:
+def prune(
+    project: str, keep: int = 2, cache: Cache | None = None, *, protect: str | None = None
+) -> dict:
     """Remove all but the newest ``keep`` models of each side (a model survives while any side
-    keeps it), with their vector rows when a cache is given. Returns ``{"removed": [revisions],
+    keeps it), with their vector rows when a cache is given. ``protect`` (the revision searches
+    are pointed at) is never removed. Returns ``{"removed": [revisions],
     "vector_rows": n, "notes": [...]}``."""
     if keep < 0:
         raise ValueError("keep must be 0 or more")
     found = list_models(project)
-    kept: set[str] = set()
+    kept: set[str] = {protect} if protect else set()
     for side in SIDES:
         mine = [m for m in found if side in (m.get("sides") or [])]
         kept.update(m["revision"] for m in mine[:keep])
@@ -212,3 +215,16 @@ def prune(project: str, keep: int = 2, cache: Cache | None = None) -> dict:
     if cache is not None and removed and cache.degraded:
         notes.append("the cache is degraded: vector rows were not dropped")
     return {"removed": removed, "vector_rows": rows, "notes": notes}
+
+
+def sweep() -> int:
+    """Remove the leftovers of killed runs in every project: half-saved (``.tmp-*``), half-removed
+    (``.tomb-*``) and fit (``.fit-*``) directories; how many. Only for the holder of the training
+    lock, so none of them belongs to a live training. A complete model is never touched."""
+    removed = 0
+    for pattern in (".tmp-*", ".tomb-*", ".fit-*"):
+        for d in models_dir().glob(f"*/{pattern}"):
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+                removed += 1
+    return removed

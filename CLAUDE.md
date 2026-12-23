@@ -41,8 +41,20 @@ extra), which `cli.py` imports only inside the `mcp` command.
 Automatic background indexing (`[index] auto`, `DOODLEBUG_AUTO_INDEX=1|0`, off by default;
 `src/doodlebug/background.py`) is started only by the CLI's hook, never by the library, and
 `index` never starts one; its lock, state and log live under the cache's `auto/` directory.
-Apart from git (`git.py`), the package starts a process only in `background.py`, and only when the
-CLI passes its hook; `doodlebug.search` never does.
+Apart from git (`git.py`), the package starts a process only in `background.py`: the index build
+when the CLI passes its hook, and the training child when `cli.py` or `mcp_server.py` asks
+(`start_training`, after `record`, `query` and `search_tests`); `doodlebug.search` never does, and
+neither do `train`, `index`, `begin` or `status`.
+Background training (`[train] auto`, `DOODLEBUG_AUTO_TRAIN=1|0`, off by default, never under `CI`,
+Linux only): `background.py` holds the starter, the locks, state, log and run markers under
+`auto/`, taking the project id and config from its callers (it never imports `models`).
+`src/doodlebug/waiter.py` holds what the child decides (due, idle, busy, the wait, the brakes) over
+injected clock, sampler, memory and markers; it imports only `errors` and starts no process.
+`cli.py` composes the child (`train --background STATE`) and takes the one training lock for every
+`dbug train`; `train.py` imports neither module and gets the brakes as callables (`check`, `wait`;
+`semantic.set_pacer` for encoding), signalled by `errors.FitDropped` and `TrainingStopped`
+(`BaseException`s: never catch them on the way). Every training holds `cache.busy_floor`.
+No test starts a real training child (`tests/conftest.py` makes the spawn fail).
 The query pipeline lives in `src/doodlebug/pipeline/`, one module per stage (prepare, refresh,
 vectors, rank, render), with every note built as data (a code and its parameters) and rendered
 from one template table in `pipeline/notes.py`; `engine.py` keeps only the entry points. Stage
@@ -82,20 +94,30 @@ run-wide. `train` and `cli.py`'s `measure --model` (for a model with a `compare`
 `src/doodlebug/models.py` stores trained models (`local/<project>@<sha256 of the weights>`) under
 `cache.models_dir()` (`<cache root>/models/<project>/<revision>/`, never in a repository): `save`
 copies an explicit file allowlist into a `.tmp-*` directory and renames it, `resolve` takes a
-revision or an 8+ character prefix, `prune` keeps the newest 2 of each side and drops their vector
-rows (`Cache.drop_vectors`). `<project>` is the first sorted root commit (a shallow clone is
+revision or an 8+ character prefix, `prune` keeps the newest 2 of each side (never its `protect`
+revision, the one searches point at) and drops their vector rows (`Cache.drop_vectors`). `<project>` is the first sorted root commit (a shallow clone is
 refused). `semantic.model_path` is the one resolver; a local model never falls through to the hub,
 its size is checked on load and its weights hashed once per process (`semantic._VERIFIED`);
 `available()` never hashes. It imports only `cache`, `git`, `errors` and `semantic`, loads no
-torch, and only `cli.py` and `train.py` import it. Searches do not use trained
-models until Flight 5 (`[model] repo = "local/..."` is refused).
+torch, and only `active.py`, `cli.py` and `train.py` import it.
+`src/doodlebug/active.py` chooses the model searches use (`[model] use` = `auto` | `trained` |
+`stock`, and the project's pointer `<models>/<project>/active.json`; `[model] repo = "local/..."`
+is refused). It owns that file and `last-train.json`, reads both on every call, and never fails a
+search. It imports only `models`, `semantic`, `git`, `cache`, `config` and `errors`, loads no
+torch, and only `engine`, `train`, `report`, `cli.py` and `mcp_server.py` may import it.
+`engine.search`, `index` and `status` apply it; `measure` and `train` pass `exact_model=True` on
+every engine call. The per-search fallback to stock (under 90% of stock's vector coverage, or a
+failed load) is `pipeline/fallback.py`, which is given the stock `Config`; `index` always builds
+the selected model. `train` gates, indexes (twice per scope, complete and saved), moves the
+pointer and only then prunes; a failed index leaves the pointer.
 `src/doodlebug/train.py` (`dbug train`, `doodlebug.train/1`) builds the training examples from the
 records (the anchor shaped as the search shapes it, `semantic.query_pieces`; the positive and the
 hard negative from `semantic.document_chunks`), runs the plain torch loop (`fit`), and calls
-`measure.measure` for the split and for the comparison. It imports only `measure`, `models`,
+`measure.measure` for the split and for the comparison. It imports only `active`, `measure`, `models`,
 `semantic`, `engine`, `keyword`, `discover`, `config`, `cache`, `git`, `versions` and `errors`
 (never `runstate`, `report`, `pipeline`, `results`, `measure_html` or `change`), imports torch,
-transformers and numpy only inside its functions, runs in the foreground and starts no process, and
+transformers and numpy only inside its functions, starts no process of its own (`dbug train` runs it
+in the foreground, the background child at low priority), and
 saves models only through `models.save`. Only `cli.py` imports it (and renders the page, so
 `train` never imports `measure_html`). `Cache.drop_vectors` is called only through `models.prune`.
 `src/doodlebug/measure_html.py` holds the page (`render_html` and its helpers), a pure function of the
@@ -103,7 +125,9 @@ report; it imports only the standard library and names from `doodlebug.measure`,
 `runstate`, `change`, `report` or `pipeline`, and only `cli.py` imports it.
 Each version 2 attempt stores the `fingerprint` of its tested state and `changed`; verified flakes
 (`results.derive_flakes`) group evidence by (id, attempt fingerprint), never across versions.
-`dbug record` and `dbug tag` never open the cache or load the model; `tag` needs no repository
+`dbug record` and `dbug tag` never open the cache database or load the model (`begin` and `record`
+write and remove run markers under the cache's `auto/runs/`, and `record` may start the training
+child); `tag` needs no repository
 or config, only the record file. `doodlebug.results` is the record library (types, `read`,
 `write`, `select`, `tag`). `dbug init` creates `.doodlebug/results/` with a README. `.doodlebug/`
 in doodlebug's own repository stays gitignored (a consumer must not ignore its results directory);

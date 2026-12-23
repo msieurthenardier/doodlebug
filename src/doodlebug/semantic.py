@@ -31,7 +31,7 @@ import logging
 import os
 import re
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -288,6 +288,16 @@ def _quiet() -> Iterator[None]:
 
 
 # --- the model ---------------------------------------------------------------------------------
+_pacer: Callable[[], None] | None = None
+
+
+def set_pacer(pacer: Callable[[], None] | None) -> None:
+    """Call ``pacer`` before each text any model in this process encodes (None: nothing). Only the
+    background training sets it, to wait while the machine is busy."""
+    global _pacer
+    _pacer = pacer
+
+
 def pool(hidden):
     """CLS pooling, L2 normalised in float32: the one encoding step (the search and the trainer)."""
     import torch
@@ -334,6 +344,8 @@ class Model:
         out = []
         with _quiet(), torch.inference_mode():
             for text in texts:
+                if _pacer is not None:
+                    _pacer()
                 enc = self.tok(
                     text, add_special_tokens=True, truncation=True, max_length=max_len,
                     return_tensors="pt",

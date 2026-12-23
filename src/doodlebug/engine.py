@@ -10,11 +10,11 @@ through their module names, so a test can patch a stage function where it is def
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from doodlebug import active, git, keyword, semantic, versions
 from doodlebug import background as bg_mod
-from doodlebug import git, keyword, semantic, versions
 from doodlebug.cache import BUSY_TIMEOUT, Cache, cache_path
 from doodlebug.config import (
     CONFIG_NAME,
@@ -28,8 +28,8 @@ from doodlebug.config import (
 )
 from doodlebug.discover import FoundTest
 from doodlebug.errors import GitError
+from doodlebug.pipeline import fallback, prepare, rank, refresh, render, vectors
 from doodlebug.pipeline import notes as notes_mod
-from doodlebug.pipeline import prepare, rank, refresh, render, vectors
 from doodlebug.pipeline.notes import Note, note
 from doodlebug.pipeline.state import BackgroundHook, Prepared, Refreshed, VectorState
 
@@ -68,13 +68,17 @@ def search(
     refresh_budget: float | str | None = None,
     background: BackgroundHook | None = None,
     extra_tests: Sequence[FoundTest] | None = None,
+    exact_model: bool = False,
 ) -> SearchResult:
     """Rank the project's tests for a query: words, identifiers, paths or pasted diff text.
     Ranks by keywords and, when the `semantic` extra and the model are present and the tests have
     vectors, by meaning too (``keyword_only=True`` skips that). ``background`` is the CLI's hook
     for automatic indexing; the library passes none and never starts a process. ``extra_tests``
     is for ``measure`` (and training) only: tests discovered elsewhere, joined to the suite; the
-    query path never passes it, and a ``background`` hook is ignored when it is given."""
+    query path never passes it, and a ``background`` hook is ignored when it is given.
+    The model is the one ``active.select`` chooses, with stock standing in when the trained one
+    would serve worse (``fallback``); ``exact_model`` (``measure`` and training) ranks with
+    exactly ``config``'s model."""
     if extra_tests is not None:
         background = None
     shape = prepare._check_shape(shape)
@@ -83,6 +87,9 @@ def search(
     cache = Cache.open()
     try:
         p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
+        sel = None if exact_model else active.select(p.repo, p.config)
+        if sel:
+            p = replace(p, config=sel.config)
         refresh_limit = (
             explicit_refresh if explicit_refresh is not None else p.config.refresh_budget
         )
@@ -90,11 +97,12 @@ def search(
         query = keyword.analyze(text, p.all_ids)
 
         kw = rank.keyword_stage(p, cache, query)
-        vs = vectors._vector_state(p, cache)
-        sem = vectors._semantic_pass(
-            p, cache, vs, query, text, list(kw.ranked), shape=shape,
-            refresh_budget=refresh_limit, keyword_only=keyword_only, hook=background,
+        served, sem = fallback.semantic_stage(
+            p, cache, sel.stock if sel and sel.trained else None, query, text, list(kw.ranked),
+            shape=shape, refresh_budget=refresh_limit, keyword_only=keyword_only,
+            hook=background, missing=sel.revision if sel and sel.kind == "missing" else None,
         )  # fmt: skip
+        p, vs = served.p, served.vs
         fin = rank.fuse(p, kw, sem, vs)
 
         n_return = spec.resolve(len(p.tests)) if query.no_query is None else 0
@@ -150,14 +158,18 @@ def index(
     keyword_only: bool = False,
     background: bool = False,
     extra_tests: Sequence[FoundTest] | None = None,
+    exact_model: bool = False,
 ) -> dict:
     """Prewarm keyword entries and, unless ``keyword_only``, the vectors of every test in scope
     (no time budget). ``background`` is the detached build's mode: a locked cache write waits
     long, never degrades silently (the build stops, before loading the model if the cache is
-    already unwritable), and units embedded meanwhile by queries are skipped."""
+    already unwritable), and units embedded meanwhile by queries are skipped. It always builds
+    the selected model, never the stock stand-in; ``exact_model`` builds ``config``'s own."""
     cache = Cache.open(busy_timeout=bg_mod.CHILD_BUSY_TIMEOUT if background else BUSY_TIMEOUT)
     try:
         p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
+        if not exact_model:
+            p = replace(p, config=active.select(p.repo, p.config).config)
         tokenized, keyword_seconds = refresh._refresh(p.repo, cache, p.tests)
         vs = vectors._vector_state(p, cache)
         notes: list[Note] = []
@@ -188,15 +200,79 @@ def index(
         cache.close()
 
 
+def _training(
+    p: Prepared, sel: active.Selection, vs: VectorState, served: fallback.Served | None
+) -> dict:
+    """Status's ``training``: the model searches use and why, the pointer, and how the latest
+    training did (DD11)."""
+    use = sel.stock.model_use
+    chosen = served.p.config if served else sel.config
+    if served:
+        reason = (
+            f"the trained model has vectors for {vs.with_vectors} tests, under 90% of the stock "
+            f"model's {served.vs.with_vectors}"
+        )
+    elif sel.trained:
+        reason = 'use = "trained"' if use == "trained" else "the trained model's gate passed"
+    elif sel.problem:
+        reason = sel.problem
+    elif use == "stock":
+        reason = '[model] use = "stock"'
+    else:
+        reason = "no trained model has been switched to"
+    pointer, last = active.records(p.repo)
+    attempt = (last or {}).get("attempt")
+    return {
+        "use": use,
+        "model": {
+            "repo": chosen.model_repo,
+            "revision": chosen.model_revision,
+            "kind": "trained" if sel.trained and not served else "stock",
+        },
+        "reason": reason,
+        "pointer": pointer,
+        "latest": _latest(last) if last and "finished" in last else None,
+        "attempt": (
+            {k: attempt.get(k) for k in ("started", "finished", "outcome", "failure")}
+            if isinstance(attempt, dict)
+            else None
+        ),
+        "background": bg_mod.training_status(
+            sel.stock.train_auto, lambda: active.project_id(p.repo.root)
+        ),
+    }
+
+
+def _latest(last: dict) -> dict:
+    """``last-train.json`` as status prints it, with the gate in words; fields may be missing."""
+    gate = last.get("gate") if isinstance(last.get("gate"), dict) else None
+    out = {
+        k: last.get(k)
+        for k in ("finished", "scope", "until", "base", "examples", "comparison", "failure")
+    }
+    out["gate"] = gate
+    out["summary"] = None
+    if gate:
+        out["summary"] = (
+            f"{gate.get('keys')} of {gate.get('min_keys')} eval keys; the gate "
+            f"{'passed' if gate.get('passed') is True else 'did not pass'}"
+        )
+    out["gate_scored"] = "the comparison model, not the shipped one"
+    return out
+
+
 def status(
     *,
     repo: Path | str = ".",
     config: Config | Path | str | None = None,
     rev: str | None = None,
     scope: str | None = None,
+    exact_model: bool = False,
 ) -> dict:
     """What is indexed for the tests in scope. Read-only: never creates or writes the cache and
-    never loads the model."""
+    never loads the model. ``model`` and the vector counts describe the model searches use, and
+    ``training`` says which and why (absent with ``exact_model``). Without a load it cannot see
+    weights that would fail to load."""
     cache = Cache.open(create=False)
     try:
         p = prepare._prepare(repo, config, rev, scope, cache)
@@ -205,10 +281,23 @@ def status(
             blobs = {m.blob for t in p.tests for m in t.members}
             have = cache.have(blobs)
             indexed = sum(all(m.blob in have for m in t.members) for t in p.tests)
+        sel = None if exact_model else active.select(p.repo, p.config)
+        if sel:
+            p = replace(p, config=sel.config)
         vs = vectors._vector_state(p, cache)
+        served = None
+        if sel and sel.trained:
+            served = fallback.by_coverage(p, cache, vs, sel.stock)
+        # a background build is of the selected model, so it is probed with that one
+        building = vectors._status_background(p, cache, vs)
+        training = None
+        if sel:
+            training = _training(p, sel, vs, served)
+        if served:
+            p, vs = served.p, served.vs
         why = semantic.available(p.config.model_repo, p.config.model_revision)
         notes = ([note("unavailable", text=why)] if why else []) + prepare.prepared_notes(p)
-        return {
+        out = {
             "schema": versions.STATUS_SCHEMA,
             "repo": {"root": str(p.repo.root), "rev": rev},
             "scope": p.scope,
@@ -226,9 +315,12 @@ def status(
                 "usable": why is None,
             },
             "cache": {"path": str(cache_path()), "exists": cache is not None},
-            "background": vectors._status_background(p, cache, vs),
+            "background": building,
             "notes": notes_mod.render(notes),
         }
+        if training:
+            out["training"] = training
+        return out
     finally:
         if cache:
             cache.close()

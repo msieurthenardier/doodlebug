@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from doodlebug import background
+
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
 
@@ -43,6 +45,14 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HUB_CACHE", str(empty_hub))
     monkeypatch.setenv("HF_HOME", str(empty_hub))
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    # No test starts a background training: the switch and CI are cleared, and the one spawn fails
+    # the test (pytest.fail is not an Exception, so the starter cannot swallow it). A test that
+    # runs `dbug` as a subprocess with the switch on must also set CI=1.
+    monkeypatch.delenv("DOODLEBUG_AUTO_TRAIN", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(
+        background, "spawn_training", lambda *a: pytest.fail("a test started a training child")
+    )
 
 
 CONFIG = """version = 1
@@ -203,6 +213,8 @@ class _RecordRuns:
             self.recorder.finish()
         except Exception as exc:  # noqa: BLE001 - recording never changes the run's outcome
             print(f"doodlebug: recording skipped: {' '.join(str(exc).split())}", file=sys.stderr)
+        finally:
+            background.remove_marker(self.recorder.marker)
 
 
 def pytest_configure(config):

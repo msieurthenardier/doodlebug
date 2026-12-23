@@ -999,6 +999,7 @@ def _search(
     try:
         res = engine.search(
             text,
+            exact_model=True,
             repo=repo.root,
             config=config,
             rev=tr.tree,
@@ -1202,6 +1203,7 @@ def measure(
             if su.error is not None:
                 raise DoodlebugError(su.error)
             ix = engine.index(
+                exact_model=True,
                 repo=repo.root,
                 config=config,
                 rev=tree,
@@ -1255,6 +1257,7 @@ def measure(
             tr.trained = tcfg
             try:
                 tix = engine.index(
+                    exact_model=True,
                     repo=repo.root,
                     config=tcfg,
                     rev=tree,

@@ -1,6 +1,6 @@
 # Flight: Switch and background
 
-**Status**: ready
+**Status**: in-flight
 **Mission**: [Learn from test runs](../../mission.md)
 
 ## Contributing to Criteria
@@ -229,7 +229,7 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 - [x] **The idle signal works on this host** (DD8).
 - [x] **No download needed.** The installed `dbug` has CPU torch; the CUDA environment exists in
   `workspaces/gpu/`.
-- [ ] **Squawks 0015–0018 are done as a turnaround first.** 0015 matters most: this flight adds
+- [x] **Squawks 0015–0018 are done as a turnaround first.** 0015 matters most: this flight adds
   more training tests.
 - [x] **Owner approval: one real background run on this machine** (Leg 3; given 2026-12-22). Low priority, up to
   about 5 GB of memory.
@@ -240,7 +240,7 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 ### Pre-Flight Checklist
 - [x] All open questions resolved
 - [x] Design decisions documented
-- [ ] Prerequisites verified (the squawk turnaround is open)
+- [x] Prerequisites verified
 - [x] Validation approach defined
 - [x] Legs defined
 
@@ -267,10 +267,10 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
    The test pinning the old `local/` message changes with DD4.
 
 ### Checkpoints
-- [ ] With no pointer, the query, MCP, measure and train suites pass without weakened assertions.
-- [ ] With a pointer set, measure's stock row still ranks with the configured model.
-- [ ] A switch happens in one step: searches use the old model until the pointer moves.
-- [ ] The real background run waits, trains and switches, and writes only its test record to the
+- [x] With no pointer, the query, MCP, measure and train suites pass without weakened assertions.
+- [x] With a pointer set, measure's stock row still ranks with the configured model.
+- [x] A switch happens in one step: searches use the old model until the pointer moves.
+- [x] The real background run waits, trains and switches, and writes only its test record to the
   throwaway clone.
 - [ ] The owner passes the HAT.
 
@@ -291,11 +291,11 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
 > **Note:** These are tentative suggestions, not commitments. Legs are planned and created one
 > at a time as the flight progresses.
 
-- [ ] `model-switch` - `use`, `active.py`, the gate, the fallback, train's index and pointer
+- [x] `model-switch` - `use`, `active.py`, the gate, the fallback, train's index and pointer
   steps, protected pruning, and status's model and comparison (DD1–DD4, DD10, DD11).
-- [ ] `background-training` - `[train] auto`, the starters, due and idle rules, run markers,
+- [x] `background-training` - `[train] auto`, the starters, due and idle rules, run markers,
   pausing, throttling, and status's background state (DD5–DD9, DD11).
-- [ ] `real-run-and-release` - the measured background run on the-one's clone, docs and 0.7.0.
+- [x] `real-run-and-release` - the measured background run on the-one's clone, docs and 0.7.0.
 - [ ] `hat-switch-and-background` - the owner reads status, sees a switch with
   `use = "trained"`, and goes back to stock; fixes inline.
 

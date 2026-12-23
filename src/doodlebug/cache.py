@@ -12,16 +12,19 @@ new entries go to a connection-local overlay and the answer says so.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 from doodlebug import versions
 
 BUSY_TIMEOUT = 0.2  # seconds; a lock not had in this time means "answer without writing"
+CHILD_BUSY_TIMEOUT = 30.0  # seconds a background build or a training waits for a lock
+_busy_floor = 0.0  # the least any open waits, set for the length of a training (``busy_floor``)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS blob_terms (
@@ -45,6 +48,19 @@ CREATE TABLE IF NOT EXISTS vec_chunk (
 
 VectorSpec = tuple[str, str, str, str, str, int]  # repo, revision, chunking, device, dtype, format
 Member = tuple[str, str]  # (blob, member path)
+
+
+@contextlib.contextmanager
+def busy_floor(seconds: float) -> Iterator[None]:
+    """Make every cache opened in this process wait at least ``seconds`` for a lock, whatever its
+    caller asks for, until the block ends. A training must not lose vectors to a search's lock."""
+    global _busy_floor
+    before = _busy_floor
+    _busy_floor = max(before, seconds)
+    try:
+        yield
+    finally:
+        _busy_floor = before
 
 
 def cache_dir() -> Path:
@@ -89,6 +105,7 @@ class Cache:
         (nothing is created or written). ``busy_timeout`` is how long a locked write waits (the
         background build waits long instead of degrading; queries keep the short default)."""
         path = cache_path()
+        busy_timeout = max(busy_timeout, _busy_floor)
         if not create:
             return cls._open_readonly(path) if path.is_file() else None
         try:

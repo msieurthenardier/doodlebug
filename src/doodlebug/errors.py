@@ -6,6 +6,16 @@ from collections.abc import Mapping
 from typing import Any
 
 
+# The two signals a training run is interrupted by (Flight 5, DD8). Both derive from
+# BaseException, so no `except Exception` or out-of-memory retry on the way swallows them.
+class FitDropped(BaseException):
+    """The machine became busy during a fit: the fit is dropped and restarted from the base."""
+
+
+class TrainingStopped(BaseException):
+    """A background training ran past its time limit."""
+
+
 class DoodlebugError(Exception):
     """Base for failures the CLI reports as a JSON error and exit code 2.
 

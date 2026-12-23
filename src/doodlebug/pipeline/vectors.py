@@ -67,24 +67,39 @@ def _status_background(p: Prepared, cache: Cache | None, vs: VectorState) -> dic
     return bg_mod.probe_status(req) if req else {"state": "idle", "log": None}
 
 
-def _none_branch(p: Prepared, cache: Cache, vs: VectorState, hook: BackgroundHook | None, sem: Sem):
+def _none_branch(
+    p: Prepared,
+    cache: Cache,
+    vs: VectorState,
+    hook: BackgroundHook | None,
+    sem: Sem,
+    stand_in: bool,
+):
     """No vectors under the current key: say why, ask the hook, and rank on keywords only."""
     other = cache.vectors_under_other_keys(vs.key)
+    if stand_in:  # `dbug index` builds the selected model, not this one: promise nothing
+        sem.notes.append(note("no_stock_vectors"))
+        return
     sem.background = _background(hook, p, cache, vs)
     building = sem.background is not None and sem.background.state in ("started", "running")
     sem.notes.append(note("rebuild_other" if other else "no_vectors", building=building))
     sem.notes += notes_mod.background_notes(sem.background, late=False)
 
 
-def _partial_notes(vs: VectorState, refreshed: Refreshed, info: bg_mod.Info | None) -> list:
+def _partial_notes(
+    vs: VectorState, refreshed: Refreshed, info: bg_mod.Info | None, stand_in: bool
+) -> list:
     if vs.without_vectors == 0:
         return []
+    total = vs.with_vectors + vs.without_vectors
+    if stand_in:
+        return [note("partial_stock", without=vs.without_vectors, total=total)]
     building = info is not None and info.state in ("started", "running")
     return [
         note(
             "partial",
             without=vs.without_vectors,
-            total=vs.with_vectors + vs.without_vectors,
+            total=total,
             building=building,
             too_big=refreshed.too_big,
         )
@@ -125,9 +140,11 @@ def _semantic_pass(
     refresh_budget: float,
     keyword_only: bool,
     hook: BackgroundHook | None = None,
+    stand_in: bool = False,
 ) -> Sem:
     """Decide whether this query ranks with vectors; if so refresh them within the budget, encode
-    the query and score every test that has vectors."""
+    the query and score every test that has vectors. ``stand_in`` is the stock model standing in
+    for the selected trained one (``fallback.py``): its notes promise no `dbug index`."""
     sem = Sem()
     if keyword_only or p.config.mode == "keyword":
         return sem
@@ -138,11 +155,12 @@ def _semantic_pass(
     if query.no_query is not None or not p.tests:
         return sem
     if vs.state == "none":
-        _none_branch(p, cache, vs, hook, sem)
+        _none_branch(p, cache, vs, hook, sem, stand_in)
         return sem
     model, failure = refresh._load_model(p.config)
     if model is None:
         sem.notes.append(failure)
+        sem.load_error = str(failure.params["error"])
         return sem
 
     sem.shape = "a" if query.kind != "diff" else (shape or "b")
@@ -164,7 +182,7 @@ def _semantic_pass(
     vs = _count(vs.spec, key, vs.done, p.tests)
     if vs.without_vectors:
         sem.background = _background(hook, p, cache, vs)
-    sem.notes += _partial_notes(vs, sem.embedded, sem.background)
+    sem.notes += _partial_notes(vs, sem.embedded, sem.background, stand_in)
     sem.notes += notes_mod.background_notes(sem.background, late=True)
     _score(p, cache, vs, model, pieces, key, sem)
     return sem

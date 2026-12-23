@@ -66,3 +66,4 @@ class Sem:
     best: list[tuple[str, int, int] | None] = field(default_factory=list)  # per test
     embedded: Refreshed = field(default_factory=Refreshed)
     background: bg_mod.Info | None = None
+    load_error: str | None = None  # the model could not be loaded: what the loader said

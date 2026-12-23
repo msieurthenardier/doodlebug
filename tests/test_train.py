@@ -363,6 +363,7 @@ def repo_for_models(tmp_path):
 # --- the run -------------------------------------------------------------------------------------
 REPORT_KEYS = {
     "schema", "project", "examples", "compare", "shipped", "comparison", "comparison_valid",
+    "gate", "switch",
     "trained_minus_stock", "overlap", "cost", "prune", "notes", "training",
 }  # fmt: skip
 
@@ -530,8 +531,8 @@ def _imports(path: Path) -> tuple[set[str], set[str]]:
 def test_train_imports_only_the_allowed_modules_and_no_torch_at_module_level():
     ours, top = _imports(SRC / "train.py")
     allowed = {
-        "measure", "models", "semantic", "engine", "keyword", "discover", "config", "cache",
-        "git", "versions", "errors",
+        "active", "measure", "models", "semantic", "engine", "keyword", "discover", "config",
+        "cache", "git", "versions", "errors",
     }  # fmt: skip
     assert ours <= allowed, ours - allowed
     assert not top & {"torch", "transformers", "numpy"}
@@ -555,7 +556,7 @@ def test_only_the_cli_and_train_import_measure_models_and_only_the_cli_imports_t
         "measure_html.py",
         "train.py",
     }  # the page names constants
-    assert _importers("models") == {"cli.py", "train.py"}
+    assert _importers("models") == {"active.py", "cli.py", "train.py"}
     assert _importers("train") == {"cli.py"}
     assert _importers("measure_html") == {"cli.py"}
 

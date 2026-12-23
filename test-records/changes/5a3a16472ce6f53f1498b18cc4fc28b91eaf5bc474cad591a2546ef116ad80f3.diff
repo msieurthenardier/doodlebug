@@ -1,0 +1,1473 @@
+diff --git a/src/doodlebug/active.py b/src/doodlebug/active.py
+new file mode 100644
+index 0000000..9c0b384
+--- /dev/null
++++ b/src/doodlebug/active.py
+@@ -0,0 +1,174 @@
++"""Which model searches use (Flight 5, DD1-DD4): the project's pointer to the shipped model and
++``[model] use``, turned into the ``Config`` to search with.
++
++``<cache root>/models/<project>/active.json`` names the shipped model that ``dbug train`` switched
++to, its base and its gate; ``last-train.json`` beside it says how the latest training did. Both are
++read on every call, with no caching, and written by a temporary file and ``os.replace``.
++
++Selection never fails a search: a shallow clone, an unreadable pointer or a git error means stock,
++with a reason. Coverage and a failed load need the cache and the model, so they are a pipeline
++stage (``pipeline/fallback.py``), not here. It loads no torch.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import json
++import os
++import re
++import secrets
++from datetime import UTC, datetime
++from pathlib import Path
++
++from doodlebug import git, models, semantic
++from doodlebug.cache import models_dir
++from doodlebug.config import Config
++from doodlebug.errors import DoodlebugError
++
++POINTER = "active.json"
++LAST_TRAIN = "last-train.json"
++_REVISION = re.compile(r"[0-9a-f]{64}")
++
++
++@dataclasses.dataclass(frozen=True)
++class Selection:
++    """The answer of ``select``. ``config`` is what to search with and ``stock`` the configured
++    one; they are the same object when stock is selected. ``problem`` says why stock is selected
++    when that needs saying (``kind``: "git", "pointer", "base", "gate", "missing" or "extra")."""
++
++    config: Config
++    stock: Config
++    problem: str | None = None
++    kind: str | None = None
++    revision: str | None = None  # the pointer's model, when the pointer was read and is sound
++
++    @property
++    def trained(self) -> bool:
++        return self.config is not self.stock
++
++
++def trained_config(config: Config, project: str, revision: str) -> Config:
++    """``config`` with the trained model ``local/<project>@<revision>`` in place of its own."""
++    return dataclasses.replace(
++        config,
++        model_repo=semantic.LOCAL_PREFIX + project,
++        model_revision=revision,
++        model_source="local",
++    )
++
++
++def would_select(use: str, gate: dict | None) -> bool:
++    """Would ``use`` select a model with this gate (leaving availability aside)?"""
++    return use == "trained" or (use == "auto" and bool(gate and gate.get("passed") is True))
++
++
++def select(repo: git.Repo, config: Config) -> Selection:
++    """The model searches of ``repo`` use under ``config`` (DD1). A config that already names a
++    trained model passes through. With no models directory, or ``use = "stock"``, no git call."""
++    stock = Selection(config, config)
++    if config.model_source == "local" or config.model_use == "stock" or not models_dir().is_dir():
++        return stock
++
++    def no(kind: str, problem: str, revision: str | None = None) -> Selection:
++        return Selection(config, config, problem, kind, revision)
++
++    try:
++        project = models.project_id(repo)
++    except (DoodlebugError, OSError) as exc:
++        return no("git", f"cannot tell whether there is a trained model: {exc}")
++    pointer, problem = read_pointer(project)
++    if problem:
++        return no("pointer", problem)
++    if pointer is None:
++        return stock
++    revision = pointer["revision"]
++    base = pointer["base"]
++    if (base.get("repo"), base.get("revision")) != (config.model_repo, config.model_revision):
++        return no(
++            "base",
++            f"the trained model was trained from another base ({base.get('repo')}@"
++            f"{str(base.get('revision'))[:8]}) than the configured model",
++            revision,
++        )
++    if not would_select(config.model_use, pointer.get("gate")):
++        gate = pointer.get("gate")
++        why = gate.get("reasons") if isinstance(gate, dict) else None
++        detail = "; ".join(str(r) for r in why) if isinstance(why, list) else ""
++        return no(
++            "gate",
++            "the trained model's gate did not pass" + (f": {detail}" if detail else ""),
++            revision,
++        )
++    chosen = trained_config(config, project, revision)
++    why_not = semantic.available(chosen.model_repo, revision)
++    if why_not == semantic.NOT_INSTALLED:
++        return no("extra", "semantic ranking is not installed", revision)
++    if why_not:
++        return no("missing", f"the trained model {revision[:8]} is missing or incomplete", revision)
++    return Selection(chosen, config, revision=revision)
++
++
++# --- the two files -----------------------------------------------------------------------------
++def _read_json(path: Path) -> tuple[dict | None, str | None]:
++    """(object, None), (None, None) when there is no file, else (None, why)."""
++    try:
++        data = json.loads(path.read_bytes())
++    except FileNotFoundError:
++        return None, None
++    except (OSError, ValueError, RecursionError) as exc:
++        return None, f"cannot read {path.name}: {type(exc).__name__}"
++    if not isinstance(data, dict):
++        return None, f"{path.name} is malformed"
++    return data, None
++
++
++def _write_json(path: Path, data: dict) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
++    try:
++        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
++        os.replace(tmp, path)
++    finally:
++        tmp.unlink(missing_ok=True)
++
++
++def read_pointer(project: str) -> tuple[dict | None, str | None]:
++    """The project's pointer and None, (None, None) without one, or (None, why) when unusable."""
++    data, problem = _read_json(models_dir() / project / POINTER)
++    if data is None:
++        return None, problem
++    revision = data.get("revision")
++    sound = isinstance(revision, str) and _REVISION.fullmatch(revision)
++    if not sound or not isinstance(data.get("base"), dict):
++        return None, f"{POINTER} is malformed"
++    return data, None
++
++
++def write_pointer(project: str, revision: str, base: tuple[str, str], gate: dict) -> None:
++    """Point the project's searches at the shipped model ``revision`` (in one step)."""
++    _write_json(
++        models_dir() / project / POINTER,
++        {
++            "revision": revision,
++            "base": {"repo": base[0], "revision": base[1]},
++            "gate": gate,
++            "time": datetime.now(UTC).isoformat(timespec="seconds"),
++        },
++    )
++
++
++def write_last_train(project: str, data: dict) -> None:
++    _write_json(models_dir() / project / LAST_TRAIN, data)
++
++
++def records(repo: git.Repo) -> tuple[dict | None, dict | None]:
++    """``(pointer, last training)`` of the repository's project, for status; None for whatever is
++    absent or cannot be read. No git call without a models directory."""
++    if not models_dir().is_dir():
++        return None, None
++    try:
++        project = models.project_id(repo)
++    except (DoodlebugError, OSError):
++        return None, None
++    last, _ = _read_json(models_dir() / project / LAST_TRAIN)
++    return read_pointer(project)[0], last
+diff --git a/src/doodlebug/config.py b/src/doodlebug/config.py
+index 3dc853c..99d3610 100644
+--- a/src/doodlebug/config.py
++++ b/src/doodlebug/config.py
+@@ -65,6 +65,7 @@ class Config:
+     results_diff: bool = True  # [results] diff: store the change a run tested
+     results_target: str | None = None  # [results] target: the branch a change is measured from
+     results_exclude: tuple[str, ...] = ()  # [results] exclude: globs kept out of stored changes
++    model_use: str = "auto"  # [model] use: "auto" | "trained" | "stock" (active.py)
+ 
+ 
+ def effective_scope(config: Config, scope: str | None = None) -> str:
+@@ -160,24 +161,32 @@ def parse(text: str, path: Path | None = None) -> Config:
+         )
+ 
+     repo, revision, source = DEFAULT_MODEL_REPO, DEFAULT_MODEL_REVISION, "default"
++    use = "auto"
+     if "model" in data:
+         model = data["model"]
+         if not isinstance(model, dict):
+             raise ConfigError("`model` must be a table")
+-        _check_keys(model, {"repo", "revision"}, "[model]")
+-        repo, revision = model.get("repo"), model.get("revision")
+-        if not isinstance(repo, str) or not repo:
+-            raise ConfigError("[model] needs `repo`")
+-        if repo.startswith("local/"):
+-            raise ConfigError(
+-                "[model] repo: trained models (local/...) are not used by searches yet; "
+-                "compare one with `dbug measure --model`"
+-            )
+-        if not _MODEL_REPO.fullmatch(repo) or ".." in repo.split("/"):
+-            raise ConfigError("[model] `repo` must look like `owner/name`")
+-        if not isinstance(revision, str) or not _HEX.fullmatch(revision):
+-            raise ConfigError("[model] `revision` must be an exact commit: 40 or 64 hex characters")
+-        source = "config"
++        _check_keys(model, {"repo", "revision", "use"}, "[model]")
++        use = model.get("use", "auto")
++        if use not in ("auto", "trained", "stock"):
++            raise ConfigError('[model] `use` must be "auto", "trained" or "stock"')
++        if "use" not in model or "repo" in model or "revision" in model:
++            repo, revision = model.get("repo"), model.get("revision")
++            if not isinstance(repo, str) or not repo:
++                raise ConfigError("[model] needs `repo`")
++            if repo.startswith("local/"):
++                raise ConfigError(
++                    "[model] repo: a trained model (local/...) cannot be named: it exists on one "
++                    'machine only; `[model] use = "trained"` searches with the one `dbug train` '
++                    "switched to"
++                )
++            if not _MODEL_REPO.fullmatch(repo) or ".." in repo.split("/"):
++                raise ConfigError("[model] `repo` must look like `owner/name`")
++            if not isinstance(revision, str) or not _HEX.fullmatch(revision):
++                raise ConfigError(
++                    "[model] `revision` must be an exact commit: 40 or 64 hex characters"
++                )
++            source = "config"
+ 
+     refresh, budget, mode = DEFAULT_REFRESH_BUDGET, Budget("count", DEFAULT_BUDGET), "fused"
+     if "query" in data:
+@@ -251,6 +260,7 @@ def parse(text: str, path: Path | None = None) -> Config:
+         results_diff=results_diff,
+         results_target=results_target,
+         results_exclude=results_exclude,
++        model_use=use,
+     )
+ 
+ 
+diff --git a/src/doodlebug/engine.py b/src/doodlebug/engine.py
+index 33976e7..763ed5a 100644
+--- a/src/doodlebug/engine.py
++++ b/src/doodlebug/engine.py
+@@ -10,11 +10,11 @@ through their module names, so a test can patch a stage function where it is def
+ from __future__ import annotations
+ 
+ from collections.abc import Sequence
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ 
++from doodlebug import active, git, keyword, semantic, versions
+ from doodlebug import background as bg_mod
+-from doodlebug import git, keyword, semantic, versions
+ from doodlebug.cache import BUSY_TIMEOUT, Cache, cache_path
+ from doodlebug.config import (
+     CONFIG_NAME,
+@@ -28,8 +28,8 @@ from doodlebug.config import (
+ )
+ from doodlebug.discover import FoundTest
+ from doodlebug.errors import GitError
++from doodlebug.pipeline import fallback, prepare, rank, refresh, render, vectors
+ from doodlebug.pipeline import notes as notes_mod
+-from doodlebug.pipeline import prepare, rank, refresh, render, vectors
+ from doodlebug.pipeline.notes import Note, note
+ from doodlebug.pipeline.state import BackgroundHook, Prepared, Refreshed, VectorState
+ 
+@@ -68,13 +68,17 @@ def search(
+     refresh_budget: float | str | None = None,
+     background: BackgroundHook | None = None,
+     extra_tests: Sequence[FoundTest] | None = None,
++    exact_model: bool = False,
+ ) -> SearchResult:
+     """Rank the project's tests for a query: words, identifiers, paths or pasted diff text.
+     Ranks by keywords and, when the `semantic` extra and the model are present and the tests have
+     vectors, by meaning too (``keyword_only=True`` skips that). ``background`` is the CLI's hook
+     for automatic indexing; the library passes none and never starts a process. ``extra_tests``
+     is for ``measure`` (and training) only: tests discovered elsewhere, joined to the suite; the
+-    query path never passes it, and a ``background`` hook is ignored when it is given."""
++    query path never passes it, and a ``background`` hook is ignored when it is given.
++    The model is the one ``active.select`` chooses, with stock standing in when the trained one
++    would serve worse (``fallback``); ``exact_model`` (``measure`` and training) ranks with
++    exactly ``config``'s model."""
+     if extra_tests is not None:
+         background = None
+     shape = prepare._check_shape(shape)
+@@ -83,6 +87,9 @@ def search(
+     cache = Cache.open()
+     try:
+         p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
++        sel = None if exact_model else active.select(p.repo, p.config)
++        if sel:
++            p = replace(p, config=sel.config)
+         refresh_limit = (
+             explicit_refresh if explicit_refresh is not None else p.config.refresh_budget
+         )
+@@ -90,11 +97,12 @@ def search(
+         query = keyword.analyze(text, p.all_ids)
+ 
+         kw = rank.keyword_stage(p, cache, query)
+-        vs = vectors._vector_state(p, cache)
+-        sem = vectors._semantic_pass(
+-            p, cache, vs, query, text, list(kw.ranked), shape=shape,
+-            refresh_budget=refresh_limit, keyword_only=keyword_only, hook=background,
++        served, sem = fallback.semantic_stage(
++            p, cache, sel.stock if sel and sel.trained else None, query, text, list(kw.ranked),
++            shape=shape, refresh_budget=refresh_limit, keyword_only=keyword_only,
++            hook=background, missing=sel.revision if sel and sel.kind == "missing" else None,
+         )  # fmt: skip
++        p, vs = served.p, served.vs
+         fin = rank.fuse(p, kw, sem, vs)
+ 
+         n_return = spec.resolve(len(p.tests)) if query.no_query is None else 0
+@@ -150,14 +158,18 @@ def index(
+     keyword_only: bool = False,
+     background: bool = False,
+     extra_tests: Sequence[FoundTest] | None = None,
++    exact_model: bool = False,
+ ) -> dict:
+     """Prewarm keyword entries and, unless ``keyword_only``, the vectors of every test in scope
+     (no time budget). ``background`` is the detached build's mode: a locked cache write waits
+     long, never degrades silently (the build stops, before loading the model if the cache is
+-    already unwritable), and units embedded meanwhile by queries are skipped."""
++    already unwritable), and units embedded meanwhile by queries are skipped. It always builds
++    the selected model, never the stock stand-in; ``exact_model`` builds ``config``'s own."""
+     cache = Cache.open(busy_timeout=bg_mod.CHILD_BUSY_TIMEOUT if background else BUSY_TIMEOUT)
+     try:
+         p = prepare._prepare(repo, config, rev, scope, cache, extra_tests=extra_tests)
++        if not exact_model:
++            p = replace(p, config=active.select(p.repo, p.config).config)
+         tokenized, keyword_seconds = refresh._refresh(p.repo, cache, p.tests)
+         vs = vectors._vector_state(p, cache)
+         notes: list[Note] = []
+@@ -188,15 +200,70 @@ def index(
+         cache.close()
+ 
+ 
++def _training(
++    p: Prepared, sel: active.Selection, vs: VectorState, served: fallback.Served | None
++) -> dict:
++    """Status's ``training``: the model searches use and why, the pointer, and how the latest
++    training did (DD11)."""
++    use = sel.stock.model_use
++    chosen = served.p.config if served else sel.config
++    if served:
++        reason = (
++            f"the trained model has vectors for {vs.with_vectors} tests, under 90% of the stock "
++            f"model's {served.vs.with_vectors}"
++        )
++    elif sel.trained:
++        reason = 'use = "trained"' if use == "trained" else "the trained model's gate passed"
++    elif sel.problem:
++        reason = sel.problem
++    elif use == "stock":
++        reason = '[model] use = "stock"'
++    else:
++        reason = "no trained model has been switched to"
++    pointer, last = active.records(p.repo)
++    return {
++        "use": use,
++        "model": {
++            "repo": chosen.model_repo,
++            "revision": chosen.model_revision,
++            "kind": "trained" if sel.trained and not served else "stock",
++        },
++        "reason": reason,
++        "pointer": pointer,
++        "latest": _latest(last) if last else None,
++    }
++
++
++def _latest(last: dict) -> dict:
++    """``last-train.json`` as status prints it, with the gate in words; fields may be missing."""
++    gate = last.get("gate") if isinstance(last.get("gate"), dict) else None
++    out = {
++        k: last.get(k)
++        for k in ("finished", "scope", "until", "base", "examples", "comparison", "failure")
++    }
++    out["gate"] = gate
++    out["summary"] = None
++    if gate:
++        out["summary"] = (
++            f"{gate.get('keys')} of {gate.get('min_keys')} eval keys; the gate "
++            f"{'passed' if gate.get('passed') else 'did not pass'}"
++        )
++    out["gate_scored"] = "the comparison model, not the shipped one"
++    return out
++
++
+ def status(
+     *,
+     repo: Path | str = ".",
+     config: Config | Path | str | None = None,
+     rev: str | None = None,
+     scope: str | None = None,
++    exact_model: bool = False,
+ ) -> dict:
+     """What is indexed for the tests in scope. Read-only: never creates or writes the cache and
+-    never loads the model."""
++    never loads the model. ``model`` and the vector counts describe the model searches use, and
++    ``training`` says which and why (absent with ``exact_model``). Without a load it cannot see
++    weights that would fail to load."""
+     cache = Cache.open(create=False)
+     try:
+         p = prepare._prepare(repo, config, rev, scope, cache)
+@@ -205,4 +272,7 @@ def status(
+             blobs = {m.blob for t in p.tests for m in t.members}
+             have = cache.have(blobs)
+             indexed = sum(all(m.blob in have for m in t.members) for t in p.tests)
++        sel = None if exact_model else active.select(p.repo, p.config)
++        if sel:
++            p = replace(p, config=sel.config)
+         vs = vectors._vector_state(p, cache)
+diff --git a/src/doodlebug/measure.py b/src/doodlebug/measure.py
+index ff5f7cb..525970f 100644
+--- a/src/doodlebug/measure.py
++++ b/src/doodlebug/measure.py
+@@ -999,6 +999,7 @@ def _search(
+     try:
+         res = engine.search(
+             text,
++            exact_model=True,
+             repo=repo.root,
+             config=config,
+             rev=tr.tree,
+@@ -1202,6 +1203,7 @@ def measure(
+             if su.error is not None:
+                 raise DoodlebugError(su.error)
+             ix = engine.index(
++                exact_model=True,
+                 repo=repo.root,
+                 config=config,
+                 rev=tree,
+@@ -1255,6 +1257,7 @@ def measure(
+             tr.trained = tcfg
+             try:
+                 tix = engine.index(
++                    exact_model=True,
+                     repo=repo.root,
+                     config=tcfg,
+                     rev=tree,
+diff --git a/src/doodlebug/models.py b/src/doodlebug/models.py
+index 0d69542..d61d21d 100644
+--- a/src/doodlebug/models.py
++++ b/src/doodlebug/models.py
+@@ -6,8 +6,8 @@ project is the repository's first root commit (sorted), and the revision is the
+ ``model.safetensors``; searches name it ``local/<project>@<revision>``. Files are copied into a
+ ``.tmp-*`` directory and renamed, so a crash never leaves a directory that looks complete.
+ 
+-It copies files and hashes bytes only (no torch). ``semantic`` checks the weights on load; nothing
+-here is used by a search until Flight 5.
++It copies files and hashes bytes only (no torch). ``semantic`` checks the weights on load, and
++``active`` says which model a search uses.
+ """
+ 
+ from __future__ import annotations
+@@ -181,14 +181,17 @@ def resolve(repo: git.Repo, rev: str) -> tuple[str, str, dict]:
+     raise UsageError(f"trained model {rev!r}: {why}; this project's models: {shown}")
+ 
+ 
+-def prune(project: str, keep: int = 2, cache: Cache | None = None) -> dict:
++def prune(
++    project: str, keep: int = 2, cache: Cache | None = None, *, protect: str | None = None
++) -> dict:
+     """Remove all but the newest ``keep`` models of each side (a model survives while any side
+-    keeps it), with their vector rows when a cache is given. Returns ``{"removed": [revisions],
++    keeps it), with their vector rows when a cache is given. ``protect`` (the revision searches
++    are pointed at) is never removed. Returns ``{"removed": [revisions],
+     "vector_rows": n, "notes": [...]}``."""
+     if keep < 0:
+         raise ValueError("keep must be 0 or more")
+     found = list_models(project)
+-    kept: set[str] = set()
++    kept: set[str] = {protect} if protect else set()
+     for side in SIDES:
+         mine = [m for m in found if side in (m.get("sides") or [])]
+         kept.update(m["revision"] for m in mine[:keep])
+diff --git a/src/doodlebug/pipeline/fallback.py b/src/doodlebug/pipeline/fallback.py
+new file mode 100644
+index 0000000..b86e1fb
+--- /dev/null
++++ b/src/doodlebug/pipeline/fallback.py
+@@ -0,0 +1,102 @@
++"""The fallback stage (Flight 5, DD3): when the selected trained model would serve a search worse
++than stock, stock serves it. ``active.py`` chooses; this stage gets the stock ``Config`` as an
++argument, because it needs what only the cache and a load can tell: the two models' vector counts,
++and whether the trained one starts."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++
++from doodlebug import keyword, semantic
++from doodlebug.cache import Cache
++from doodlebug.config import Config
++from doodlebug.pipeline import notes as notes_mod
++from doodlebug.pipeline import vectors
++from doodlebug.pipeline.notes import note
++from doodlebug.pipeline.state import BackgroundHook, Prepared, Sem, VectorState
++
++
++@dataclass
++class Served:
++    """The model that serves: the prepared run with its config, and its vectors."""
++
++    p: Prepared
++    vs: VectorState
++
++
++def by_coverage(p: Prepared, cache: Cache | None, vs: VectorState, stock: Config) -> Served | None:
++    """The stock side, when the trained model (``p``, ``vs``) has vectors for under 90% as many
++    in-scope tests as stock has and stock can run; else None."""
++    other = replace(p, config=stock)
++    svs = vectors._vector_state(other, cache)
++    if 10 * vs.with_vectors >= 9 * svs.with_vectors:
++        return None
++    if semantic.available(stock.model_repo, stock.model_revision):
++        return None  # never drop a usable model for a keyword-only answer
++    return Served(other, svs)
++
++
++def semantic_stage(
++    p: Prepared,
++    cache: Cache,
++    stock: Config | None,
++    query: keyword.Query,
++    text: str,
++    order: list[int],
++    *,
++    shape: str | None,
++    refresh_budget: float,
++    keyword_only: bool,
++    hook: BackgroundHook | None,
++    missing: str | None = None,
++) -> tuple[Served, Sem]:
++    """The semantic pass, with the model that serves it. ``p`` holds the selected model; ``stock``
++    is the configured config when that model is a trained one, else None. A query that ranks no
++    vectors takes the same model as ``status`` would, with no note and no hook. ``missing`` is the
++    revision of a trained model that was selected but cannot be found."""
++    vs = vectors._vector_state(p, cache)
++    ranks = not (
++        keyword_only or p.config.mode == "keyword" or query.no_query is not None or not p.tests
++    )
++
++    def run(served: Served, hook: BackgroundHook | None, stand_in: bool) -> Sem:
++        return vectors._semantic_pass(
++            served.p, cache, served.vs, query, text, order, shape=shape,
++            refresh_budget=refresh_budget, keyword_only=keyword_only, hook=hook,
++            stand_in=stand_in,
++        )  # fmt: skip
++
++    if stock is None:
++        served = Served(p, vs)
++        sem = run(served, hook, False)
++        if missing and ranks:
++            sem.notes.insert(0, note("trained_missing", revision=missing[:8]))
++        return served, sem
++
++    other = by_coverage(p, cache, vs, stock)
++    if other is not None:
++        if not ranks:
++            return other, run(other, None, True)
++        # the trained model is what a background build would build: ask for it, with its counts
++        info = vectors._background(hook, p, cache, vs)
++        sem = run(other, None, True)
++        building = info is not None and info.state in ("started", "running")
++        head = note(
++            "trained_coverage",
++            covered=vs.with_vectors,
++            stock=other.vs.with_vectors,
++            building=building,
++        )
++        sem.notes = [head, *notes_mod.background_notes(info, late=False), *sem.notes]
++        sem.background = info
++        return other, sem
++
++    served = Served(p, vs)
++    sem = run(served, hook, False)
++    if sem.load_error is None or semantic.available(stock.model_repo, stock.model_revision):
++        return served, sem
++    other = Served(replace(p, config=stock), vs)
++    other.vs = vectors._vector_state(other.p, cache)
++    retry = run(other, None, True)
++    retry.notes = [note("trained_load", error=sem.load_error), *retry.notes]
++    return other, retry
+diff --git a/src/doodlebug/pipeline/notes.py b/src/doodlebug/pipeline/notes.py
+index 7f5c8d9..fb736df 100644
+--- a/src/doodlebug/pipeline/notes.py
++++ b/src/doodlebug/pipeline/notes.py
+@@ -4,8 +4,8 @@ template, and ``render`` turns a list of notes into the strings a command prints
+ The slot fixes where a note stands among the others, whichever stage emitted it; notes that share a
+ slot keep their emission order (the sort is stable). Slots, in order:
+ 
+- 1 availability, load failure, no tokens, the ``none``-state notes
+- 2 background notes, early (a ``none`` state; they never co-occur with slot 6)
++ 1 the trained model's fallback, availability, load failure, no tokens, the ``none``-state notes
++ 2 background notes, early (a ``none`` state or the coverage fallback; never with slot 6)
+  3 nowhere to save (``index`` only)
+  4 cache degraded
+  5 partial
+@@ -90,11 +90,36 @@ def _unmatched_terms(unmatched: Sequence[str], term_count: int) -> str:
+     return f"{len(unmatched)} of {term_count} query terms matched no test: {shown}{more}"
+ 
+ 
++def _trained_coverage(covered: int, stock: int, building: bool) -> str:
++    text = (
++        f"the trained model has vectors for {covered} tests, under 90% of the stock model's "
++        f"{stock}: searching with the stock model; "
++    )
++    if building:
++        return text + "the trained model's vectors are being built in the background"
++    return text + "run `dbug index` to build the trained model's vectors"
++
++
+ _BG_EARLY, _BG_LATE = 2, 6
+ 
+ # code -> (slot, template). A template is a ``str.format`` string over the parameters, or a
+ # function of them where the text has a branch.
+ TEMPLATES: dict[str, tuple[int, str | Callable[..., str]]] = {
++    "trained_missing": (
++        1,
++        "the trained model {revision} is missing or incomplete: searching with the stock model",
++    ),
++    "trained_coverage": (1, _trained_coverage),
++    "trained_load": (
++        1,
++        "the trained model could not start ({error}): searching with the stock model",
++    ),
++    "no_stock_vectors": (1, "no vectors for the stock model yet; ranked on keywords only"),
++    "partial_stock": (
++        5,
++        "{without} of {total} tests have no vectors under the stock model and were ranked on "
++        "keywords only",
++    ),
+     "unavailable": (1, "{text}"),
+     "load_import": (
+         1,
+diff --git a/src/doodlebug/pipeline/state.py b/src/doodlebug/pipeline/state.py
+index 55d50bb..c7e8b42 100644
+--- a/src/doodlebug/pipeline/state.py
++++ b/src/doodlebug/pipeline/state.py
+@@ -66,3 +66,4 @@ class Sem:
+     best: list[tuple[str, int, int] | None] = field(default_factory=list)  # per test
+     embedded: Refreshed = field(default_factory=Refreshed)
+     background: bg_mod.Info | None = None
++    load_error: str | None = None  # the model could not be loaded: what the loader said
+diff --git a/src/doodlebug/pipeline/vectors.py b/src/doodlebug/pipeline/vectors.py
+index ebc4b1f..6005a1c 100644
+--- a/src/doodlebug/pipeline/vectors.py
++++ b/src/doodlebug/pipeline/vectors.py
+@@ -67,24 +67,39 @@ def _status_background(p: Prepared, cache: Cache | None, vs: VectorState) -> dic
+     return bg_mod.probe_status(req) if req else {"state": "idle", "log": None}
+ 
+ 
+-def _none_branch(p: Prepared, cache: Cache, vs: VectorState, hook: BackgroundHook | None, sem: Sem):
++def _none_branch(
++    p: Prepared,
++    cache: Cache,
++    vs: VectorState,
++    hook: BackgroundHook | None,
++    sem: Sem,
++    stand_in: bool,
++):
+     """No vectors under the current key: say why, ask the hook, and rank on keywords only."""
+     other = cache.vectors_under_other_keys(vs.key)
++    if stand_in:  # `dbug index` builds the selected model, not this one: promise nothing
++        sem.notes.append(note("no_stock_vectors"))
++        return
+     sem.background = _background(hook, p, cache, vs)
+     building = sem.background is not None and sem.background.state in ("started", "running")
+     sem.notes.append(note("rebuild_other" if other else "no_vectors", building=building))
+     sem.notes += notes_mod.background_notes(sem.background, late=False)
+ 
+ 
+-def _partial_notes(vs: VectorState, refreshed: Refreshed, info: bg_mod.Info | None) -> list:
++def _partial_notes(
++    vs: VectorState, refreshed: Refreshed, info: bg_mod.Info | None, stand_in: bool
++) -> list:
+     if vs.without_vectors == 0:
+         return []
++    total = vs.with_vectors + vs.without_vectors
++    if stand_in:
++        return [note("partial_stock", without=vs.without_vectors, total=total)]
+     building = info is not None and info.state in ("started", "running")
+     return [
+         note(
+             "partial",
+             without=vs.without_vectors,
+-            total=vs.with_vectors + vs.without_vectors,
++            total=total,
+             building=building,
+             too_big=refreshed.too_big,
+         )
+@@ -125,9 +140,11 @@ def _semantic_pass(
+     refresh_budget: float,
+     keyword_only: bool,
+     hook: BackgroundHook | None = None,
++    stand_in: bool = False,
+ ) -> Sem:
+     """Decide whether this query ranks with vectors; if so refresh them within the budget, encode
+-    the query and score every test that has vectors."""
++    the query and score every test that has vectors. ``stand_in`` is the stock model standing in
++    for the selected trained one (``fallback.py``): its notes promise no `dbug index`."""
+     sem = Sem()
+     if keyword_only or p.config.mode == "keyword":
+         return sem
+@@ -138,11 +155,12 @@ def _semantic_pass(
+     if query.no_query is not None or not p.tests:
+         return sem
+     if vs.state == "none":
+-        _none_branch(p, cache, vs, hook, sem)
++        _none_branch(p, cache, vs, hook, sem, stand_in)
+         return sem
+     model, failure = refresh._load_model(p.config)
+     if model is None:
+         sem.notes.append(failure)
++        sem.load_error = str(failure.params["error"])
+         return sem
+ 
+     sem.shape = "a" if query.kind != "diff" else (shape or "b")
+@@ -164,7 +182,7 @@ def _semantic_pass(
+     vs = _count(vs.spec, key, vs.done, p.tests)
+     if vs.without_vectors:
+         sem.background = _background(hook, p, cache, vs)
+-    sem.notes += _partial_notes(vs, sem.embedded, sem.background)
++    sem.notes += _partial_notes(vs, sem.embedded, sem.background, stand_in)
+     sem.notes += notes_mod.background_notes(sem.background, late=True)
+     _score(p, cache, vs, model, pieces, key, sem)
+     return sem
+diff --git a/src/doodlebug/train.py b/src/doodlebug/train.py
+index 86a89d2..3134cc2 100644
+--- a/src/doodlebug/train.py
++++ b/src/doodlebug/train.py
+@@ -25,11 +25,12 @@ import shutil
+ import tempfile
+ import time
+ from dataclasses import dataclass, field
++from datetime import UTC, datetime
+ from typing import Any
+ 
+-from doodlebug import discover, engine, git, keyword, measure, models, semantic, versions
++from doodlebug import active, discover, engine, git, keyword, measure, models, semantic, versions
+ from doodlebug.cache import Cache
+-from doodlebug.config import Config
++from doodlebug.config import Config, effective_scope
+ from doodlebug.discover import FoundTest
+ from doodlebug.errors import DoodlebugError, UsageError
+ 
+@@ -144,6 +145,7 @@ def _hard_negative(
+     """The first test the keyword search ranks that is not in ``excluded``, or None."""
+     res = engine.search(
+         text,
++        exact_model=True,
+         repo=repo.root,
+         config=config,
+         rev=su.tree,
+@@ -556,6 +558,129 @@ def _fit_and_save(
+         shutil.rmtree(out, ignore_errors=True)
+ 
+ 
++# --- the gate and the switch (Flight 5, DD1, DD2) ------------------------------------------------
++GATE_BUDGETS = ("5%", "10%")
++
++
++def gate(comparison: dict, valid: bool) -> dict:
++    """Does the comparison support the trained model? All of: a valid comparison with a trained
++    ranking; no eval-side case left out of the trained or stock ranking of its primary query; at
++    least ``measure.MIN_KEYS`` paired keys; a mean recall difference of 0 or more at 5% and 10%.
++    Not a significance test."""
++    paired = (comparison.get("paired", {}).get("trained_minus_stock") or {}).get("all") or {}
++    recall = {b: (paired.get("recall") or {}).get(b) for b in GATE_BUDGETS}
++    keys, pairs = paired.get("keys", 0), paired.get("pairs", 0)
++    boot = (paired.get("bootstrap") or {}).get("recall") or {}
++    interval = None
++    if boot.get("computed"):
++        interval = {b: [boot["low"][b], boot["high"][b]] for b in GATE_BUDGETS}
++    reasons = []
++    if not valid:
++        reasons.append("the comparison is not valid")
++    if not paired:
++        reasons.append("there is no comparison with a trained model")
++    else:
++        excluded = 0
++        for case in comparison.get("cases", []):
++            if case.get("side") != "eval":
++                continue
++            source = case["query_source"]
++            runs = (case["runs"].get(f"{r}/{source}") for r in ("stock", "trained"))
++            excluded += any(run and run["excluded"] is not None for run in runs)
++        if excluded:
++            reasons.append(f"{excluded} eval case(s) were left out of the stock or trained ranking")
++        if keys < measure.MIN_KEYS:
++            reasons.append(f"{keys} of {measure.MIN_KEYS} eval keys")
++        for b, d in recall.items():
++            # rounded: a mean of differences that cancel is not a loss
++            if d is None or round(d, 9) < 0:
++                shown = "not measured" if d is None else f"{d:+.3f}"
++                reasons.append(f"recall at {b} against stock: {shown}")
++    return {
++        "passed": not reasons,
++        "reasons": reasons,
++        "keys": keys,
++        "min_keys": measure.MIN_KEYS,
++        "pairs": pairs,
++        "recall": recall,
++        "interval": interval,
++    }
++
++
++def _build_index(repo: git.Repo, config: Config, scope: str | None) -> tuple[dict, str | None]:
++    """Index one scope with ``config``'s model, twice (the second pass picks up tests edited
++    meanwhile): the summary, and why it is not complete and saved, else None."""
++    passes = [
++        engine.index(repo=repo.root, config=config, scope=scope, background=True, exact_model=True)
++        for _ in range(2)
++    ]
++    done = any(not p["without_vectors"] and p["cache"]["saved"] for p in passes)
++    last = passes[-1]
++    out = {
++        "scope": last["scope"],
++        "tests": last["tests_in_scope"],
++        "with_vectors": last["with_vectors"],
++        "without_vectors": last["without_vectors"],
++        "saved": last["cache"]["saved"],
++    }
++    if done:
++        return out, None
++    why = "; ".join(last["notes"]) or "no reason given"
++    short = "not saved" if not last["without_vectors"] else f"{last['without_vectors']} left"
++    return out, f"the index of scope {last['scope']} was incomplete ({short}): {why}"
++
++
++def _switch(
++    repo: git.Repo,
++    config: Config,
++    project: str,
++    base: tuple[str, str],
++    revision: str | None,
++    verdict: dict,
++) -> dict:
++    """Index the new shipped model when ``use`` would select it, then move the pointer to it. Any
++    failure leaves the pointer, and so the searches, as they were."""
++    previous = (active.read_pointer(project)[0] or {}).get("revision")
++    out: dict[str, Any] = {
++        "use": config.model_use,
++        "moved": False,
++        "revision": revision,
++        "previous": previous,
++        "indexed": [],
++        "reason": None,
++        "failed": False,
++    }
++    if revision is None:
++        out["reason"] = "no shipped model was trained: the pointer stays"
++        return out
++    try:
++        if config.mode != "keyword" and active.would_select(config.model_use, verdict):
++            # what searches use now, before the pointer moves: keep `all` searchable if it is
++            now = engine.status(repo=repo.root, config=config, scope="all")
++            every = now["tests_in_scope"]
++            scopes: list[str | None] = [None]
++            covered = every and 10 * now["with_vectors"] >= 9 * every
++            if covered and effective_scope(config, None) != "all":
++                scopes.append("all")
++            new = active.trained_config(config, project, revision)
++            for scope in scopes:
++                summary, why = _build_index(repo, new, scope)
++                out["indexed"].append(summary)
++                if why:
++                    out.update(reason=why, failed=True)
++                    return out
++        active.write_pointer(project, revision, base, verdict)
++    except Exception as exc:  # noqa: BLE001 - the models are saved: report, never lose the run
++        out.update(reason=f"the switch failed: {type(exc).__name__}: {exc}", failed=True)
++        return out
++    out["moved"] = True
++    if not active.would_select(config.model_use, verdict):
++        out["reason"] = (
++            f'moved without an index: use = "{config.model_use}" keeps searches on the stock model'
++        )
++    return out
++
++
+ def plan(
+     repo: git.Repo,
+     config: Config,
+@@ -628,9 +753,11 @@ def train(
+     until: str | None = None,
+     device: str = "auto",
+ ) -> dict:
+-    """Build the examples, train and score the comparison model, train the shipped model, prune,
+-    and return the ``doodlebug.train/1`` report."""
++    """Build the examples, train and score the comparison model, train the shipped model, judge
++    the gate, index and switch to the shipped model, prune, and return the ``doodlebug.train/1``
++    report."""
+     wall = time.perf_counter()
++    started = datetime.now(UTC).isoformat(timespec="seconds")
+     load_before = _load_average()
+     base = (config.model_repo, config.model_revision)
+     if semantic.is_local(base[0]):
+@@ -725,5 +852,5 @@ def train(
+         notes.append(f"the shipped model was not trained: {shipped['reason']}")
+     seconds["shipped_fit"] = round(time.perf_counter() - t, 3)
+ 
+-    # 6. prune
++    # 6. the gate, then index and switch
+     t = time.perf_counter()
+diff --git a/tests/test_active.py b/tests/test_active.py
+new file mode 100644
+index 0000000..5f9b618
+--- /dev/null
++++ b/tests/test_active.py
+@@ -0,0 +1,195 @@
++"""The switch (Flight 5, DD1-DD4, DD10, DD11): which model searches use, the gate, the fallback,
++train's index and pointer steps, and status. No test here fits a model: a saved copy of the tiny
++model stands in for a trained one (its own vector key), and `train`'s fit is replaced."""
++
++from __future__ import annotations
++
++import ast
++import json
++import os
++import shutil
++import subprocess
++from dataclasses import replace
++from pathlib import Path
++
++import pytest
++
++from doodlebug import active, background, cache, engine, git, measure, models, semantic, train
++from doodlebug import config as config_mod
++from doodlebug.pipeline import vectors
++from tests.conftest import CONFIG, TINY_REPO, TINY_REV, commit, with_tiny_model
++from tests.conftest import git as run_git
++from tests.test_train import _build_world
++
++PASSED = {"passed": True, "reasons": []}
++FAILED = {"passed": False, "reasons": ["3 of 8 eval keys"]}
++BASE = (TINY_REPO, TINY_REV)
++
++
++@pytest.fixture(autouse=True)
++def _fresh_verification():
++    semantic._VERIFIED.clear()
++    yield
++    semantic._VERIFIED.clear()
++
++
++def _project(root) -> str:
++    return models.project_id(git.open_repo(root))
++
++
++def _save(root, tmp_path, *, variant: int = 0) -> str:
++    """The tiny model saved as a trained one; a ``variant`` differs in one weight byte."""
++    src = tmp_path / f"trained-{variant}"
++    shutil.copytree(semantic.snapshot_dir(*BASE), src, dirs_exist_ok=True)
++    if variant:
++        raw = bytearray((src / "model.safetensors").read_bytes())
++        raw[-variant] ^= 1
++        (src / "model.safetensors").write_bytes(bytes(raw))
++    return models.save(_project(root), "shipped", src, {})
++
++
++def _point(root, revision, gate=PASSED, base=BASE) -> None:
++    active.write_pointer(_project(root), revision, base, gate)
++
++
++def _use(root, use: str, extra: str = "") -> config_mod.Config:
++    (root / "doodlebug.toml").write_text(with_tiny_model(CONFIG) + f'use = "{use}"\n{extra}')
++    return config_mod.load(root / "doodlebug.toml")
++
++
++def _weights(root, revision) -> Path:
++    return cache.models_dir() / _project(root) / revision / "model.safetensors"
++
++
++def _search(root, text="checkout_cart", **kw) -> dict:
++    return engine.search(text, repo=root, **kw).to_dict()
++
++
++# --- config ------------------------------------------------------------------------------------
++def test_use_needs_no_repo_and_rejects_other_values():
++    head = 'version = 1\n[[tests]]\npaths = ["t/**"]\n[model]\n'
++    cfg = config_mod.parse(head + 'use = "stock"\n')
++    assert (cfg.model_use, cfg.model_source) == ("stock", "default")
++    assert cfg.model_repo == config_mod.DEFAULT_MODEL_REPO
++    assert config_mod.parse("version = 1\n").model_use == "auto"
++    for bad, why in (
++        ('use = "best"\n', "`use` must be"),
++        ('use = "auto"\nrepo = "a/b"\n', "exact"),
++    ):
++        with pytest.raises(config_mod.ConfigError, match=why):
++            config_mod.parse(head + bad)
++
++
++# --- selection ---------------------------------------------------------------------------------
++def test_select_by_use_gate_pointer_and_base(semrepo, tmp_path):
++    repo = git.open_repo(semrepo)
++    rev = _save(semrepo, tmp_path)
++
++    def pick(use):
++        return active.select(repo, _use(semrepo, use))
++
++    none = pick("auto")  # no pointer
++    assert not none.trained and none.problem is None
++    _point(semrepo, rev)
++    for use in ("auto", "trained"):
++        s = pick(use)
++        assert s.trained and s.config.model_revision == rev and s.config.model_source == "local"
++        assert s.stock.model_repo == TINY_REPO
++    s = pick("stock")
++    assert not s.trained and s.problem is None
++    _point(semrepo, rev, gate=FAILED)
++    assert pick("trained").trained
++    s = pick("auto")
++    assert (s.trained, s.kind) == (False, "gate") and "3 of 8 eval keys" in s.problem
++    _point(semrepo, rev, base=("other/model", "a" * 40))
++    s = pick("trained")
++    assert (s.trained, s.kind) == (False, "base") and "other/model" in s.problem
++    _point(semrepo, "b" * 64)
++    s = pick("trained")
++    assert (s.trained, s.kind) == (False, "missing") and "missing" in s.problem
++    pointer = cache.models_dir() / _project(semrepo) / active.POINTER
++    for text in ("{", "[]", '{"revision": "../x", "base": {}}', '{"revision": "%s"}' % rev):
++        pointer.write_text(text)
++        s = pick("trained")
++        assert (s.trained, s.kind) == (False, "pointer") and s.problem, text
++    local = active.trained_config(_use(semrepo, "auto"), "c" * 40, "d" * 64)
++    s = active.select(repo, local)
++    assert s.config is local and not s.trained
++
++
++def test_select_never_fails_and_makes_no_git_call_without_need(semrepo, tmp_path, monkeypatch):
++    repo = git.open_repo(semrepo)
++    real = models.project_id
++    monkeypatch.setattr(models, "project_id", lambda r: pytest.fail("a git call"))
++    assert active.select(repo, _use(semrepo, "trained")).problem is None  # no models directory
++    assert active.records(repo) == (None, None)
++    monkeypatch.setattr(models, "project_id", real)
++    _point(semrepo, _save(semrepo, tmp_path))
++    monkeypatch.setattr(models, "project_id", lambda r: pytest.fail("a git call"))
++    assert active.select(repo, _use(semrepo, "stock")).problem is None
++    monkeypatch.setattr(models, "project_id", real)
++    shallow = tmp_path / "shallow"
++    commit(semrepo, {"x.txt": "x"})
++    subprocess.run(
++        ["git", "clone", "-q", "--depth", "1", f"file://{semrepo}", str(shallow)], check=True
++    )
++    s = active.select(git.open_repo(shallow), _use(semrepo, "trained"))
++    assert (s.trained, s.kind) == (False, "git") and "shallow" in s.problem
++
++    def broken(r):
++        raise OSError("git went away")
++
++    monkeypatch.setattr(models, "project_id", broken)
++    s = active.select(repo, _use(semrepo, "trained"))
++    assert s.kind == "git" and "git went away" in s.problem
++
++
++# --- the gate ----------------------------------------------------------------------------------
++def _comparison(keys=8, at5=0.0, at10=0.0, excluded=None):
++    def case(side):
++        runs = {
++            f"{r}/diff": {"excluded": "error" if excluded == (side, r) else None}
++            for r in ("stock", "trained")
++        }
++        return {"side": side, "query_source": "diff", "runs": runs}
++
++    return {
++        "paired": {
++            "trained_minus_stock": {
++                "all": {
++                    "pairs": keys,
++                    "keys": keys,
++                    "recall": {"5%": at5, "10%": at10},
++                    "bootstrap": {
++                        "recall": {
++                            "computed": True,
++                            "low": {"5%": -0.1, "10%": -0.2},
++                            "high": {"5%": 0.1, "10%": 0.2},
++                        }
++                    },
++                }
++            }
++        },
++        "cases": [case("train"), case("eval")],
++    }
++
++
++def test_the_gate_passes_only_when_every_condition_holds():
++    good = train.gate(_comparison(), True)
++    assert good["passed"] and good["reasons"] == [] and good["keys"] == good["min_keys"] == 8
++    assert good["pairs"] == 8 and good["recall"] == {"5%": 0.0, "10%": 0.0}
++    assert good["interval"] == {"5%": [-0.1, 0.1], "10%": [-0.2, 0.2]}
++    assert train.gate(_comparison(excluded=("train", "stock")), True)["passed"]
++    for comparison, valid, why in (
++        (_comparison(), False, "not valid"),
++        ({"paired": {}, "cases": []}, True, "no comparison"),
++        (_comparison(keys=7), True, "7 of 8"),
++        (_comparison(at5=-0.01), True, "recall at 5%"),
++        (_comparison(at10=-0.01), True, "recall at 10%"),
++        (_comparison(excluded=("eval", "stock")), True, "left out"),
++        (_comparison(excluded=("eval", "trained")), True, "left out"),
++    ):
++        got = train.gate(comparison, valid)
++        assert not got["passed"] and why in "; ".join(got["reasons"]), why
++
++
+diff --git a/tests/test_models.py b/tests/test_models.py
+index a12650a..455a066 100644
+--- a/tests/test_models.py
++++ b/tests/test_models.py
+@@ -255,8 +255,8 @@ def test_config_refuses_a_local_repo_before_the_pattern(tmp_path):
+     with pytest.raises(config_mod.ConfigError) as e:
+         config_mod.parse(text)
+     assert str(e.value).endswith(
+-        "[model] repo: trained models (local/...) are not used by searches yet; "
+-        "compare one with `dbug measure --model`"
++        "[model] repo: a trained model (local/...) cannot be named: it exists on one machine "
++        'only; `[model] use = "trained"` searches with the one `dbug train` switched to'
+     )
+ 
+ 
+@@ -426,6 +426,22 @@ def test_prune_keeps_a_model_any_side_keeps_and_notes_a_degraded_cache(tmp_path)
+     assert [m["revision"] for m in models.list_models(p)] == [both]
+ 
+ 
++def test_prune_keeps_a_model_one_side_would_drop_while_another_keeps_it(tmp_path):
++    p = _proj()
++
++    def save(side, name, day):
++        src = _src(tmp_path, name, weights=name.encode())
++        return models.save(p, side, src, {}, saved=_at(day))
++
++    both = save("compare", "both", "2026-01-01")
++    assert models.save(p, "shipped", _src(tmp_path, "again", weights=b"both"), {}) == both
++    middle = save("compare", "middle", "2026-01-02")
++    newest = save("compare", "newest", "2026-01-03")
++    # compare alone would drop `both`; shipped keeps it
++    assert models.prune(p, keep=1)["removed"] == [middle]
++    assert sorted(m["revision"] for m in models.list_models(p)) == sorted([both, newest])
++
++
+ def test_prune_treats_a_vanished_directory_as_removed(tmp_path, monkeypatch):
+     p = _proj()
+     rev = models.save(p, "compare", _src(tmp_path), {})
+@@ -476,7 +492,7 @@ def test_models_imports_only_the_allowed_modules_and_only_the_cli_and_train_impo
+                 if isinstance(node, ast.ImportFrom) and node.module == "doodlebug":
+                     if any(a.name == "models" for a in node.names):
+                         importers.add(f.name)
+-    assert importers == {"cli.py", "train.py"}
++    assert importers == {"active.py", "cli.py", "train.py"}
+ 
+ 
+ def test_the_cli_refuses_an_unknown_model_and_keyword_only(tmp_path, repo):
+diff --git a/tests/test_train.py b/tests/test_train.py
+index 711b002..5869d07 100644
+--- a/tests/test_train.py
++++ b/tests/test_train.py
+@@ -1,11 +1,15 @@
+ """``dbug train`` (``doodlebug.train``): examples, batches, the loop, the run (flight 4, leg 3).
+ 
+-Every model here is the tiny random one; the loop runs for one or two epochs."""
++Every model here is the tiny random one; the loop runs for one or two epochs. One whole training
++run is shared (``shared_run``); the other heavy runs are marked ``slow``."""
+ 
+ import ast
++import contextlib
++import io
+ import json
+ import os
+ import subprocess
++from dataclasses import dataclass
+ from pathlib import Path
+ 
+ import pytest
+@@ -45,12 +49,10 @@ def _case(d, name, label, diff, created, *, new, extra=()):
+ _HEAD: list[str] = [""]
+ 
+ 
+-@pytest.fixture
+-def tworld(tmp_path, tiny):
++def _build_world(root):
+     """main holds the recorded commit; a side branch is merged with two new tests. Records: pr 1
+     fails LAB (existing) and LOGIN (group unknown); pr 2 fails NEW1 (red-first, an overlay); pr 3
+     fails LAB again under pr 1's diff; pr 5 has no change; pr 6 fails a test nothing adds."""
+-    root = tmp_path / "repo"
+     root.mkdir()
+     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+     commit_(
+@@ -85,6 +87,61 @@ def tworld(tmp_path, tiny):
+     return git.open_repo(root), config_mod.load(root / "doodlebug.toml")
+ 
+ 
++@pytest.fixture
++def tworld(tmp_path, tiny):
++    return _build_world(tmp_path / "repo")
++
++
++@dataclass(frozen=True)
++class _SharedRun:
++    """What the shared run left: text and tuples only, on a frozen instance."""
++
++    code: int
++    stdout: str
++    stderr: str
++    page_path: str
++    page: str
++    status_before: str
++    status_after: str
++    models: tuple[str, ...]
++
++
++@pytest.fixture(scope="module")
++def shared_run(tiny_hub, tmp_path_factory):
++    """One ``dbug train --all --html`` run below the minimum, shared by the tests that only read
++    its result. The result is frozen, so no test can change what another sees."""
++    base = tmp_path_factory.mktemp("shared-train")
++    with pytest.MonkeyPatch.context() as mp:
++        # module scope is set up before the autouse fixtures, so isolate here as they do
++        mp.setenv("DOODLEBUG_CACHE", str(base / "cache"))
++        mp.delenv("DOODLEBUG_CONFIG", raising=False)
++        mp.delenv("XDG_CACHE_HOME", raising=False)
++        mp.setenv("HF_HUB_CACHE", str(tiny_hub))
++        mp.setenv("HF_HOME", str(base / "empty-hub"))
++        mp.delenv("HF_HUB_OFFLINE", raising=False)
++        mp.setattr(train, "EPOCHS", 1)
++        semantic._VERIFIED.clear()
++        repo, _ = _build_world(base / "repo")
++        page = base / "page.html"
++        before = _g(repo.root, "status", "--porcelain")
++        out, err = io.StringIO(), io.StringIO()
++        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
++            code = cli.main(["train", "--repo", str(repo.root), "--all", "--html", str(page)])
++        project = json.loads(out.getvalue())["project"] if code == 0 else None
++        found = tuple(m["revision"] for m in models.list_models(project)) if project else ()
++        semantic._VERIFIED.clear()
++        return _SharedRun(
++            code=code,
++            stdout=out.getvalue(),
++            stderr=err.getvalue(),
++            page_path=str(page),
++            page=page.read_text() if page.is_file() else "",
++            status_before=before,
++            status_after=_g(repo.root, "status", "--porcelain"),
++            models=found,
++        )
++
++
+ @pytest.fixture(autouse=True)
+ def _quick(monkeypatch):
+     monkeypatch.setattr(train, "EPOCHS", 1)
+@@ -306,12 +363,15 @@ def repo_for_models(tmp_path):
+ # --- the run -------------------------------------------------------------------------------------
+ REPORT_KEYS = {
+     "schema", "project", "examples", "compare", "shipped", "comparison", "comparison_valid",
++    "gate", "switch",
+     "trained_minus_stock", "overlap", "cost", "prune", "notes", "training",
+ }  # fmt: skip
+ 
+ 
+-def test_below_the_minimum_only_the_comparison_model_trains(tworld):
+-    rep = _train(tworld)
++def test_below_the_minimum_only_the_comparison_model_trains(shared_run):
++    assert shared_run.code == 0, shared_run.stderr
++    rep = json.loads(shared_run.stdout)
++    assert rep.pop("html") == shared_run.page_path  # the command's own addition
+     assert set(rep) == REPORT_KEYS and rep["schema"] == "doodlebug.train/1"
+     assert rep["examples"]["minimum"] == 20
+     assert rep["examples"]["all"] == {"total": 2, "new": 1, "existing": 1}
+@@ -340,10 +400,10 @@ def test_below_the_minimum_only_the_comparison_model_trains(tworld):
+     t = rep["training"]
+     assert t["compare"] == cmp_["revision"][:8] and t["shipped"] == "2 of 20 examples"
+     assert t["comparison_valid"] is True and t["overlap"] == 1 and t["minimum"] == 20
+-    models_found = models.list_models(rep["project"])
+-    assert [m["revision"] for m in models_found] == [cmp_["revision"]]
++    assert shared_run.models == (cmp_["revision"],)
+ 
+ 
++@pytest.mark.slow
+ def test_above_the_minimum_both_models_train_and_only_the_comparison_is_scored(tworld, monkeypatch):
+     monkeypatch.setattr(train, "TRAIN_MIN_EXAMPLES", 2)
+     rep = _train(tworld)
+@@ -368,6 +428,7 @@ def test_no_train_examples_means_no_comparison_model_and_no_trained_row(tworld):
+     assert rep["comparison_valid"] is True
+ 
+ 
++@pytest.mark.slow
+ def test_a_digest_that_changed_makes_the_comparison_invalid(tworld, monkeypatch):
+     real = measure.measure
+ 
+@@ -391,18 +452,16 @@ def test_a_missing_model_is_a_usage_error(tworld, monkeypatch):
+ 
+ 
+ # --- the command ---------------------------------------------------------------------------------
+-def test_the_command_prints_the_report_and_writes_the_page(tworld, tmp_path, capsys):
+-    repo, _ = tworld
+-    page = tmp_path / "page.html"
+-    before = _g(repo.root, "status", "--porcelain")
+-    code = cli.main(["train", "--repo", str(repo.root), "--all", "--html", str(page)])
+-    out = json.loads(capsys.readouterr().out)
+-    assert code == 0 and out["schema"] == "doodlebug.train/1" and out["html"] == str(page)
+-    text = page.read_text()
++def test_the_command_prints_the_report_and_writes_the_page(shared_run):
++    assert shared_run.code == 0, shared_run.stderr
++    out = json.loads(shared_run.stdout)
++    assert out["schema"] == "doodlebug.train/1"
++    assert out["html"] == shared_run.page_path
++    text = shared_run.page
+     assert "<h2>Training</h2>" in text and "comparison model" in text and "shipped model" in text
+     assert "example" in text and "Trained minus stock" in text
+     assert "2 of 20 examples" in text and "trained on the train side&#x27;s records only" in text
+-    assert _g(repo.root, "status", "--porcelain") == before
++    assert shared_run.status_after == shared_run.status_before
+ 
+ 
+ def test_the_command_checks_the_page_path_before_anything_runs(tworld, monkeypatch, capsys):
+@@ -472,8 +531,8 @@ def _imports(path: Path) -> tuple[set[str], set[str]]:
+ def test_train_imports_only_the_allowed_modules_and_no_torch_at_module_level():
+     ours, top = _imports(SRC / "train.py")
+     allowed = {
+-        "measure", "models", "semantic", "engine", "keyword", "discover", "config", "cache",
+-        "git", "versions", "errors",
++        "active", "measure", "models", "semantic", "engine", "keyword", "discover", "config",
++        "cache", "git", "versions", "errors",
+     }  # fmt: skip
+     assert ours <= allowed, ours - allowed
+     assert not top & {"torch", "transformers", "numpy"}
+@@ -497,7 +556,7 @@ def test_only_the_cli_and_train_import_measure_models_and_only_the_cli_imports_t
+         "measure_html.py",
+         "train.py",
+     }  # the page names constants
+-    assert _importers("models") == {"cli.py", "train.py"}
++    assert _importers("models") == {"active.py", "cli.py", "train.py"}
+     assert _importers("train") == {"cli.py"}
+     assert _importers("measure_html") == {"cli.py"}
+ 
+diff --git a/tests/test_measure.py b/tests/test_measure.py
+index c1d3d63..8379bf6 100644
+--- a/tests/test_measure.py
++++ b/tests/test_measure.py
+@@ -1617,6 +1617,7 @@ def test_eval_side_counts_only_eval_cases_and_the_default_is_unchanged(world):
+     assert n_eval < 3 and ev["coverage"]["all"]["cases"] == n_eval
+ 
+ 
++@pytest.mark.slow
+ def test_eval_side_paired_differences_use_only_eval_pairs(trained_world):
+     repo, cfg, d, model, meta = trained_world
+     full = measure.measure(repo, cfg, scope="all", directory=d, trained=model, trained_meta=meta)
+diff --git a/tests/test_semantic.py b/tests/test_semantic.py
+index dd0630a..bb97a86 100644
+--- a/tests/test_semantic.py
++++ b/tests/test_semantic.py
+@@ -636,3 +636,15 @@ def test_hub_kernels_are_off_before_the_model_is_built_and_an_operator_value_win
+     monkeypatch.setenv("USE_HUB_KERNELS", "YES")
+     semantic.load(TINY_REPO, TINY_REV)
+     assert seen == ["NO", "YES"]
++
++
++def test_transformers_honours_no_hub_kernels(monkeypatch):
++    """transformers' own reader, so a renamed variable fails here and not on a GPU."""
++    pytest.importorskip("transformers")
++    from transformers.integrations import hub_kernels
++
++    monkeypatch.setenv("USE_HUB_KERNELS", "")  # so that teardown restores its absence
++    monkeypatch.delenv("USE_HUB_KERNELS")
++    assert hub_kernels._kernels_enabled() is True  # transformers' default is on
++    semantic.no_hub_kernels()
++    assert hub_kernels._kernels_enabled() is False
+diff --git a/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight-log.md b/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight-log.md
+index 6ca0171..51dd691 100644
+--- a/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight-log.md
++++ b/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight-log.md
+@@ -49,3 +49,12 @@ Follow-ups from the [Flight 4 debrief](../04-train-and-compare/flight-debrief.md
+   other work on the host, so the fit was not the cause.
+ - **The owner approved the spec, and both approvals** (2026-12-22): one real background run on this
+   machine in Leg 3, and upgrading the installed `dbug` to 0.7.0 in Leg 4. The flight is `ready`.
++
++### 2026-12-22: execution
++- **Squawks 0015–0018 were done first** on `squawk/turnaround-2026-12-22`. The flight branch is stacked
++  on it, so the flight does not wait for that PR to merge.
++- **Leg 1 `model-switch`: high-risk.** It changes the engine's shared interface, which model every
++  search uses, and a freshness rule (the pointer). The Developer reviews the design first.
++- **Leg 1 design review:** 1 high, 2 medium and 5 low findings, all folded in. The high one: a deleted
++  trained model would have moved searches to stock without a note. No second round: each fix
++  completes a criterion and reverses none.
+diff --git a/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight.md b/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight.md
+index a536c02..a9d2a86 100644
+--- a/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight.md
++++ b/missions/02-learn-from-test-runs/flights/05-switch-and-background/flight.md
+@@ -1,6 +1,6 @@
+ # Flight: Switch and background
+ 
+-**Status**: ready
++**Status**: in-flight
+ **Mission**: [Learn from test runs](../../mission.md)
+ 
+ ## Contributing to Criteria
+@@ -229,7 +229,7 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
+ - [x] **The idle signal works on this host** (DD8).
+ - [x] **No download needed.** The installed `dbug` has CPU torch; the CUDA environment exists in
+   `workspaces/gpu/`.
+-- [ ] **Squawks 0015–0018 are done as a turnaround first.** 0015 matters most: this flight adds
++- [x] **Squawks 0015–0018 are done as a turnaround first.** 0015 matters most: this flight adds
+   more training tests.
+ - [x] **Owner approval: one real background run on this machine** (Leg 3; given 2026-12-22). Low priority, up to
+   about 5 GB of memory.
+@@ -240,7 +240,7 @@ All were settled with the owner on 2026-12-22 ("go with your recommendations").
+ ### Pre-Flight Checklist
+ - [x] All open questions resolved
+ - [x] Design decisions documented
+-- [ ] Prerequisites verified (the squawk turnaround is open)
++- [x] Prerequisites verified
+ - [x] Validation approach defined
+ - [x] Legs defined
+ 
+diff --git a/missions/02-learn-from-test-runs/flights/05-switch-and-background/legs/01-model-switch.md b/missions/02-learn-from-test-runs/flights/05-switch-and-background/legs/01-model-switch.md
+new file mode 100644
+index 0000000..aa5dd01
+--- /dev/null
++++ b/missions/02-learn-from-test-runs/flights/05-switch-and-background/legs/01-model-switch.md
+@@ -0,0 +1,43 @@
++# Leg: model-switch
++
++**Status**: in-flight
++**Flight**: [Switch and background](../flight.md)
++
++## Objective
++`dbug train` ends by deciding, indexing and recording which model searches use, and every search,
++index and status call follows that decision, `[model] use`, and a per-search fallback to stock
++(DD1–DD4, DD10, and DD11's model and comparison parts).
++
++## Context
++Read DD1–DD4, DD10 and DD11 in the flight in full; they are the specification. This leg adds no
++background process, lock, run marker, pacing or `[train]` table: those are Leg 2. These points
++settle what the DDs leave open:
++
++- **`last-train.json` starts here,** written by every completed `train.train`, because status needs
++  it. Leg 2 adds the attempt bookkeeping (DD7), so readers must tolerate missing fields.
++- **`semantic.available` is checked in `active.py`,** not in the pipeline: a pointer whose model is
++  missing or incomplete selects stock, with a reason. So `search`, `index` and `status` agree, and
++  `dbug index` can still repair the stock index. The pipeline stage handles only what needs the
++  cache or a load: the 90% rule and a failed load.
++- **`active.py` owns both files,** the pointer and `last-train.json`. `engine.status` builds the
++  `training` section, because only it knows the fallback's result; `report.status` passes it on.
++- **"Index always builds the selected model"** therefore means the model `active.py` selects, even
++  when the pipeline would serve stock for coverage.
++
++## Acceptance Criteria
++
++**Config**
++- [ ] `[model] use` accepts `"auto"` (default), `"trained"` and `"stock"`; anything else is a
++  `ConfigError`. It works without `repo` and `revision`, which must still come together (then
++  `model_source` stays `"default"`). `repo = "local/..."` is still refused and the message names
++  `use`.
++
++**Selection (`src/doodlebug/active.py`)**
++- [ ] It selects as DD1 says for all of: `stock`; `trained`; `auto` with a passed gate; `auto` with a
++  failed gate; no pointer; an unreadable, malformed or non-hex pointer; a base that differs from the
++  config's; a missing model; a shallow clone or git error; and a config with `model_source="local"`
++  (returned unchanged). Every stock result except a plain `use = "stock"` or no pointer carries a
++  reason in words. None raises.
++- [ ] A missing or incomplete trained model also adds a query note, since DD3 counts it as a fallback.
++  A failed gate, a changed base, a shallow clone and a git error show in status only.
++- [ ] With no models directory, or `use = "stock"`, it makes no git call. The pointer is read on

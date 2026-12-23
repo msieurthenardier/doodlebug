@@ -17,6 +17,7 @@ is rendered by ``cli.py``, never here.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import os
@@ -24,14 +25,16 @@ import random
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
-from doodlebug import discover, engine, git, keyword, measure, models, semantic, versions
-from doodlebug.cache import Cache
-from doodlebug.config import Config
+from doodlebug import active, discover, engine, git, keyword, measure, models, semantic, versions
+from doodlebug.cache import CHILD_BUSY_TIMEOUT, Cache, busy_floor, models_dir
+from doodlebug.config import Config, effective_scope
 from doodlebug.discover import FoundTest
-from doodlebug.errors import DoodlebugError, UsageError
+from doodlebug.errors import DoodlebugError, FitDropped, TrainingStopped, UsageError
 
 TRAIN_MIN_EXAMPLES = 20  # DD9: the shipped model trains on at least this many examples
 LR = 3e-5
@@ -144,6 +147,7 @@ def _hard_negative(
     """The first test the keyword search ranks that is not in ``excluded``, or None."""
     res = engine.search(
         text,
+        exact_model=True,
         repo=repo.root,
         config=config,
         rev=su.tree,
@@ -421,7 +425,7 @@ def _checkpointing(model, on: bool) -> bool:
     return False
 
 
-def _fit_once(examples: list[Example], path, device: str, batch: int, out_dir) -> dict:
+def _fit_once(examples: list[Example], path, device: str, batch: int, out_dir, check=None) -> dict:
     import torch
 
     semantic.no_hub_kernels()
@@ -452,6 +456,8 @@ def _fit_once(examples: list[Example], path, device: str, batch: int, out_dir) -
                 if len(exs) == 1 and not negs:
                     skipped += 1  # nothing to contrast with
                     continue
+                if check is not None:
+                    check()
                 a_ids, a_mask = _tensors(
                     tok, [e.anchor for e in exs], [e.anchor_max for e in exs], device
                 )
@@ -492,10 +498,21 @@ def _fit_once(examples: list[Example], path, device: str, batch: int, out_dir) -
     }
 
 
-def fit(examples: list[Example], base_repo: str, base_revision: str, device: str, out_dir) -> dict:
+def fit(
+    examples: list[Example],
+    base_repo: str,
+    base_revision: str,
+    device: str,
+    out_dir,
+    *,
+    check: Callable[[], None] | None = None,
+    wait: Callable[[], None] | None = None,
+) -> dict:
     """Fine-tune the base model on ``examples`` (fp32, AdamW, in-batch negatives plus the hard
     negative, activation checkpointing) and save it to ``out_dir`` (safetensors and tokenizer).
-    A CUDA out-of-memory halves the batch and restarts from the base weights, down to 2."""
+    A CUDA out-of-memory halves the batch and restarts from the base weights, down to 2.
+    ``check`` is called before each step; when it raises ``FitDropped`` the fit is dropped, its
+    memory freed, ``wait`` called, and the fit restarted from the base."""
     if not examples:
         return {"trained": False, "reason": "no examples"}
     dev = resolve_device(device)
@@ -507,14 +524,26 @@ def fit(examples: list[Example], base_repo: str, base_revision: str, device: str
     batch = min(BATCH, len(examples))
     while True:
         try:
-            got = _fit_once(examples, path, dev, batch, out_dir)
+            brake = {"check": check} if check is not None else {}
+            got = _fit_once(examples, path, dev, batch, out_dir, **brake)
             break
+        except FitDropped:
+            pass  # waited for below, once the exception's traceback no longer holds the fit
         except (RuntimeError, MemoryError) as exc:
             if not _is_oom(exc) or batch <= MIN_BATCH:
                 raise
             batch = max(MIN_BATCH, batch // 2)
             gc.collect()
             shutil.rmtree(out_dir, ignore_errors=True)
+            continue
+        gc.collect()
+        if dev == "cuda":
+            import torch
+
+            torch.cuda.empty_cache()
+        shutil.rmtree(out_dir, ignore_errors=True)
+        if wait is not None:
+            wait()
     seconds = time.perf_counter() - started
     return {
         "trained": True,
@@ -540,13 +569,21 @@ def _load_average() -> list[float] | None:
 
 
 def _fit_and_save(
-    project: str, side: str, examples: list[Example], base: tuple[str, str], device: str, meta: dict
+    project: str,
+    side: str,
+    examples: list[Example],
+    base: tuple[str, str],
+    device: str,
+    meta: dict,
+    control: dict,
 ) -> tuple[dict, str | None]:
     """Fit on ``examples`` in a temporary directory, save as ``side`` through ``models.save``,
     and return the meta this fit built (never read back) and the revision."""
-    out = tempfile.mkdtemp(prefix="doodlebug-train-")
+    # under the models directory, so a killed fit's leftovers are this cache root's to sweep
+    (models_dir() / project).mkdir(parents=True, exist_ok=True)
+    out = tempfile.mkdtemp(prefix=".fit-", dir=models_dir() / project)
     try:
-        got = fit(examples, base[0], base[1], device, out)
+        got = fit(examples, base[0], base[1], device, out, **control)
         if not got.get("trained"):
             return got, None
         full = {**meta, **{k: v for k, v in got.items() if k not in ("trained", "examples")}}
@@ -554,6 +591,131 @@ def _fit_and_save(
         return {**full, "trained": True, "revision": revision}, revision
     finally:
         shutil.rmtree(out, ignore_errors=True)
+
+
+# --- the gate and the switch (Flight 5, DD1, DD2) ------------------------------------------------
+GATE_BUDGETS = ("5%", "10%")
+
+
+def gate(comparison: dict, valid: bool) -> dict:
+    """Does the comparison support the trained model? All of: a valid comparison with a trained
+    ranking; no eval-side case left out of the trained or stock ranking of its primary query; at
+    least ``measure.MIN_KEYS`` paired keys; a mean recall difference of 0 or more at 5% and 10%.
+    Not a significance test."""
+    paired = (comparison.get("paired", {}).get("trained_minus_stock") or {}).get("all") or {}
+    recall = {b: (paired.get("recall") or {}).get(b) for b in GATE_BUDGETS}
+    keys, pairs = paired.get("keys", 0), paired.get("pairs", 0)
+    boot = (paired.get("bootstrap") or {}).get("recall") or {}
+    interval = None
+    if boot.get("computed"):
+        interval = {b: [boot["low"][b], boot["high"][b]] for b in GATE_BUDGETS}
+    reasons = []
+    if not valid:
+        reasons.append("the comparison is not valid")
+    if not paired:
+        reasons.append("there is no comparison with a trained model")
+    else:
+        excluded = 0
+        for case in comparison.get("cases", []):
+            if case.get("side") != "eval":
+                continue
+            source = case["query_source"]
+            runs = (case["runs"].get(f"{r}/{source}") for r in ("stock", "trained"))
+            excluded += any(run and run["excluded"] is not None for run in runs)
+        if excluded:
+            reasons.append(f"{excluded} eval case(s) were left out of the stock or trained ranking")
+        if keys < measure.MIN_KEYS:
+            reasons.append(f"{keys} of {measure.MIN_KEYS} eval keys")
+        for b, d in recall.items():
+            # rounded: a mean of differences that cancel is not a loss
+            if d is None or round(d, 9) < 0:
+                shown = "not measured" if d is None else f"{d:+.3f}"
+                reasons.append(f"recall at {b} against stock: {shown}")
+    return {
+        "passed": not reasons,
+        "reasons": reasons,
+        "keys": keys,
+        "min_keys": measure.MIN_KEYS,
+        "pairs": pairs,
+        "recall": recall,
+        "interval": interval,
+    }
+
+
+def _build_index(repo: git.Repo, config: Config, scope: str | None) -> tuple[dict, str | None]:
+    """Index one scope with ``config``'s model, twice (the second pass picks up tests edited
+    meanwhile): the summary, and why it is not complete and saved, else None."""
+    passes = [
+        engine.index(repo=repo.root, config=config, scope=scope, background=True, exact_model=True)
+        for _ in range(2)
+    ]
+    # vectors left from an identical earlier model do not make a model that cannot run ready
+    unusable = semantic.available(config.model_repo, config.model_revision)
+    done = not unusable and any(not p["without_vectors"] and p["cache"]["saved"] for p in passes)
+    last = passes[-1]
+    out = {
+        "scope": last["scope"],
+        "tests": last["tests_in_scope"],
+        "with_vectors": last["with_vectors"],
+        "without_vectors": last["without_vectors"],
+        "saved": last["cache"]["saved"],
+    }
+    if done:
+        return out, None
+    why = unusable or "; ".join(last["notes"]) or "no reason given"
+    short = "not saved" if not last["without_vectors"] else f"{last['without_vectors']} left"
+    return out, f"the index of scope {last['scope']} was incomplete ({short}): {why}"
+
+
+def _switch(
+    repo: git.Repo,
+    config: Config,
+    project: str,
+    base: tuple[str, str],
+    revision: str | None,
+    verdict: dict,
+) -> dict:
+    """Index the new shipped model when ``use`` would select it, then move the pointer to it. Any
+    failure leaves the pointer, and so the searches, as they were."""
+    previous = (active.read_pointer(project)[0] or {}).get("revision")
+    out: dict[str, Any] = {
+        "use": config.model_use,
+        "moved": False,
+        "revision": revision,
+        "previous": previous,
+        "indexed": [],
+        "reason": None,
+        "failed": False,
+    }
+    if revision is None:
+        out["reason"] = "no shipped model was trained: the pointer stays"
+        return out
+    try:
+        if config.mode != "keyword" and active.would_select(config.model_use, verdict):
+            # what searches use now, before the pointer moves: keep `all` searchable if it is
+            now = engine.status(repo=repo.root, config=config, scope="all")
+            every = now["tests_in_scope"]
+            scopes: list[str | None] = [None]
+            covered = every and 10 * now["with_vectors"] >= 9 * every
+            if covered and effective_scope(config, None) != "all":
+                scopes.append("all")
+            new = active.trained_config(config, project, revision)
+            for scope in scopes:
+                summary, why = _build_index(repo, new, scope)
+                out["indexed"].append(summary)
+                if why:
+                    out.update(reason=why, failed=True)
+                    return out
+        active.write_pointer(project, revision, base, verdict)
+    except Exception as exc:  # noqa: BLE001 - the models are saved: report, never lose the run
+        out.update(reason=f"the switch failed: {type(exc).__name__}: {exc}", failed=True)
+        return out
+    out["moved"] = True
+    if not active.would_select(config.model_use, verdict):
+        out["reason"] = (
+            f'moved without an index: use = "{config.model_use}" keeps searches on the stock model'
+        )
+    return out
 
 
 def plan(
@@ -617,6 +779,33 @@ def plan(
     return pre, built, pre_seconds, list(suite_notes)
 
 
+# --- attempts (Flight 5, DD7) --------------------------------------------------------------------
+BACKGROUND_MIN_FREE_CUDA = 3 * 1024**3
+
+
+def failures_seen(repo: git.Repo, config: Config) -> set[str]:
+    """The distinct (key, test id) usable failures of the records, as hashes."""
+    found = measure.cases(repo, measure.records_dir(repo, config))
+    return {
+        hashlib.sha256(f"{c.key_text}\0{lb.id}".encode("utf-8", "replace")).hexdigest()[:16]
+        for c in found.cases
+        for lb in c.labels
+    }
+
+
+def background_device() -> str:
+    """CUDA only with at least 3 GB of it free, else the CPU."""
+    import torch
+
+    if torch.cuda.is_available() and torch.cuda.mem_get_info()[0] >= BACKGROUND_MIN_FREE_CUDA:
+        return "cuda"
+    return "cpu"
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
 def train(
     repo: git.Repo,
     config: Config,
@@ -627,11 +816,17 @@ def train(
     scope: str | None = None,
     until: str | None = None,
     device: str = "auto",
+    check: Callable[[], None] | None = None,
+    wait: Callable[[], None] | None = None,
+    stop_below_minimum: bool = False,
+    on_attempt: Callable[[], None] | None = None,
 ) -> dict:
-    """Build the examples, train and score the comparison model, train the shipped model, prune,
-    and return the ``doodlebug.train/1`` report."""
-    wall = time.perf_counter()
-    load_before = _load_average()
+    """Build the examples, train and score the comparison model, train the shipped model, judge
+    the gate, index and switch to the shipped model, prune, and return the ``doodlebug.train/1``
+    report. A run over all tests with no ``until`` is recorded as an attempt as it begins (nothing
+    is trained if it cannot be) and completed however it ends; ``on_attempt`` is told. The rest is
+    the background training's: ``check`` and ``wait`` go to ``fit``, and with
+    ``stop_below_minimum`` a run with too few examples ends after building them."""
     base = (config.model_repo, config.model_revision)
     if semantic.is_local(base[0]):
         raise UsageError("the base model must be a hub model, not a trained one")
@@ -640,8 +835,74 @@ def train(
         raise UsageError(f"cannot train: {why}")
     dev = resolve_device(device)
     project = models.project_id(repo)
-    repo_id = semantic.LOCAL_PREFIX + project
     until = measure.parse_until(until) if until is not None else None
+    control = {k: v for k, v in (("check", check), ("wait", wait)) if v is not None}
+
+    with busy_floor(CHILD_BUSY_TIMEOUT):
+        attempt = None
+        if until is None and effective_scope(config, scope) == "all":
+            attempt = {
+                "started": _now(),
+                "finished": None,
+                "outcome": None,
+                "failure": None,
+                "seen": sorted(failures_seen(repo, config)),
+            }
+            try:
+                active.write_attempt(project, attempt)
+            except OSError as exc:
+                raise DoodlebugError(
+                    f"cannot record the attempt, so nothing is trained: {exc}"
+                ) from None
+            if on_attempt is not None:
+                on_attempt()
+
+        def finish(outcome: str, failure: str | None = None) -> None:
+            if attempt is not None:
+                done = {**attempt, "finished": _now(), "outcome": outcome, "failure": failure}
+                with contextlib.suppress(OSError):
+                    active.write_attempt(project, done)
+
+        try:
+            report = _run(
+                repo, config, project, base, dev, control, stop_below_minimum,
+                target=target, target_source=target_source, target_note=target_note,
+                scope=scope, until=until,
+            )  # fmt: skip
+        except TrainingStopped:
+            finish("stopped", "it did not finish within the time limit")
+            raise
+        except BaseException as exc:
+            finish("failed", f"{type(exc).__name__}: {exc}")
+            raise
+        if report.get("stopped"):
+            finish("too_few_examples")
+        elif report["switch"]["failed"]:
+            finish("failed", report["switch"]["reason"])
+        else:
+            finish("trained")
+        return report
+
+
+def _run(
+    repo: git.Repo,
+    config: Config,
+    project: str,
+    base: tuple[str, str],
+    dev: str,
+    control: dict,
+    stop_below_minimum: bool,
+    *,
+    target: str | None,
+    target_source: str | None,
+    target_note: str | None,
+    scope: str | None,
+    until: str | None,
+) -> dict:
+    wall = time.perf_counter()
+    started = _now()
+    load_before = _load_average()
+    repo_id = semantic.LOCAL_PREFIX + project
     notes: list[str] = []
     seconds: dict[str, float] = {}
 
@@ -660,6 +921,14 @@ def train(
     notes.extend(sorted(dict.fromkeys(built.notes)))
     seconds["examples"] = round(built.seconds, 3)
     n_all, n_train = counts(built.all), counts(built.train)
+    if stop_below_minimum and n_all["total"] < TRAIN_MIN_EXAMPLES:
+        return {
+            "schema": versions.TRAIN_SCHEMA,
+            "project": project,
+            "examples": {"all": n_all, "minimum": TRAIN_MIN_EXAMPLES},
+            "stopped": f"{n_all['total']} of {TRAIN_MIN_EXAMPLES} examples",
+            "notes": sorted(dict.fromkeys(notes)),
+        }
 
     # 3. the comparison model, on the train side (no minimum)
     cmp_meta = {
@@ -676,7 +945,9 @@ def train(
     }
     t = time.perf_counter()
     if built.train:
-        compare, cmp_rev = _fit_and_save(project, "compare", built.train, base, dev, cmp_meta)
+        compare, cmp_rev = _fit_and_save(
+            project, "compare", built.train, base, dev, cmp_meta, control
+        )
     else:
         compare, cmp_rev = {"trained": False, "reason": "no examples on the train side"}, None
     seconds["compare_fit"] = round(time.perf_counter() - t, 3)
@@ -716,7 +987,7 @@ def train(
     t = time.perf_counter()
     if n_all["total"] >= TRAIN_MIN_EXAMPLES:
         ship_meta = {**cmp_meta, "side": "shipped", "examples": n_all}
-        shipped, _ = _fit_and_save(project, "shipped", built.all, base, dev, ship_meta)
+        shipped, _ = _fit_and_save(project, "shipped", built.all, base, dev, ship_meta, control)
     else:
         shipped = {
             "trained": False,
@@ -725,9 +996,22 @@ def train(
         notes.append(f"the shipped model was not trained: {shipped['reason']}")
     seconds["shipped_fit"] = round(time.perf_counter() - t, 3)
 
-    # 6. prune
+    # 6. the gate, then index and switch
     t = time.perf_counter()
-    pruned = models.prune(project, KEEP, Cache.open(busy_timeout=PRUNE_BUSY_TIMEOUT))
+    judged = gate(comparison, valid)
+    switch = _switch(
+        repo, config, project, base, shipped.get("revision") if shipped["trained"] else None, judged
+    )
+    if switch["failed"]:
+        notes.append(f"searches keep the model they had: {switch['reason']}")
+    seconds["switch"] = round(time.perf_counter() - t, 3)
+
+    # 7. prune, never the model the pointer names
+    t = time.perf_counter()
+    pointed = (active.read_pointer(project)[0] or {}).get("revision")
+    pruned = models.prune(
+        project, KEEP, Cache.open(busy_timeout=PRUNE_BUSY_TIMEOUT), protect=pointed
+    )
     seconds["prune"] = round(time.perf_counter() - t, 3)
     notes.extend(pruned["notes"])
     seconds["total"] = round(time.perf_counter() - wall, 3)
@@ -756,6 +1040,34 @@ def train(
         "device": dev,
     }
 
+    try:
+        active.write_last_train(
+            project,
+            {
+                "started": started,
+                "finished": _now(),
+                "scope": "all" if scope == "all" else effective_scope(config, scope),
+                "until": until,
+                "base": {"repo": base[0], "revision": base[1]},
+                "examples": examples,
+                "comparison": {
+                    "valid": valid,
+                    "cases": comparison["counts"].get("scored_eval"),
+                    "keys": judged["keys"],
+                    "pairs": judged["pairs"],
+                    "verdict": comparison.get("verdict"),
+                    "recall": judged["recall"],
+                    "interval": judged["interval"],
+                },
+                "gate": judged,
+                "shipped": switch["revision"],
+                "switch": switch,
+                "failure": switch["reason"] if switch["failed"] else None,
+            },
+        )
+    except OSError as exc:
+        notes.append(f"last-train.json could not be written: {exc}")
+
     def brief(m: dict) -> str:
         return str(m["revision"])[:8] if m.get("trained") else str(m.get("reason"))
 
@@ -767,6 +1079,8 @@ def train(
         "shipped": shipped,
         "comparison": comparison,
         "comparison_valid": valid,
+        "gate": judged,
+        "switch": switch,
         "trained_minus_stock": paired,
         "overlap": overlap,
         "cost": cost,

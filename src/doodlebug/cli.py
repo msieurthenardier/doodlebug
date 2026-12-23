@@ -15,11 +15,14 @@ import os
 import signal
 import sys
 import time
+import traceback
 import warnings
 from datetime import UTC, datetime
+from pathlib import Path
 
 from doodlebug import (
     __version__,
+    active,
     background,
     engine,
     git,
@@ -34,9 +37,10 @@ from doodlebug import (
     scaffold,
     semantic,
     train,
+    waiter,
 )
 from doodlebug import config as config_mod
-from doodlebug.errors import DoodlebugError, UsageError
+from doodlebug.errors import DoodlebugError, TrainingStopped, UsageError
 from doodlebug.guard import offline_guard
 from doodlebug.render import render_json
 
@@ -287,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TIME",
         help="use only records created at or before TIME (UTC): YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ",
     )
+    tr.add_argument("--background", metavar="STATE", help=argparse.SUPPRESS)  # the detached child
     tr.add_argument(
         "--device",
         choices=train.DEVICES,
@@ -385,6 +390,8 @@ def _begin(args: argparse.Namespace) -> dict:
             artifacts=_artifacts(repo, args.junit),
         )
     path = runstate.write_state(args.out_state, state, forbid=forbid)
+    # a run is starting: every training on this machine waits until `record --state`
+    background.write_marker(os.path.realpath(path))
     left_out = (
         [f"{state.excluded} file{'s' * (state.excluded != 1)} left out by [results] exclude"]
         if state.excluded > 0
@@ -444,7 +451,7 @@ def _state_for(
     )
 
 
-def _record(args: argparse.Namespace) -> dict:
+def _record(args: argparse.Namespace) -> tuple[dict, git.Repo, config_mod.Config]:
     started = time.monotonic()
     parsed = junit.read(args.junit)
     repo = git.open_repo(args.repo)
@@ -494,7 +501,135 @@ def _record(args: argparse.Namespace) -> dict:
             "checkout, or jest-junit without addFileAttribute"
         )
     summary["seconds"] = round(time.monotonic() - started, 3)
-    return summary
+    return summary, repo, cfg
+
+
+def _start_training_after_record(summary: dict, repo: git.Repo, cfg: config_mod.Config) -> None:
+    """A record may start a training. It never loses the record: a bad switch is only a note."""
+    try:
+        background.env_switch(name=background.TRAIN_ENV_SWITCH)
+    except UsageError as exc:
+        summary["notes"].append(f"no background training: {exc}")
+        return
+    if not repo.bare:
+        background.start_training(repo.root, cfg, lambda: active.project_id(repo.root))
+
+
+@contextlib.contextmanager
+def _training_lock(repo: git.Repo):
+    """Hold the machine's one training lock for a foreground ``dbug train``, after sweeping what
+    killed trainings left."""
+    if not background.posix():
+        yield
+        return
+    fd = background.acquire_training(models.project_id(repo))
+    if fd is None:
+        pid = (background.training_holder() or {}).get("pid")
+        raise UsageError(
+            f"another training is running (pid {pid}): wait for it, or stop it with `kill {pid}`"
+        )
+    try:
+        models.sweep()
+        yield
+    finally:
+        os.close(fd)
+
+
+def _train_background(args: argparse.Namespace) -> int:
+    """``dbug train --background STATE``, the detached child: wait, then train as ``dbug train
+    --all`` does. Its stdout and stderr are the log; it prints a summary there, never the
+    report."""
+    inputs = waiter.system_inputs(background.run_marked)
+    inputs.lower_priority()  # before torch is imported and any thread starts
+    state = Path(args.background)
+
+    def mark(**changes) -> None:
+        background.update_training_state(state, **changes)
+
+    def phase(name: str) -> None:
+        mark(phase=name)
+
+    mark(pid=os.getpid())
+    by = (background.read_json(state) or {}).get("by")
+    waiter.log(f"child {os.getpid()} started")
+    outcome = "failed"
+    try:
+        repo = git.open_repo(args.repo)
+        path = config_mod.locate(repo, args.config)
+        cfg = config_mod.load(path)
+        if repo.bare:  # the switch needs a working tree: no attempt, and nothing to wait for
+            outcome = "cannot train: a bare repository has no working tree"
+            return 0
+        project = models.project_id(repo)
+        why = semantic.available(cfg.model_repo, cfg.model_revision)
+        if why:
+            outcome = f"cannot train: {why}"
+            return 0
+
+        def gone() -> str | None:
+            if not repo.root.is_dir() or not path.is_file():
+                return "the repository or config is gone"
+            if by == "config" and not config_mod.load(path).train_auto:
+                return "[train] auto is off"
+            return None
+
+        def is_due() -> bool:
+            attempt = active.read_last_train(project).get("attempt")
+            return waiter.due(train.failures_seen(repo, cfg), attempt, inputs.now())
+
+        def run(control: waiter.Control) -> None:
+            models.sweep()
+            now = config_mod.load(path)  # the config of the day it trains
+            target, source, note = runstate.resolve_target(repo, now, None)
+            semantic.set_pacer(control.pace)
+            try:
+                out = train.train(
+                    repo,
+                    now,
+                    target=target,
+                    target_source=source,
+                    target_note=note,
+                    scope="all",
+                    device=train.background_device(),
+                    check=control.check,
+                    wait=control.wait,
+                    stop_below_minimum=True,
+                    on_attempt=lambda: mark(attempted=True),
+                )
+            finally:
+                semantic.set_pacer(None)
+            waiter.log(_training_summary(out))
+
+        outcome = waiter.wait_and_train(
+            inputs,
+            phase=phase,
+            gone=gone,
+            is_due=is_due,
+            acquire=lambda: background.acquire_training(project),
+            train=run,
+        )
+    except TrainingStopped:
+        outcome = "stopped: it did not finish within the time limit"
+    except Exception as exc:  # noqa: BLE001 - the log says why, the state says it ended
+        outcome = f"failed: {type(exc).__name__}: {exc}"
+        traceback.print_exc()
+        return 1
+    finally:
+        mark(finished=inputs.now(), phase=None)
+        waiter.log(f"ended: {outcome}")
+    return 0
+
+
+def _training_summary(out: dict) -> str:
+    if "stopped" in out:
+        return f"nothing trained: {out['stopped']}"
+    gate, switch = out["gate"], out["switch"]
+    return (
+        f"compare {out['training']['compare']}, shipped {out['training']['shipped']}; the gate "
+        f"{'passed' if gate['passed'] else 'did not pass'} ({'; '.join(gate['reasons']) or 'ok'}); "
+        f"pointer {'moved' if switch['moved'] else 'not moved'}"
+        + (f": {switch['reason']}" if switch["reason"] else "")
+    )
 
 
 def _tag(args: argparse.Namespace) -> dict:
@@ -534,6 +669,7 @@ def _run(args: argparse.Namespace) -> int:
     scope = "all" if getattr(args, "all", False) else None
     if args.command == "query":
         background.env_switch()  # a bad DOODLEBUG_AUTO_INDEX fails here, any flags
+        background.env_switch(name=background.TRAIN_ENV_SWITCH)
         text = sys.stdin.buffer.read().decode("utf-8", "replace") if args.text == "-" else args.text
         result = engine.search(
             text,
@@ -549,6 +685,8 @@ def _run(args: argparse.Namespace) -> int:
             background=background.start,
         )
         _dump(result.to_dict())
+        sys.stdout.flush()
+        background.start_training_after_search(result.to_dict(), active.project_id)
     elif args.command == "index":
 
         def build() -> dict:  # `index` never starts a build itself: no hook, no recursion
@@ -620,22 +758,25 @@ def _run(args: argparse.Namespace) -> int:
         if failure is not None:  # stdout stays the one report; the failure goes to stderr
             print(f"doodlebug: error: {failure}", file=sys.stderr)
             return 2
+    elif args.command == "train" and args.background:
+        return _train_background(args)
     elif args.command == "train":
         repo = git.open_repo(args.repo)
         page = results.check_page_path(repo, args.html) if args.html else None
         until = measure.parse_until(args.until) if args.until is not None else None
         cfg = config_mod.load(config_mod.locate(repo, args.config))
         target, target_source, target_note = runstate.resolve_target(repo, cfg, None)
-        out = train.train(
-            repo,
-            cfg,
-            target=target,
-            target_source=target_source,
-            target_note=target_note,
-            scope=scope,
-            until=until,
-            device=args.device,
-        )
+        with _training_lock(repo):
+            out = train.train(
+                repo,
+                cfg,
+                target=target,
+                target_source=target_source,
+                target_note=target_note,
+                scope=scope,
+                until=until,
+                device=args.device,
+            )
         failure = None
         if page is not None:
             try:
@@ -653,7 +794,13 @@ def _run(args: argparse.Namespace) -> int:
             print(f"doodlebug: error: {failure}", file=sys.stderr)
             return 2
     elif args.command == "record":
-        _dump(_record(args))
+        try:
+            summary, root, cfg = _record(args)
+        finally:
+            if args.state:
+                background.remove_marker(background.marker_path(os.path.realpath(args.state)))
+        _start_training_after_record(summary, root, cfg)
+        _dump(summary)
     elif args.command == "begin":
         _dump(_begin(args))
     elif args.command == "tag":
@@ -663,6 +810,7 @@ def _run(args: argparse.Namespace) -> int:
         _dump(semantic.fetch(repo, revision))
     elif args.command == "mcp":
         background.env_switch()  # a bad DOODLEBUG_AUTO_INDEX fails here, before the import
+        background.env_switch(name=background.TRAIN_ENV_SWITCH)
         try:
             from doodlebug import mcp_server
         except ModuleNotFoundError as exc:

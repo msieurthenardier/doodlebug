@@ -1,0 +1,132 @@
+{
+  "schema": "doodlebug.record/2",
+  "created_by": "doodlebug 0.6.0",
+  "key": {
+    "branch": "flight/05-switch-and-background"
+  },
+  "run": {
+    "id": "20261223t001937z-0045cd47",
+    "url": null,
+    "label": "agent:developer",
+    "selection": [
+      "tests/test_active.py",
+      "tests/test_config.py",
+      "tests/test_models.py",
+      "tests/test_train.py",
+      "tests/test_semantic.py",
+      "tests/test_background.py",
+      "tests/test_query.py",
+      "tests/test_measure.py",
+      "tests/test_mcp_server.py",
+      "tests/test_cli.py",
+      "tests/test_summary.py",
+      "tests/test_recording.py",
+      "tests/test_runstate.py",
+      "tests/test_results.py",
+      "tests/test_guard.py",
+      "tests/test_docs.py",
+      "tests/test_render.py"
+    ]
+  },
+  "commit": "506fa43806c9ab6be531790e0642919e667d1105",
+  "tree": "50bd8b62533601a2ec06af1bc85b3807c603532a",
+  "target": "main",
+  "target_source": "config",
+  "base": "75e25f8045edd00320c4214d9fb67dcddc9e4bec",
+  "created": "2026-12-23T00:19:37Z",
+  "attempts": [
+    {
+      "n": 1,
+      "source": "library",
+      "tested_commit": null,
+      "files": [],
+      "digest": null,
+      "counts": {
+        "cases": 860,
+        "passed": 859,
+        "failed": 1,
+        "errors": 0,
+        "skipped": 0,
+        "flaky": 0,
+        "unmapped": 0,
+        "truncated": 0
+      },
+      "ran": {
+        "tier": null,
+        "count": 17,
+        "hash": "fa01363292a18da3621485b69e3272af22b2db782808771647e3a1b82c39af55",
+        "ids": [],
+        "skipped": [],
+        "truncated": 17,
+        "complete": true,
+        "partial": [],
+        "tier_except": {
+          "tier": "all",
+          "ids": [
+            "tests/test_change.py",
+            "tests/test_discover.py",
+            "tests/test_junit.py",
+            "tests/test_keyword.py",
+            "tests/test_measure_html.py",
+            "tests/test_speed.py",
+            "tests/test_tag.py"
+          ]
+        }
+      },
+      "fingerprint": "a5deb9ff092cca90d762bb17221c309ef7ef9ef4",
+      "changed": false
+    }
+  ],
+  "tests": [
+    {
+      "id": "tests/test_train.py",
+      "class": null,
+      "case": "test_the_batch_halves_after_an_out_of_memory",
+      "file": "tests/test_train.py",
+      "expensive": false,
+      "outcomes": [
+        {
+          "attempt": 1,
+          "results": [
+            "failed"
+          ]
+        }
+      ],
+      "duration": 0.0,
+      "tag": "unknown",
+      "reason": null,
+      "verified": null,
+      "broken_by": null,
+      "new": false
+    }
+  ],
+  "state": {
+    "fingerprint": "a5deb9ff092cca90d762bb17221c309ef7ef9ef4",
+    "dirty": true,
+    "captured": "begin",
+    "changed_during_run": false,
+    "record_fingerprint": null
+  },
+  "change": {
+    "hash": "bf91099d0a733cfe0552e2e081e79db700aa9eb8668388b1286df87317584bb9",
+    "bytes": 65448,
+    "files": 22,
+    "withheld": 0,
+    "cut": 14,
+    "against": "base",
+    "fingerprint": "a5deb9ff092cca90d762bb17221c309ef7ef9ef4",
+    "fill": "tiers-shares/1",
+    "manifest": "2952d42830d79d6a0ecb9665295d64dd74dcc8ae141cb4ee5de5d44cd556db24",
+    "truncated": 9,
+    "withheld_by": {
+      "name": 0,
+      "size": 0,
+      "secret": 0
+    },
+    "withheld_kinds": {
+      "test": 0,
+      "source": 0,
+      "other": 0
+    }
+  }
+}

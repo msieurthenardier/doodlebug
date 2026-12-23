@@ -255,8 +255,8 @@ def test_config_refuses_a_local_repo_before_the_pattern(tmp_path):
     with pytest.raises(config_mod.ConfigError) as e:
         config_mod.parse(text)
     assert str(e.value).endswith(
-        "[model] repo: trained models (local/...) are not used by searches yet; "
-        "compare one with `dbug measure --model`"
+        "[model] repo: a trained model (local/...) cannot be named: it exists on one machine "
+        'only; `[model] use = "trained"` searches with the one `dbug train` switched to'
     )
 
 
@@ -492,7 +492,7 @@ def test_models_imports_only_the_allowed_modules_and_only_the_cli_and_train_impo
                 if isinstance(node, ast.ImportFrom) and node.module == "doodlebug":
                     if any(a.name == "models" for a in node.names):
                         importers.add(f.name)
-    assert importers == {"cli.py", "train.py"}
+    assert importers == {"active.py", "cli.py", "train.py"}
 
 
 def test_the_cli_refuses_an_unknown_model_and_keyword_only(tmp_path, repo):

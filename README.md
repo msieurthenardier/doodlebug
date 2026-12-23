@@ -13,11 +13,12 @@ rod, and the result says where to dig first.
 
 ## Status
 
-Version 0.6.0. Search, index and results records (`dbug begin`, `dbug record`, `doodlebug.record/2`,
+Version 0.7.0. Search, index and results records (`dbug begin`, `dbug record`, `doodlebug.record/2`,
 verified flakes in `dbug status`), the MCP server (`dbug mcp`) and the one-command tool install
 are in place, and `dbug measure` scores the search on a project's own recorded failures. `dbug train`
-fine-tunes the model on those records and scores the comparison on the held-out eval side only
-(trained models are not used by searches yet). A report
+fine-tunes the model on those records, scores the comparison on the held-out eval side only, and
+switches searches to the trained model when that comparison supports it (see "The trained model"
+below). A report
 says when its sample is too small to support a claim; this README claims nothing about accuracy
 beyond what such a report shows. The
 current design is in [docs/interface.md](docs/interface.md), and
@@ -44,10 +45,10 @@ The one-command install is a uv tool, with semantic ranking on CPU torch and the
 
 ```bash
 uv tool install --torch-backend cpu \
-  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.6.0"
+  "doodlebug[semantic,mcp] @ git+https://github.com/msieurthenardier/doodlebug@v0.7.0"
 ```
 
-Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.6.0` in place of the https URL.
+Over SSH, use `git+ssh://git@github.com/msieurthenardier/doodlebug.git@v0.7.0` in place of the https URL.
 
 Each extra adds one thing. `semantic` adds semantic ranking (torch, transformers, numpy and
 friends); without it every query answers on keywords. `mcp` adds the MCP server for coding agents
@@ -104,6 +105,7 @@ paths = ["tests/unit/**/test_*.py"]
 [model]                         # optional; the embedding model, pinned to an exact commit
 repo = "ibm-granite/granite-embedding-small-english-r2"
 revision = "2ab6fa8ea2d674564defd37171ae19079b864b33"
+# use = "auto"                  # or "trained" or "stock": which model searches use (see below)
 
 [query]                         # optional
 budget = 20                     # a count, or a string such as "5%" (default 20)
@@ -112,6 +114,9 @@ mode = "fused"                  # or "keyword": the same as --keyword-only
 
 [index]                         # optional
 auto = false                    # true: a query may start a background `dbug index` (see below)
+
+[train]                         # optional
+auto = false                    # true: a run or a query may start a background training (see below)
 
 [results]                       # optional
 dir = "ci/records"              # where `dbug record` writes (default .doodlebug/results)
@@ -202,6 +207,56 @@ and later queries say `"running"` until it is done, then rank on meaning too. De
 - Some agent sandboxes kill child processes when a call returns. The build then stops, the state
   records a failed run, and the next query (after the cooldown) tries again. Where that happens,
   run `dbug index` yourself: it remains the reliable path.
+
+**The trained model.** `dbug train` ends by deciding which model searches should use. When that
+is the new shipped model, it is indexed first (the default scope, and `--all` too when the model
+in use covers it) and searches then move to it in one step; if the index fails they keep the
+model they had. `[model] use` sets the rule; it works with or without `repo` and `revision`:
+
+- `"auto"` (default): the trained model, only when the comparison's gate passed: a valid
+  comparison, no held-out case left out of the trained or stock ranking, at least 8 held-out keys,
+  and a mean recall difference against stock of 0 or more at both 5% and 10% of the suite. The
+  gate is **not** a significance test (it can pass on a small gain), and it scores the comparison
+  model, not the shipped one, which trained on every record.
+- `"trained"`: the trained model, whatever the comparison said.
+- `"stock"`: the configured model. **This is the way back**, and it applies to the next search.
+
+A search falls back to the stock model, with a note, when the trained one is missing or cannot
+load, or has vectors for fewer than 90% as many tests as stock has (`dbug index` builds the
+trained model's vectors, and so repairs it). `dbug status` says which model searches use and why,
+and shows the latest comparison (`training`). It loads no model, so it cannot see weights that
+would fail to load. A trained model exists on one machine only, so a config cannot name one.
+Older doodlebug versions reject `[model] use`, and their `query`, `begin` and `record` then fail:
+**upgrade every install before committing it.**
+
+**Background training (off by default, Linux only).** With `[train] auto = true` in
+`doodlebug.toml`, or `DOODLEBUG_AUTO_TRAIN=1` in the environment (the variable wins; `0` turns it
+off; never under `CI`), `dbug record`, `dbug query` and the MCP search start one low-priority
+process per project after they answer. It runs `dbug train --all` when that is due and the machine
+is idle, then indexes and switches as above.
+
+- **Due:** at least 5 failures the last attempt did not see, and 24 hours since it finished.
+  Otherwise the process exits, and none starts for 10 minutes.
+- **Waits** for 10 minutes in a row with under 20% of the CPU used by other, normal-priority work,
+  no marked test run and 8 GB of memory available. It gives up after 12 hours.
+- **Gives way** while it works: a marked test run, or 40% of the CPU used by others, drops a fit
+  (restarted later from the base) and pauses encoding, until 2 minutes under 20% with no mark.
+  A training not finished 12 hours after it began stops.
+- **Test runs are marked** by `dbug begin` until `dbug record --state`, for at most 2 hours.
+- **Cost:** nice 19 and `SCHED_IDLE`, half the cores, about 6 GB of memory at its peak, and hours
+  of CPU, most of it indexing under the new models. The one measured run (830 tests, 27 examples,
+  a shared 20-core host, N = 1) took 3 h 9 min from the start of training to the switch, 1 h 32 min
+  of that paused, and 5.9 CPU-hours; searches meanwhile took up to 1.9 times their idle median
+  ([docs/interface.md](docs/interface.md)). CUDA is used only with 3 GB of it free.
+- **Not seen:** a test run that never calls `dbug begin`, a marked run over 2 hours, load on the
+  Windows side of WSL2, and the background index build (it runs at nice 10, so both can run at
+  once). With scheduler autogroups on, nice 19 does not yield to other sessions.
+- **To stop it:** `dbug status` shows `training.background` (the state, the log and the `pid`);
+  `kill PID`. Turning `[train] auto` off makes a waiting child that the config started exit within
+  a minute; one started by the environment variable, or already training, needs the `kill`. A
+  killed training counts as an attempt. While one runs, a foreground `dbug train` is refused.
+- Older doodlebug versions reject a `[train]` table, and their `query`, `begin` and `record` then
+  fail: **upgrade every install before committing it.**
 
 `query` prints one JSON object (`doodlebug.query/1`): the ranked tests with `rank`, `score`,
 `matched_terms`, a `passage` and a one-line `reason`, plus `notes`. Errors are a JSON `error`

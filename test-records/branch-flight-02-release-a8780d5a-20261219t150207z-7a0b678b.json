@@ -88,26 +88,30 @@
     "changed_during_run": false,
     "record_fingerprint": null
   },
-  "change": {
-    "hash": "e9c51e1cc4af3063294f998445f56d45101227b93fbc1b109f972d81fc9b7339",
-    "bytes": 54704,
-    "files": 17,
-    "withheld": 0,
-    "cut": 1,
-    "against": "base",
-    "fingerprint": "ebafdfb62f9a3cdf055e901457bc2878404a2641",
-    "fill": "tiers-shares/1",
-    "manifest": "23c802fc5ccf03d78cc7e9818af66c2810786f4df81c73e1fae93e82f2fcaaab",
-    "truncated": 2,
-    "withheld_by": {
-      "name": 0,
-      "size": 0,
-      "secret": 0
-    },
-    "withheld_kinds": {
-      "test": 0,
-      "source": 0,
-      "other": 0
-    }
+  "change": null,
+  "trace": {
+    "paths": [
+      "src/doodlebug/__init__.py",
+      "src/doodlebug/cli.py",
+      "src/doodlebug/config.py",
+      "src/doodlebug/results.py",
+      "src/doodlebug/runstate.py",
+      "src/doodlebug/scaffold.py",
+      "tests/test_config.py",
+      "tests/test_runstate.py",
+      "tests/test_summary.py",
+      "CLAUDE.md",
+      "README.md",
+      "docs/interface.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight-log.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/flight.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/09-the-one-target-and-check.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/10-hat-stored-diffs.md",
+      "missions/02-learn-from-test-runs/flights/02-usable-stored-changes/legs/11-exclude-paths.md",
+      "doodlebug.toml"
+    ],
+    "total": 18,
+    "unlisted": 0,
+    "withheld": 0
   }
 }

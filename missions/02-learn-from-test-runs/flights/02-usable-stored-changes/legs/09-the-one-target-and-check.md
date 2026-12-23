@@ -18,7 +18,7 @@
 - **The flight design decision implemented here:** DD7, and the checkpoint "Fitness on a real
   red-first run". Read them in `../flight.md`.
 - **The order DD7 requires is met:** 0.3.0 is released (`v0.3.0` on doodlebug `57201bf`) and
-  installed as the uv tool. `/home/cprch/.local/bin/dbug --version` prints `doodlebug 0.3.0`,
+  installed as the uv tool. `~/.local/bin/dbug --version` prints `doodlebug 0.3.0`,
   and its receipt says `rev=v0.3.0`.
 - **The deletion is the owner's decision.** The-one's owner deleted every branch except `main`
   (flight log, release entries). The records whose `commit` is not on `main` can no longer be
@@ -32,7 +32,7 @@
     `changes/8dbefa00….diff` and `changes/f3849ce5….diff`. Take the full names from the tree.
 
   The other 41 records and 6 diffs stay, because their commits are on `main`.
-- **The clone** is `/home/cprch/projects/doodlebug/workspaces/rec/the-one`, doodlebug's own
+- **The clone** is `workspaces/rec/the-one`, doodlebug's own
   plain clone. Its origin is GitHub, `msieurthenardier/the-one`.
   - `origin/main` is at `6bc4ddb8`; the local `main` is behind it. Base the work on
     `origin/main`.

@@ -270,7 +270,7 @@ The leg also carries one fix from `withhold-and-fill`: a clean tree that has a b
   - In the session scratchpad (/tmp/claude-1000/s/473987944388/scratchpad/), make a scratch
     git repository with a minimal `doodlebug.toml`. Record one failing run into it with the
     development build (`uv run dbug begin` and `uv run dbug record --state`).
-  - Run the **installed** 0.2.0 tool **by absolute path**: `/home/cprch/.local/bin/dbug status
+  - Run the **installed** 0.2.0 tool **by absolute path**: `~/.local/bin/dbug status
     --repo <scratch>`.
     - The development build also prints `0.2.0` until the release, so `--version` cannot tell
       them apart. First confirm that `~/.local/share/uv/tools/doodlebug/uv-receipt.toml` names

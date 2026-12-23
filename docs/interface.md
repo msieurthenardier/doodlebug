@@ -1246,7 +1246,9 @@ eval side only, over the same cases and split), `comparison_valid`
 kind; the load average before and after; the device), `prune`, `notes` and `training` (the page's
 summary). It also writes `<models>/<project>/last-train.json`, which status reads: `started`,
 `finished`, `scope`, `until`, `base`, `examples`, `comparison` (`valid`, `cases`, `keys`,
-`pairs`, `verdict`, `recall`, `interval`), `gate`, `shipped`, `switch` and `failure`. Peak memory is `torch.cuda.max_memory_allocated` on CUDA, and on the CPU the process's
+`pairs`, `verdict`, `recall`, `interval`), `gate`, `shipped`, `switch`, `failure` and `cost` (the
+report's own `cost` section, so a background run's cost is kept; status does not print it). Peak
+memory is `torch.cuda.max_memory_allocated` on CUDA, and on the CPU the process's
 resident-set high-water mark since the fit began (`VmHWM`, after resetting it through
 `/proc/self/clear_refs`), labelled with its kind.
 

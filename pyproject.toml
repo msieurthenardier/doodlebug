@@ -41,6 +41,11 @@ path = "src/doodlebug/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/doodlebug"]
 
+[tool.uv]
+# The version is read from __init__.py, so a change there must rebuild the installed metadata.
+# Setting this replaces uv's default keys: pyproject.toml is listed again.
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/doodlebug/__init__.py" }]
+
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"

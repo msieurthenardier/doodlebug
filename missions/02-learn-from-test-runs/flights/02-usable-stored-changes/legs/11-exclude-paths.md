@@ -122,7 +122,7 @@ manifest and the trace (DD13), and the change counts it as `excluded`. The versi
 - [ ] **AC10, the replay for the HAT.** With the development build, build the change of the-one
   commit `0e4dfa06` against `main` with `runstate.for_commit`, reading a `Config` that adds
   `exclude = ["evals/**"]`.
-  - Use the plain clone `/home/cprch/projects/doodlebug/workspaces/rec/the-one`, read-only: no
+  - Use the plain clone `workspaces/rec/the-one`, read-only: no
     checkout, no switch, no write to its `.git` or working tree. It is on `scratch/red-first`,
     with untracked HAT files, and must stay so.
   - **Use Python, not `dbug begin`** (which needs a working tree). Run from outside the clone,

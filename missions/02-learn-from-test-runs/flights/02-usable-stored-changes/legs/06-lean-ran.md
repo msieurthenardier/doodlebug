@@ -151,7 +151,7 @@ An attempt that ran almost a whole tier stores the tier and its few exceptions,
   - **No repository, no network.** It builds no repository and reads only doodlebug's own
     objects. It is skipped (`pytest.skip`) when `a423751` is not in the repository, as in a
     shallow CI checkout.
-  - **The manual proof:** the installed 0.2.0, `/home/cprch/.local/bin/dbug` (its uv receipt
+  - **The manual proof:** the installed 0.2.0, `~/.local/bin/dbug` (its uv receipt
     naming `rev=v0.2.0`), runs `dbug status` on a scratch repository holding a record with the
     near form, a failing id, and a second attempt that failed it on the same fingerprint.
     Expected:

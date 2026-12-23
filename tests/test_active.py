@@ -466,6 +466,8 @@ def test_train_judges_switches_and_records_and_status_says_so(tmp_path, tiny, mo
     assert rep["switch"]["moved"] and rep["switch"]["revision"] == rep["shipped"]["revision"]
     last = json.loads((cache.models_dir() / rep["project"] / active.LAST_TRAIN).read_text())
     assert {"started", "finished", "until", "examples", "gate", "switch", "failure"} <= set(last)
+    assert last["cost"] == rep["cost"] and last["cost"]["seconds"]["total"] > 0
+    assert {"seconds", "peak_memory", "load_average", "device"} <= set(last["cost"])
     assert last["scope"] == "expensive" and last["base"]["repo"] == TINY_REPO
     assert set(last["comparison"]) == {
         "valid", "cases", "keys", "pairs", "verdict", "recall", "interval",
@@ -475,11 +477,16 @@ def test_train_judges_switches_and_records_and_status_says_so(tmp_path, tiny, mo
     assert report.status(repo=repo.root, config=cfg)["training"] == training  # CLI and MCP
     assert training["use"] == "trained" and training["model"]["kind"] == "trained"
     latest = training["latest"]
+    assert set(latest) == {  # the file's cost is not part of status
+        "finished", "scope", "until", "base", "examples", "comparison", "failure",
+        "gate", "summary", "gate_scored",
+    }  # fmt: skip
     assert latest["summary"] == f"{rep['gate']['keys']} of 8 eval keys; the gate did not pass"
     assert latest["gate_scored"] == "the comparison model, not the shipped one"
     assert latest["scope"] == "expensive" and latest["failure"] is None
 
 
+@pytest.mark.slow
 def test_train_until_leaves_the_pointer_and_indexes_nothing_for_it(tmp_path, tiny, monkeypatch):
     repo, cfg = _build_world(tmp_path / "world")
     cfg = replace(cfg, model_use="trained")

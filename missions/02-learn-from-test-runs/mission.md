@@ -1,6 +1,6 @@
 # Mission: Learn from test runs
 
-**Status**: active
+**Status**: completed
 
 ## Outcome
 
@@ -83,7 +83,7 @@ labelled as such.
 
 ## Success Criteria
 
-- [ ] **Every test run is recorded.** When a recording project runs its tests through its usual
+- [x] **Every test run is recorded.** When a recording project runs its tests through its usual
   command, a results record is written for that run.
   - The record lists each test that ran, with its outcome on each attempt (passed, failed,
     errored, skipped).
@@ -96,11 +96,11 @@ labelled as such.
     how the tests run.
   - The files recording adds to a project stay within a budget for count and size that Flight 1
     sets.
-- [ ] **Recording works on two real projects.** the-one and doodlebug both record their runs.
+- [x] **Recording works on two real projects.** the-one and doodlebug both record their runs.
   - Their records are committed with the branch that produced them and reach main when it
     merges.
   - the-one's part is a change in the-one, reviewed and merged by its owner.
-- [ ] **One command trains a project model.** From the records on main, one command trains a new
+- [x] **One command trains a project model.** From the records on main, one command trains a new
   model for the project, once there are at least about 20 usable failures.
   - It starts from the configured base model, with granite-small as the default.
   - It uses a GPU when the machine has one, and otherwise the CPU.
@@ -117,7 +117,7 @@ labelled as such.
   - Searches keep using the current model until the new model's index is complete, then switch
     in one step, when the comparison supports it or the project's config asks for it.
   - A project can go back to the stock model by configuration.
-- [ ] **Each training says how it did.** After each training, doodlebug reports how often the new
+- [x] **Each training says how it did.** After each training, doodlebug reports how often the new
   model and the stock model found recorded failures they were not trained on, using a time
   split.
   - The metric is fixed before any data is scored: recall at fixed fractions of the suite, as
@@ -127,9 +127,9 @@ labelled as such.
   - The report gives N, and labels a small set as small.
   - The numbers are reported whichever way they come out.
   - `dbug status` shows the latest comparison and which model searches use.
-- [ ] **The cost is known.** Training time and peak memory for the-one are measured on this
+- [x] **The cost is known.** Training time and peak memory for the-one are measured on this
   machine's GPU and on its CPU, with N and host load. The re-indexing time is included.
-- [ ] **The docs describe it.** The README, `docs/interface.md` and `CLAUDE.md` describe:
+- [x] **The docs describe it.** The README, `docs/interface.md` and `CLAUDE.md` describe:
   - recording;
   - training and the switch-over;
   - where models live;
@@ -229,8 +229,8 @@ labelled as such.
   Decided at Flight 4 planning.
 - [ ] `measure.measure` is about 540 lines with 14 parameters (the Flight 4 debrief). Splitting it
   into stages is deferred to a maintenance flight: Flight 5 does not change its signature.
-- [ ] doodlebug's own repository ignores `.doodlebug/`, the default results directory. Its
-  records need a committed `[results] dir`.
+- [x] doodlebug's own repository ignores `.doodlebug/`, the default results directory. Its
+  records need a committed `[results] dir`. Done in Flight 1: `test-records/`.
 
 ## Flights
 
@@ -278,4 +278,5 @@ labelled as such.
     it, and the project can force it or go back to stock.
   - Background training starts when the machine is idle, and is throttled.
   - `dbug status` shows the latest comparison and which model searches use.
-- [ ] Flight 6 *(optional)*: Alignment, a hands-on session to try it together and adjust.
+- [ ] Flight 6 *(optional)*: Alignment, a hands-on session to try it together and adjust. *(Not flown:
+  the owner closed the mission on 2026-12-24.)*
